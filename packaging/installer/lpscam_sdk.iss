@@ -96,7 +96,7 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; Components: driver; Flags: ignorevers
 Source: "{#NativeDir}\LPSCamMonitor.exe"; DestDir: "{app}\Runtime"; Components: driver; Flags: ignoreversion
 Source: "{#NativeDir}\LPSCamService.exe"; DestDir: "{app}\Runtime"; Components: driver; Flags: ignoreversion
 Source: "{#NativeDir}\LPSCam.dll"; DestDir: "{app}\Runtime"; Components: driver; Flags: ignoreversion
-Source: "{#NativeDir}\LPSCam.dll"; DestDir: "{sys}"; Components: driver; Flags: ignoreversion
+Source: "{#NativeDir}\LPSCam.dll"; DestDir: "{sys}"; Components: driver; Flags: replacesameversion restartreplace
 
 ; Optional Component: LPSCam Camera Viewer (--onedir fast-launch build)
 Source: "{#ViewerDistDir}\*"; DestDir: "{app}\Viewer"; Components: viewer; Flags: ignoreversion recursesubdirs createallsubdirs
