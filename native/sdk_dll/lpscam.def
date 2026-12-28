@@ -1,0 +1,10 @@
+LIBRARY LPSCam
+EXPORTS
+    LPSCam_GetApiVersion
+    LPSCam_GetStatus
+    LPSCam_Open
+    LPSCam_Close
+    LPSCam_ReadStereoYuy2
+    LPSCam_ReadColorBgr
+    LPSCam_SetLed
+    LPSCam_SetVideoMode
