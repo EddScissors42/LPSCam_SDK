@@ -22,7 +22,7 @@ uint32_t api_ver = LPSCam_GetApiVersion(); // 2
 | `LPSCAM_ERR_NO_SERVICE` | `-2` | `LPSCamService` não está em execução / acessível |
 | `LPSCAM_ERR_NO_DEVICE` | `-3` | PlayStation 4 Camera não conectada ou driver WinUSB ausente |
 | `LPSCAM_ERR_NO_FRAME` | `-4` | Nenhum frame novo disponível dentro de `timeout_ms` |
-| `LPSCAM_ERR_BUSY` | `-5` | Hardware ocupado por outro processo externo |
+| `LPSCAM_ERR_BUSY` | `-5` | Reservado: nenhuma função retorna este código hoje (um `LPSCam_Open` sem câmera utilizável retorna `LPSCAM_ERR_NO_DEVICE`) |
 | `LPSCAM_ERR_UNSUPPORTED` | `-6` | Recurso ainda não disponível nesta versão da API |
 | `LPSCAM_ERR_INTERNAL` | `-7` | Erro interno de IPC/sistema |
 
@@ -57,6 +57,8 @@ if (LPSCam_Open(&cam, &cfg) == LPSCAM_OK) {
 }
 ```
 
+`LPSCamHandle` é um id opaco que nunca é reutilizado. Depois de `LPSCam_Close`, qualquer chamada com o mesmo handle retorna `LPSCAM_ERR_INVALID_ARG` (em vez de acessar memória liberada); uma chamada que já estava em andamento é cancelada e os recursos são liberados quando ela retorna.
+
 ### `LPSCam_ReadColorBgr`
 Lê o frame mais recente convertido para **BGR24** diretamente no buffer fornecido pelo chamador:
 ```c
@@ -86,6 +88,8 @@ LPSCamStatus rc = LPSCam_ReadStereoYuy2(
     100 /* timeout_ms */
 );
 ```
+
+> **Nomes dos olhos (estéreo):** `LPSCAM_EYE_RIGHT` / `LPSCAM_EYE_LEFT` e os planos `right_yuy2` / `left_yuy2` seguem os rótulos da PS4 Camera, não a convenção de geometria estéreo. O plano **RIGHT** é a câmera **geometricamente ESQUERDA** do par (a cena aparece ~`d` px mais à direita nele). A disparidade é `d = u_right - u_left >= 0` e `Z = f · B / d`. Os valores usados pelo motor Skalitz para `f` (815 px a 1280×800) e `B` (80,4 mm) são **nominais e ainda não verificados** no hardware.
 
 ### `LPSCam_SetLed` / `LPSCam_SetVideoMode`
 - `LPSCam_SetLed(cam, 1)` / `LPSCam_SetLed(cam, 0)`: controla o LED frontal (`0x2706`) da PS4 Camera.
@@ -124,3 +128,7 @@ if (LPSCam_EnableBodyTracking(cam, 1) == LPSCAM_OK) {
     LPSCam_EnableBodyTracking(cam, 0); // descarrega ONNX + Skalitz imediatamente se último cliente
 }
 ```
+
+- `LPSCamBodyFrame.bodies` tem `LPSCAM_MAX_BODIES = 4` slots, mas **hoje só um corpo é rastreado**: o serviço preenche apenas `bodies[0]` (`body_id = 1`) e o bit 0 de `tracked_mask`. Os slots 1–3 chegam zerados e estão reservados.
+- A máscara indexada `320×240` hoje só contém `0` (fundo) e `1` (o corpo do slot 0); os valores `2..4` estão reservados.
+- `depth_source == LPSCAM_DEPTH_STEREO` indica que a raiz (`center_x_m`, `center_y_m`, `depth_m`) veio da triangulação estéreo neste quadro. A profundidade estéreo depende de `f` e `B` nominais (ver a nota sobre os olhos acima). Nos world landmarks, o estéreo só corrige a profundidade de cotovelos, pulsos e mãos (viés por articulação); o resto mantém a Z da rede.
