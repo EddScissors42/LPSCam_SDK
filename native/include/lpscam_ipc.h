@@ -28,6 +28,12 @@ extern "C" {
 #define LPSCAM_VIDEO_FLAG_SYNTHETIC 0x00000001u
 #define LPSCAM_VIDEO_FLAG_LED_ON    0x00000002u
 
+/*
+ * Eye-plane naming: "left"/"right" follow the PS4 Camera's own labels (the OV580 packs the
+ * eyes in this order), not the stereo-geometry convention. For stereo work the RIGHT plane is
+ * the geometric LEFT camera of the pair: the scene appears ~d px further right in it than in
+ * the LEFT plane. Disparity d = u_right - u_left >= 0 and depth Z = f * B / d.
+ */
 #define LPSCAM_VIDEO_LEFT_OFFSET  LPSCAM_VIDEO_HEADER_SIZE
 #define LPSCAM_VIDEO_RIGHT_OFFSET (LPSCAM_VIDEO_HEADER_SIZE + LPSCAM_MAX_EYE_YUY2_BYTES)
 #define LPSCAM_VIDEO_SHM_BYTES    (LPSCAM_VIDEO_HEADER_SIZE + (2u * LPSCAM_MAX_EYE_YUY2_BYTES))

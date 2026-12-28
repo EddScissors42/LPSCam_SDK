@@ -252,11 +252,11 @@ public:
         if (idx_score_ >= 0 && outs[idx_score_]) {
             float* ptr = nullptr;
             if (check_ok(ort_->GetTensorMutableData(outs[idx_score_], reinterpret_cast<void**>(&ptr))) && ptr) {
-                score = ptr[0];
-                // Some ONNX exports emit raw logit while others emit sigmoid probability
-                if (score < 0.0f || score > 1.0f) {
-                    score = sigmoid(score);
-                }
+                // The shipped pose_landmark_full.onnx already ends the 1-element score output
+                // (Identity_1) with Sigmoid -> Reshape, so ptr[0] is a probability in [0,1].
+                // Never apply sigmoid again: sigmoid(p) for p in [0,1] is always 0.50..0.73,
+                // which would pass the 0.45 presence gate even for an empty room.
+                score = std::isfinite(ptr[0]) ? std::clamp(ptr[0], 0.0f, 1.0f) : 0.0f;
             }
         }
 

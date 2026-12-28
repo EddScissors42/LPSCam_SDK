@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -71,12 +72,41 @@ std::atomic<bool>     g_mode_dirty{ false };
 std::atomic<bool>     g_capture_stop{ false };
 std::atomic<bool>     g_capture_active{ false };
 std::atomic<uint32_t> g_device_state{ LPSCAM_STATE_READY };
-std::thread           g_capture_thread;
+std::thread           g_capture_thread;   // guarded by g_capture_life_mtx
+
+// Capture worker phase, published for HELLO so the first client waits for a terminal state
+// (STREAMING / FAILED) instead of a fixed delay (a bootloader firmware upload takes seconds).
+enum CapturePhase : int {
+    CAPTURE_PHASE_IDLE      = 0,
+    CAPTURE_PHASE_OPENING   = 1,
+    CAPTURE_PHASE_UPLOADING = 2,
+    CAPTURE_PHASE_STREAMING = 3,
+    CAPTURE_PHASE_FAILED    = 4,
+};
+std::atomic<int>      g_capture_phase{ CAPTURE_PHASE_IDLE };
+constexpr ULONGLONG   kHelloOpenWaitMs = 8000u;
 
 std::atomic<bool>     g_body_stop{ false };
-std::atomic<bool>     g_body_running{ false };
 std::atomic<int>      g_body_init_state{ 0 }; // 0=idle, 1=ready, -1=unavailable
-std::thread           g_body_thread;
+std::thread           g_body_thread;      // guarded by g_body_life_mtx
+
+// Worker lifecycle locks. Each is held across "refcount change + start" and across
+// "refcount change + stop + join", so a client leaving and a client arriving at the same
+// moment are serialized (never a refcount of 1 with no worker, never two workers, never a
+// stop flag cleared while an old worker still runs). Lock order: *_life_mtx before
+// g_state_mtx; never take a *_life_mtx while holding g_state_mtx.
+std::mutex            g_capture_life_mtx;
+std::mutex            g_body_life_mtx;
+
+// Pipe client threads (joined on shutdown before the shared memory is unmapped)
+struct ClientThread {
+    std::thread                        th;
+    std::shared_ptr<std::atomic<bool>> done;
+};
+std::mutex                g_client_threads_mtx;
+std::vector<ClientThread> g_client_threads;
+// Pipe instances currently owned by client threads (each closes its handle before decrementing).
+std::atomic<uint32_t>     g_live_client_pipes{ 0 };
 
 static void write_u16_le(uint8_t* dst, uint16_t v) {
     dst[0] = static_cast<uint8_t>(v & 0xFFu);
@@ -234,6 +264,9 @@ static bool init_shared_memory() {
 }
 
 static void cleanup_shared_memory() {
+    // Called only after every client and worker thread has been joined; the lock is a guard
+    // against any straggler that checks g_hdr / g_body_hdr under g_state_mtx.
+    std::lock_guard<std::mutex> lk(g_state_mtx);
     if (g_body_base)     { UnmapViewOfFile(g_body_base); g_body_base = nullptr; g_body_hdr = nullptr; }
     if (g_ev_body_ready) { CloseHandle(g_ev_body_ready); g_ev_body_ready = nullptr; }
     if (g_h_body_map)    { CloseHandle(g_h_body_map);    g_h_body_map = nullptr; }
@@ -269,6 +302,7 @@ static void run_synthetic_capture_loop() {
     uint32_t frame_idx = 0;
     g_capture_active.store(true);
     g_device_state.store(LPSCAM_STATE_STREAMING);
+    g_capture_phase.store(CAPTURE_PHASE_STREAMING);
 
     while (!g_capture_stop.load() && !g_shutdown.load()) {
         uint32_t w, h, fps, clients;
@@ -312,6 +346,7 @@ static void run_synthetic_capture_loop() {
     }
 
     g_capture_active.store(false);
+    g_capture_phase.store(CAPTURE_PHASE_IDLE);
     g_device_state.store(LPSCAM_STATE_READY);
     publish_metadata_only(LPSCAM_STATE_READY, 0, false);
 }
@@ -461,11 +496,6 @@ static bool copy_latest_stereo_yuy2_from_shm(
 }
 
 static void run_body_tracking_loop() {
-    g_body_running.store(true);
-    struct RunningGuard {
-        ~RunningGuard() { g_body_running.store(false); }
-    } running_guard;
-
     std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
     skalitz::SkalitzPipelineCpp skalitz_engine;
 
@@ -533,28 +563,21 @@ static void run_body_tracking_loop() {
     g_body_init_state.store(0);
 }
 
-static void start_body_locked() {
+// Both require g_body_life_mtx held (and g_state_mtx NOT held).
+static void stop_body_life_locked() {
+    g_body_stop.store(true);
     if (g_body_thread.joinable()) {
-        if (g_body_running.load()) return;
         g_body_thread.join();
     }
+}
+
+static void start_body_life_locked() {
+    // A previous worker may still be running (e.g. after an async init-timeout stop):
+    // stop and join it before clearing the stop flag for the new one.
+    stop_body_life_locked();
     g_body_stop.store(false);
     g_body_init_state.store(0);
     g_body_thread = std::thread(run_body_tracking_loop);
-}
-
-static void stop_body_unlocked() {
-    g_body_stop.store(true);
-    std::thread to_join;
-    {
-        std::lock_guard<std::mutex> lk(g_state_mtx);
-        if (g_body_thread.joinable()) {
-            to_join = std::move(g_body_thread);
-        }
-    }
-    if (to_join.joinable()) {
-        to_join.join();
-    }
 }
 
 // ============================================================================
@@ -653,7 +676,10 @@ struct Ov580Session {
 
         auto stream_devs = find_ps4_winusb_paths(false, true);
         if (stream_devs.empty()) {
-            if (!upload_firmware_to_bootloader_once(5500u)) return false;
+            g_capture_phase.store(CAPTURE_PHASE_UPLOADING);
+            const bool uploaded = upload_firmware_to_bootloader_once(5500u);
+            g_capture_phase.store(CAPTURE_PHASE_OPENING);
+            if (!uploaded) return false;
             stream_devs = find_ps4_winusb_paths(false, true);
             if (stream_devs.empty()) return false;
         }
@@ -782,16 +808,24 @@ static void run_real_ov580_capture_loop() {
         g_led_dirty.store(false);
 
         Ov580Session sess;
+        g_capture_phase.store(CAPTURE_PHASE_OPENING);
         if (!sess.open(req_w, req_h, req_fps)) {
             g_capture_active.store(false);
+            g_capture_phase.store(CAPTURE_PHASE_FAILED);
             uint32_t st = probe_current_device_state();
             g_device_state.store(st);
-            publish_metadata_only(st, g_active_clients, false);
+            uint32_t clients = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_state_mtx);
+                clients = g_active_clients;
+            }
+            publish_metadata_only(st, clients, false);
             for (int i = 0; i < 10 && !g_capture_stop.load() && !g_shutdown.load(); ++i) Sleep(50);
             continue;
         }
 
         g_capture_active.store(true);
+        g_capture_phase.store(CAPTURE_PHASE_STREAMING);
         g_device_state.store(LPSCAM_STATE_STREAMING);
 
         const uint32_t xfer_bytes = sess.max_bytes_per_interval * ISO_PACKETS_PER_TRANSFER;
@@ -837,6 +871,9 @@ static void run_real_ov580_capture_loop() {
         uint32_t cur_pts = 0;
         uint32_t cur_urb = 0;
         uint32_t consecutive_err = 0;
+        // Set after a failed URB or a wait timeout: the isoch stream is no longer contiguous,
+        // so the next resubmit must use ContinueStream=FALSE (WinUSB rejects TRUE then).
+        bool resync = false;
 
         while (reg_ok && !g_capture_stop.load() && !g_shutdown.load() && !g_mode_dirty.load()) {
             if (g_led_dirty.exchange(false)) {
@@ -845,6 +882,11 @@ static void run_real_ov580_capture_loop() {
 
             DWORD w_res = WaitForSingleObject(evs[cur_urb], 400);
             if (w_res == WAIT_TIMEOUT) {
+                // Stream gap: drop the frame in progress so pre- and post-gap payload never merge
+                // into one torn frame. Publishing resumes at the next clean FID boundary.
+                resync = true;
+                frame_pos = 0;
+                last_fid = -1;
                 if (++consecutive_err >= 5u) break;
                 continue;
             }
@@ -852,7 +894,17 @@ static void run_real_ov580_capture_loop() {
 
             DWORD bytes_ret = 0;
             if (!api.GetOverlappedResult(sess.h_vs, &ovls[cur_urb], &bytes_ret, FALSE)) {
-                if (++consecutive_err >= 8u) break;
+                const DWORD urb_err = GetLastError();
+                // Device truly gone: reopen. Anything else (e.g. a transient xHCI
+                // ERROR_GEN_FAILURE under bus load) resyncs the stream, as frame_streamer.py does,
+                // and only a full ring of consecutive failures forces a reopen.
+                if (urb_err == ERROR_DEVICE_NOT_CONNECTED || urb_err == ERROR_BAD_COMMAND) break;
+                // The dropped URB may have carried the FID toggle or part of the frame: discard the
+                // frame in progress and only publish again after the next clean FID boundary.
+                resync = true;
+                frame_pos = 0;
+                last_fid = -1;
+                if (++consecutive_err >= ISO_NUM_TRANSFERS) break;
             } else {
                 consecutive_err = 0;
                 const uint8_t* base = urb_bufs[cur_urb].data();
@@ -888,12 +940,20 @@ static void run_real_ov580_capture_loop() {
 
             ResetEvent(evs[cur_urb]);
             BOOL ok_resub = api.ReadIsochPipeAsap(
-                isoch_handles[cur_urb], 0u, xfer_bytes, TRUE,
+                isoch_handles[cur_urb], 0u, xfer_bytes, resync ? FALSE : TRUE,
                 ISO_PACKETS_PER_TRANSFER, pkt_descs[cur_urb].data(), &ovls[cur_urb]
             );
             if (!ok_resub && GetLastError() != ERROR_IO_PENDING) {
-                break;
+                if (resync) break;
+                // ContinueStream=TRUE refused (stream gap): retry once as a fresh ASAP start
+                ResetEvent(evs[cur_urb]);
+                ok_resub = api.ReadIsochPipeAsap(
+                    isoch_handles[cur_urb], 0u, xfer_bytes, FALSE,
+                    ISO_PACKETS_PER_TRANSFER, pkt_descs[cur_urb].data(), &ovls[cur_urb]
+                );
+                if (!ok_resub && GetLastError() != ERROR_IO_PENDING) break;
             }
+            resync = false;
             cur_urb = (cur_urb + 1u) % ISO_NUM_TRANSFERS;
         }
 
@@ -909,14 +969,24 @@ static void run_real_ov580_capture_loop() {
         g_capture_active.store(false);
     }
 
+    g_capture_phase.store(CAPTURE_PHASE_IDLE);
     uint32_t st = probe_current_device_state();
     g_device_state.store(st);
     publish_metadata_only(st, 0, false);
 }
 
-static void start_capture_locked() {
-    if (g_capture_thread.joinable()) return;
+// Both require g_capture_life_mtx held (and g_state_mtx NOT held).
+static void stop_capture_life_locked() {
+    g_capture_stop.store(true);
+    if (g_capture_thread.joinable()) {
+        g_capture_thread.join();
+    }
+}
+
+static void start_capture_life_locked() {
+    stop_capture_life_locked(); // never clear the stop flag while an old worker may still run
     g_capture_stop.store(false);
+    g_capture_phase.store(CAPTURE_PHASE_OPENING);
     g_capture_thread = std::thread([]() {
         if (g_synthetic_mode) {
             run_synthetic_capture_loop();
@@ -926,18 +996,29 @@ static void start_capture_locked() {
     });
 }
 
-static void stop_capture_unlocked() {
-    g_capture_stop.store(true);
-    std::thread to_join;
+// Drops one video / body reference and stops the worker when it was the last one.
+static void release_video_client() {
+    std::lock_guard<std::mutex> life(g_capture_life_mtx);
+    bool should_stop = false;
     {
         std::lock_guard<std::mutex> lk(g_state_mtx);
-        if (g_capture_thread.joinable()) {
-            to_join = std::move(g_capture_thread);
-        }
+        if (g_active_clients > 0u) --g_active_clients;
+        if (g_hdr) g_hdr->active_clients = g_active_clients;
+        should_stop = (g_active_clients == 0u);
     }
-    if (to_join.joinable()) {
-        to_join.join();
+    if (should_stop) stop_capture_life_locked();
+}
+
+static void release_body_client() {
+    std::lock_guard<std::mutex> life(g_body_life_mtx);
+    bool should_stop = false;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mtx);
+        if (g_body_clients > 0u) --g_body_clients;
+        if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients;
+        should_stop = (g_body_clients == 0u);
     }
+    if (should_stop) stop_body_life_locked();
 }
 
 // ============================================================================
@@ -959,6 +1040,9 @@ static bool pipe_read_overlapped(HANDLE h_pipe, void* buf, DWORD len) {
         DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
         if (wr != WAIT_OBJECT_0) {
             CancelIoEx(h_pipe, &ovl);
+            // Wait for the kernel to release the stack OVERLAPPED before it goes out of scope
+            DWORD dummy = 0;
+            GetOverlappedResult(h_pipe, &ovl, &dummy, TRUE);
             CloseHandle(ovl.hEvent);
             return false;
         }
@@ -985,8 +1069,15 @@ static bool pipe_write_overlapped(HANDLE h_pipe, const void* buf, DWORD len) {
         }
         HANDLE waits[2] = { ovl.hEvent, g_stop_event };
         DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 2000);
-        if (wr != WAIT_OBJECT_0 || !GetOverlappedResult(h_pipe, &ovl, &sent, FALSE)) {
+        if (wr != WAIT_OBJECT_0) {
             CancelIoEx(h_pipe, &ovl);
+            // Wait for the kernel to release the stack OVERLAPPED before it goes out of scope
+            DWORD dummy = 0;
+            GetOverlappedResult(h_pipe, &ovl, &dummy, TRUE);
+            CloseHandle(ovl.hEvent);
+            return false;
+        }
+        if (!GetOverlappedResult(h_pipe, &ovl, &sent, FALSE)) {
             CloseHandle(ovl.hEvent);
             return false;
         }
@@ -1016,31 +1107,36 @@ static void handle_pipe_client(HANDLE h_pipe) {
         } else {
             switch (req.command) {
                 case LPSCAM_CMD_HELLO_VIDEO: {
-                    bool need_wait_ready = false;
                     {
-                        std::lock_guard<std::mutex> lk(g_state_mtx);
-                        if (!is_video_client) {
-                            is_video_client = true;
-                            ++g_active_clients;
-                            if (g_active_clients == 1u) {
-                                IspGeometry g = find_isp_geometry(req.arg0, req.arg1, req.arg2);
-                                g_req_w   = g.eye_w;
-                                g_req_h   = g.eye_h;
-                                g_req_fps = g.fps;
-                                g_led_desired.store(true);
-                                start_capture_locked();
-                                need_wait_ready = true;
+                        std::lock_guard<std::mutex> life(g_capture_life_mtx);
+                        bool first = false;
+                        {
+                            std::lock_guard<std::mutex> lk(g_state_mtx);
+                            if (!is_video_client) {
+                                is_video_client = true;
+                                ++g_active_clients;
+                                if (g_active_clients == 1u) {
+                                    IspGeometry g = find_isp_geometry(req.arg0, req.arg1, req.arg2);
+                                    g_req_w   = g.eye_w;
+                                    g_req_h   = g.eye_h;
+                                    g_req_fps = g.fps;
+                                    g_led_desired.store(true);
+                                    first = true;
+                                }
                             }
                         }
+                        if (first) start_capture_life_locked();
                     }
-                    if (need_wait_ready) {
-                        ULONGLONG dl = GetTickCount64() + 1200u;
-                        while (!g_capture_active.load() && GetTickCount64() < dl && !g_shutdown.load()) {
-                            Sleep(25);
-                        }
+                    // Wait for a terminal phase: a bootloader camera needs a multi-second firmware
+                    // upload + re-enumeration before it streams. This client's reference keeps the
+                    // worker alive meanwhile, and stop never interrupts an upload partway through.
+                    const ULONGLONG dl = GetTickCount64() + kHelloOpenWaitMs;
+                    while (!g_shutdown.load() && GetTickCount64() < dl) {
+                        const int ph = g_capture_phase.load();
+                        if (ph == CAPTURE_PHASE_STREAMING || ph == CAPTURE_PHASE_FAILED) break;
+                        Sleep(25);
                     }
-                    uint32_t st = probe_current_device_state();
-                    if (!g_capture_active.load() && st != LPSCAM_STATE_STREAMING && !g_synthetic_mode) {
+                    if (!g_synthetic_mode && !g_capture_active.load()) {
                         resp.status = LPSCAM_ERR_NO_DEVICE;
                     }
                     break;
@@ -1068,27 +1164,35 @@ static void handle_pipe_client(HANDLE h_pipe) {
                 case LPSCAM_CMD_ENABLE_BODY: {
                     bool want = (req.arg0 != 0u);
                     if (want) {
-                        bool wait_init = false;
+                        bool first_client = false;
                         {
-                            std::lock_guard<std::mutex> lk(g_state_mtx);
-                            if (!is_body_client) {
-                                is_body_client = true;
-                                ++g_body_clients;
-                                if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients;
-                                if (g_body_clients == 1u) {
-                                    start_body_locked();
-                                    wait_init = true;
+                            std::lock_guard<std::mutex> life(g_body_life_mtx);
+                            {
+                                std::lock_guard<std::mutex> lk(g_state_mtx);
+                                if (!is_body_client) {
+                                    is_body_client = true;
+                                    ++g_body_clients;
+                                    if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients;
+                                    first_client = (g_body_clients == 1u);
                                 }
                             }
+                            if (first_client) start_body_life_locked();
                         }
-                        if (wait_init) {
-                            ULONGLONG dl = GetTickCount64() + 10000u;
+                        // Every enabling client (not only the first) waits for the worker's init, so
+                        // a second client arriving mid-init is not failed and un-counted.
+                        {
+                            const ULONGLONG dl = GetTickCount64() + 10000u;
                             while (g_body_init_state.load() == 0 && GetTickCount64() < dl && !g_shutdown.load()) {
+                                {
+                                    std::lock_guard<std::mutex> lk(g_state_mtx);
+                                    if (g_body_clients == 0u) break;
+                                }
                                 Sleep(20);
                             }
                         }
                         const int init_st = g_body_init_state.load();
                         if (init_st != 1) {
+                            std::lock_guard<std::mutex> life(g_body_life_mtx);
                             bool stop_it = false;
                             {
                                 std::lock_guard<std::mutex> lk(g_state_mtx);
@@ -1101,9 +1205,11 @@ static void handle_pipe_client(HANDLE h_pipe) {
                             }
                             if (stop_it) {
                                 if (init_st == -1) {
-                                    stop_body_unlocked();
+                                    stop_body_life_locked();
                                 } else {
-                                    // Init timed out: request stop asynchronously so pipe never deadlocks
+                                    // Init timed out: request stop without joining so this pipe call
+                                    // returns. The thread stays in g_body_thread, and the next start
+                                    // joins it before clearing g_body_stop.
                                     g_body_stop.store(true);
                                     service_log("[LPSCamService] Body tracking init timed out (10s); requested async stop.");
                                 }
@@ -1113,17 +1219,10 @@ static void handle_pipe_client(HANDLE h_pipe) {
                             resp.status = LPSCAM_OK;
                         }
                     } else {
-                        bool stop_it = false;
-                        {
-                            std::lock_guard<std::mutex> lk(g_state_mtx);
-                            if (is_body_client) {
-                                is_body_client = false;
-                                if (g_body_clients > 0u) --g_body_clients;
-                                if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients;
-                                stop_it = (g_body_clients == 0u);
-                            }
+                        if (is_body_client) {
+                            is_body_client = false;
+                            release_body_client();
                         }
-                        if (stop_it) stop_body_unlocked();
                         resp.status = LPSCAM_OK;
                     }
                     break;
@@ -1154,29 +1253,53 @@ static void handle_pipe_client(HANDLE h_pipe) {
     CloseHandle(h_pipe);
 
     if (is_body_client) {
-        bool should_stop_body = false;
-        {
-            std::lock_guard<std::mutex> lk(g_state_mtx);
-            if (g_body_clients > 0u) --g_body_clients;
-            if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients;
-            should_stop_body = (g_body_clients == 0u);
-        }
-        if (should_stop_body) {
-            stop_body_unlocked();
+        release_body_client();
+    }
+    if (is_video_client) {
+        release_video_client();
+    }
+}
+
+static void reap_finished_client_threads() {
+    std::vector<std::thread> finished;
+    {
+        std::lock_guard<std::mutex> lk(g_client_threads_mtx);
+        for (auto it = g_client_threads.begin(); it != g_client_threads.end();) {
+            if (it->done->load()) {
+                finished.push_back(std::move(it->th));
+                it = g_client_threads.erase(it);
+            } else {
+                ++it;
+            }
         }
     }
+    for (auto& t : finished) {
+        if (t.joinable()) t.join();
+    }
+}
 
-    if (is_video_client) {
-        bool should_stop_capture = false;
-        {
-            std::lock_guard<std::mutex> lk(g_state_mtx);
-            if (g_active_clients > 0u) --g_active_clients;
-            if (g_hdr) g_hdr->active_clients = g_active_clients;
-            should_stop_capture = (g_active_clients == 0u);
-        }
-        if (should_stop_capture) {
-            stop_capture_unlocked();
-        }
+static void spawn_client_thread(HANDLE h_pipe) {
+    reap_finished_client_threads();
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    g_live_client_pipes.fetch_add(1u);
+    std::thread th([h_pipe, done]() {
+        handle_pipe_client(h_pipe);
+        g_live_client_pipes.fetch_sub(1u);
+        done->store(true);
+    });
+    std::lock_guard<std::mutex> lk(g_client_threads_mtx);
+    g_client_threads.push_back(ClientThread{ std::move(th), std::move(done) });
+}
+
+static void join_all_client_threads() {
+    // g_stop_event is set by now: every client wakes from its pipe wait and runs its exit path.
+    std::vector<ClientThread> all;
+    {
+        std::lock_guard<std::mutex> lk(g_client_threads_mtx);
+        all.swap(g_client_threads);
+    }
+    for (auto& ct : all) {
+        if (ct.th.joinable()) ct.th.join();
     }
 }
 
@@ -1224,21 +1347,16 @@ int wmain(int argc, wchar_t** argv) {
 
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
-    if (!init_shared_memory()) {
-        service_log("[LPSCamService] Failed to initialize shared memory (err=%lu)", GetLastError());
-        cleanup_shared_memory();
-        CloseHandle(g_stop_event);
-        return 2;
-    }
-    service_log("[LPSCamService] Started (%s, managed=%d, synthetic=%d, global_shm=%d)",
-                kServiceVersion, g_managed_mode ? 1 : 0, g_synthetic_mode ? 1 : 0, g_shm_uses_global ? 1 : 0);
-
     SecurityAttributesGuard sa_pipe(SDDL_PIPE_RW);
-
-    while (!g_shutdown.load()) {
-        HANDLE h_pipe = CreateNamedPipeW(
+    auto create_pipe_instance = [&](bool first) -> HANDLE {
+        // FILE_FLAG_FIRST_PIPE_INSTANCE whenever the service holds no other instance of the name
+        // (it fails if any instance exists, ours included). The listening loop never leaves the
+        // name without an instance, so a squatter cannot slip in between instances.
+        const DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
+                                (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0u);
+        return CreateNamedPipeW(
             g_names.pipe_name.c_str(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            open_mode,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES,
             4096,
@@ -1246,6 +1364,47 @@ int wmain(int argc, wchar_t** argv) {
             0,
             g_names.custom_namespace ? nullptr : sa_pipe.get()
         );
+    };
+
+    // Claim the control pipe name BEFORE touching shared memory: if the first instance cannot
+    // be created, another process (a second service or a squatter) owns the name, and we must
+    // neither serve nor re-initialize (memset) the headers of a mapping it may be using.
+    HANDLE pending_pipe = create_pipe_instance(true);
+    if (pending_pipe == INVALID_HANDLE_VALUE) {
+        service_log("[LPSCamService] Control pipe already exists (err=%lu); another process owns it. Exiting.",
+                    GetLastError());
+        CloseHandle(g_stop_event);
+        return 3;
+    }
+
+    if (!init_shared_memory()) {
+        service_log("[LPSCamService] Failed to initialize shared memory (err=%lu)", GetLastError());
+        CloseHandle(pending_pipe);
+        cleanup_shared_memory();
+        CloseHandle(g_stop_event);
+        return 2;
+    }
+    service_log("[LPSCamService] Started (%s, managed=%d, synthetic=%d, global_shm=%d)",
+                kServiceVersion, g_managed_mode ? 1 : 0, g_synthetic_mode ? 1 : 0, g_shm_uses_global ? 1 : 0);
+
+    while (!g_shutdown.load()) {
+        HANDLE h_pipe = pending_pipe;
+        pending_pipe = INVALID_HANDLE_VALUE;
+        if (h_pipe == INVALID_HANDLE_VALUE) {
+            // Only reached when a replacement instance could not be pre-created. If the name is
+            // free, FIRST_PIPE_INSTANCE re-claims it; a non-first instance is only safe while one
+            // of our client threads still holds an instance of the name.
+            h_pipe = create_pipe_instance(true);
+            if (h_pipe == INVALID_HANDLE_VALUE) {
+                if (g_live_client_pipes.load() == 0u) {
+                    service_log("[LPSCamService] Control pipe name lost to another process (err=%lu). Shutting down.",
+                                GetLastError());
+                    g_shutdown.store(true);
+                    break;
+                }
+                h_pipe = create_pipe_instance(false);
+            }
+        }
         if (h_pipe == INVALID_HANDLE_VALUE) {
             Sleep(100);
             continue;
@@ -1266,22 +1425,51 @@ int wmain(int argc, wchar_t** argv) {
                     connected = GetOverlappedResult(h_pipe, &ovl, &dummy, FALSE);
                 } else {
                     CancelIoEx(h_pipe, &ovl);
+                    // Wait for the kernel to release the stack OVERLAPPED before reuse / close
+                    DWORD dummy = 0;
+                    GetOverlappedResult(h_pipe, &ovl, &dummy, TRUE);
                     g_shutdown.store(true);
                 }
             }
         }
         if (ovl.hEvent) CloseHandle(ovl.hEvent);
 
-        if (connected && !g_shutdown.load()) {
-            std::thread(handle_pipe_client, h_pipe).detach();
+        if (g_shutdown.load()) {
+            CloseHandle(h_pipe);
+            break;
+        }
+        if (connected) {
+            // Create the next listening instance while this one still holds the name, then hand
+            // this one to its client thread.
+            pending_pipe = create_pipe_instance(false);
+            spawn_client_thread(h_pipe);
+        } else if (DisconnectNamedPipe(h_pipe)) {
+            // e.g. ERROR_NO_DATA (client connected and closed at once): reuse the same instance
+            // instead of closing it, so the name is never left without an instance.
+            pending_pipe = h_pipe;
+            Sleep(1);
         } else {
+            pending_pipe = create_pipe_instance(false);
             CloseHandle(h_pipe);
         }
     }
 
-    stop_body_unlocked();
-    stop_capture_unlocked();
+    // Make sure every waiter sees the stop (also when we left the loop on a pipe error)
+    g_shutdown.store(true);
+    SetEvent(g_stop_event);
+
+    // Join client threads first: their exit paths touch g_hdr / g_body_hdr and stop workers.
+    join_all_client_threads();
+    {
+        std::lock_guard<std::mutex> life(g_body_life_mtx);
+        stop_body_life_locked();
+    }
+    {
+        std::lock_guard<std::mutex> life(g_capture_life_mtx);
+        stop_capture_life_locked();
+    }
     cleanup_shared_memory();
+    if (pending_pipe != INVALID_HANDLE_VALUE) CloseHandle(pending_pipe);
     CloseHandle(g_stop_event);
     return 0;
 }

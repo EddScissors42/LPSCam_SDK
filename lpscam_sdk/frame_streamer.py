@@ -76,6 +76,10 @@ def demux_stereo_frame_yuy2(
     Returns (left_yuy2, right_yuy2), each of shape (eye_h, eye_w, 2) with dtype=uint8.
     When `dst_left` and `dst_right` are supplied with shape `(eye_h, eye_w, 2)` and dtype `uint8`,
     copies directly into them with zero heap allocation.
+
+    Eye names follow the PS4 Camera labels, not the stereo-geometry convention. For stereo
+    the RIGHT plane is the geometric LEFT camera of the pair (the scene appears ~d px further
+    right in it). Disparity d = u_right - u_left >= 0 and depth Z = f * B / d.
     """
     image_bytes = geom.eye_h * geom.row_bytes
     if raw_frame_buffer.size < image_bytes:

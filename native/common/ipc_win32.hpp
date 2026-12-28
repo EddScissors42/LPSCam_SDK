@@ -107,13 +107,24 @@ private:
 
 /*
  * Least-privilege SDDL strings for Session 0 (LocalSystem) -> Session N (Authenticated Users):
- *   - Pipe:  SYSTEM + Admins = Full, Authenticated Users = Generic Read/Write
+ *   - Pipe:  SYSTEM + Admins = Full, Authenticated Users = Generic Read/Write. GRGW is kept on
+ *            purpose: every LPSCam.dll shipped so far opens the pipe with GENERIC_READ |
+ *            GENERIC_WRITE (which includes FILE_APPEND_DATA / FILE_WRITE_EA), and a narrower ACE
+ *            would deny those clients with ERROR_ACCESS_DENIED. Name squatting is blocked instead
+ *            by the service itself: it claims the name with FILE_FLAG_FIRST_PIPE_INSTANCE and never
+ *            leaves the name without a live instance (see the listening loop in service/main.cpp).
  *   - SHM:   SYSTEM + Admins = Full, Authenticated Users = READ_CONTROL | FILE_MAP_READ (0x00020004)
  *   - Event: SYSTEM + Admins = Full, Authenticated Users = SYNCHRONIZE | EVENT_QUERY_STATE (0x00100001)
  */
 inline constexpr const wchar_t* SDDL_PIPE_RW        = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
 inline constexpr const wchar_t* SDDL_SHM_READONLY   = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00020004;;;AU)";
 inline constexpr const wchar_t* SDDL_EVENT_WAITONLY = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;AU)";
+
+// Least-privilege access mask the current LPSCam.dll uses to open the control pipe: read + write
+// data + write attributes (needed by SetNamedPipeHandleState(PIPE_READMODE_MESSAGE)). It does not
+// request FILE_APPEND_DATA (FILE_CREATE_PIPE_INSTANCE). Older DLLs still open with GENERIC_WRITE,
+// which SDDL_PIPE_RW keeps granting for compatibility.
+inline constexpr DWORD LPSCAM_PIPE_CLIENT_ACCESS = GENERIC_READ | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
 
 inline uint64_t monotonic_us() {
     static LARGE_INTEGER freq = []() {
@@ -126,7 +137,13 @@ inline uint64_t monotonic_us() {
     if (freq.QuadPart <= 0) {
         return 0;
     }
-    return static_cast<uint64_t>((now.QuadPart * 1000000LL) / freq.QuadPart);
+    // Split into whole seconds + remainder so the multiply never overflows int64
+    // (the naive QuadPart * 1e6 overflows after ~10.7 days of uptime at the 10 MHz QPC).
+    const uint64_t f = static_cast<uint64_t>(freq.QuadPart);
+    const uint64_t t = static_cast<uint64_t>(now.QuadPart < 0 ? 0 : now.QuadPart);
+    const uint64_t q = t / f;
+    const uint64_t r = t % f;
+    return q * 1000000ull + (r * 1000000ull) / f;
 }
 
 inline DWORD current_windows_session_id() {

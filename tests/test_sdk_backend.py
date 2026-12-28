@@ -138,5 +138,48 @@ class TestDiagSink(unittest.TestCase):
         self.assertEqual(received, [("INFO", "msg-1"), ("WARN", "msg-3")])
 
 
+class TestServiceBackendCloseOrdering(unittest.TestCase):
+    def test_stop_waits_for_in_flight_dll_call_before_close(self):
+        """LPSCam_Close must not run while another thread is inside a DLL call on the handle."""
+        import threading
+        import time
+
+        from lpscam_sdk import LPSCamServiceBackend
+
+        events: list[str] = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        class _FakeDll:
+            def LPSCam_SetLed(self, _h, _on):
+                events.append("call_begin")
+                entered.set()
+                release.wait(2.0)
+                events.append("call_end")
+                return 0
+
+            def LPSCam_Close(self, _h):
+                events.append("close")
+
+        backend = LPSCamServiceBackend(target_w=640, target_h=400, target_fps=60)
+        backend._dll = _FakeDll()
+        backend._handle = 0x1234
+
+        caller = threading.Thread(target=lambda: backend.usb_dev.set_led(False), daemon=True)
+        caller.start()
+        self.assertTrue(entered.wait(2.0))
+        stopper = threading.Thread(target=backend.stop, daemon=True)
+        stopper.start()
+        time.sleep(0.1)
+        self.assertNotIn("close", events)  # stop() is draining, not closing
+        release.set()
+        caller.join(2.0)
+        stopper.join(2.0)
+        self.assertEqual(events, ["call_begin", "call_end", "close"])
+        # After stop(), no new call reaches the DLL
+        self.assertFalse(backend.usb_dev.set_led(True))
+        self.assertEqual(events, ["call_begin", "call_end", "close"])
+
+
 if __name__ == "__main__":
     unittest.main()

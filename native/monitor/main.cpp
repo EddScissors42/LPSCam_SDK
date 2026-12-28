@@ -47,9 +47,15 @@ struct CmNotifyFilterDeviceInterface {
     DWORD FilterType; // 0 = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE
     DWORD Reserved;
     GUID  ClassGuid;
-    BYTE  Padding[416]; // Ensure union size >= sizeof(CM_NOTIFY_FILTER) (448 bytes)
+    // The real CM_NOTIFY_FILTER union is sized by WCHAR InstanceId[MAX_DEVICE_ID_LEN=200]
+    // (400 bytes), so the whole struct is 16 + 400 = 416 bytes. cfgmgr32 rejects any other
+    // cbSize with CR_INVALID_DATA, so the mirror must match exactly.
+    BYTE  Padding[400 - sizeof(GUID)];
 };
 #pragma pack(pop)
+static_assert(sizeof(CmNotifyFilterDeviceInterface) == 416,
+              "CmNotifyFilterDeviceInterface must match sizeof(CM_NOTIFY_FILTER) (416 bytes)");
+constexpr DWORD kCrSuccess = 0u; // CR_SUCCESS
 
 using FnCmNotifyCb  = DWORD(CALLBACK*)(PVOID, PVOID, DWORD, PVOID, DWORD);
 using FnCmRegNotify = DWORD(WINAPI*)(const CmNotifyFilterDeviceInterface*, PVOID, FnCmNotifyCb, PVOID*);
@@ -182,13 +188,23 @@ static void run_monitor_loop() {
             f1.cbSize     = sizeof(f1);
             f1.FilterType = 0u; // CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE
             f1.ClassGuid  = GUID_DEVINTERFACE_USB_DEV;
-            pReg(&f1, nullptr, pnp_notify_callback, &reg_usb);
+            DWORD cr_usb = pReg(&f1, nullptr, pnp_notify_callback, &reg_usb);
+            if (cr_usb != kCrSuccess) {
+                reg_usb = nullptr;
+                service_log("[LPSCamMonitor] CM_Register_Notification(USB) failed (cr=0x%lX); falling back to 3 s polling.",
+                            static_cast<unsigned long>(cr_usb));
+            }
 
             CmNotifyFilterDeviceInterface f2{};
             f2.cbSize     = sizeof(f2);
             f2.FilterType = 0u;
             f2.ClassGuid  = GUID_PS4_WINUSB;
-            pReg(&f2, nullptr, pnp_notify_callback, &reg_ps4);
+            DWORD cr_ps4 = pReg(&f2, nullptr, pnp_notify_callback, &reg_ps4);
+            if (cr_ps4 != kCrSuccess) {
+                reg_ps4 = nullptr;
+                service_log("[LPSCamMonitor] CM_Register_Notification(PS4 WinUSB) failed (cr=0x%lX); falling back to 3 s polling.",
+                            static_cast<unsigned long>(cr_ps4));
+            }
         }
     }
 

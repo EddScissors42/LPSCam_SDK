@@ -63,6 +63,11 @@ typedef enum LPSCamDeviceState {
     LPSCAM_STATE_STREAMING      = 4
 } LPSCamDeviceState;
 
+/*
+ * Eye names follow the PS4 Camera labels, not stereo-geometry convention. For stereo the
+ * RIGHT plane is the geometric LEFT camera of the pair (the scene appears ~d px further right
+ * in it). Disparity d = u_right - u_left >= 0; depth Z = f * B / d.
+ */
 typedef enum LPSCamEye {
     LPSCAM_EYE_RIGHT    = 0,
     LPSCAM_EYE_LEFT     = 1,
@@ -193,6 +198,9 @@ LPSCAM_API void LPSCAM_CALL LPSCam_Close(LPSCamHandle handle);
  * Copies the latest stereo YUY2 planes (left and/or right) from shared memory.
  * Either left_yuy2 or right_yuy2 may be NULL if that eye is not needed.
  * Waits up to timeout_ms for a new frame (0 = non-blocking check for new frame).
+ * Eye names follow the PS4 Camera labels: for stereo the RIGHT plane is the geometric LEFT
+ * camera of the pair (scene appears ~d px further right in it); disparity
+ * d = u_right - u_left >= 0; Z = f * B / d.
  */
 LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadStereoYuy2(
     LPSCamHandle handle,

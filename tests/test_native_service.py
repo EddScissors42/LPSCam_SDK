@@ -25,7 +25,9 @@ if str(ROOT_DIR) not in sys.path:
 
 
 def _ensure_native_built() -> Path:
-    native_dir = ROOT_DIR / "build" / "native"
+    # LPSCAM_NATIVE_TEST_DIR points the tests at a private build (native/build_native.py --out-dir)
+    override = os.environ.get("LPSCAM_NATIVE_TEST_DIR", "").strip()
+    native_dir = Path(override) if override else ROOT_DIR / "build" / "native"
     needed = ("LPSCamMonitor.exe", "LPSCamService.exe", "LPSCam.dll", "LPSCam.lib")
     if all((native_dir / n).is_file() for n in needed):
         return native_dir
@@ -251,6 +253,89 @@ class TestNativeServiceAndDll(unittest.TestCase):
                 svc_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 svc_proc.kill()
+
+    def test_stale_handle_idle_body_timeout_squatting_and_graceful_stop(self):
+        """Stale handles are rejected, idle LPB1 honors timeouts, the pipe name cannot be
+        claimed twice, and the stop event shuts the service down cleanly with a client attached."""
+        import ctypes
+        from lpscam_sdk import LPSCamServiceBackend, query_service_status
+        from lpscam_sdk.service_client import _LPSCamBodyFrame
+
+        ns = f"lc_{secrets.token_hex(4)}"
+        env = dict(os.environ)
+        env["LPSCAM_IPC_NAMESPACE"] = ns
+        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "LPSCam.dll")
+        svc_exe = str(self.native_dir / "LPSCamService.exe")
+
+        svc_proc = subprocess.Popen(
+            [svc_exe, "--console", "--managed", "--test-synthetic"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            with mock.patch.dict(os.environ, {"LPSCAM_IPC_NAMESPACE": ns, "LPSCAM_DLL_PATH": env["LPSCAM_DLL_PATH"]}):
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and query_service_status() is None:
+                    time.sleep(0.05)
+                self.assertIsNotNone(query_service_status())
+
+                # A second service on the same namespace must refuse to start (pipe already owned)
+                dup = subprocess.run(
+                    [svc_exe, "--console", "--test-synthetic"],
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+                self.assertEqual(dup.returncode, 3)
+                self.assertEqual(query_service_status()["active_clients"], 0)
+
+                cam = LPSCamServiceBackend(target_w=640, target_h=400, target_fps=60)
+                self.assertTrue(cam.start())
+                dll = cam._dll
+                self.assertIsNotNone(dll)
+
+                # Closed handle -> LPSCAM_ERR_INVALID_ARG, never a use-after-free
+                raw = ctypes.c_void_p(0)
+                self.assertEqual(int(dll.LPSCam_Open(ctypes.byref(raw), None)), 0)
+                self.assertTrue(raw.value)
+                dll.LPSCam_Close(raw)
+                self.assertEqual(int(dll.LPSCam_SetLed(raw, 1)), -1)
+                dll.LPSCam_Close(raw)  # double close is a no-op
+
+                # Idle LPB1 (provider NONE after disable) must block for timeout_ms, not spin
+                self.assertTrue(cam.enable_body_tracking(True))
+                self.assertTrue(cam.enable_body_tracking(False))
+                bf = _LPSCamBodyFrame()
+                bf.struct_size = ctypes.sizeof(_LPSCamBodyFrame)
+                t0 = time.monotonic()
+                rc = int(dll.LPSCam_ReadBodyFrame(ctypes.c_void_p(cam._handle), ctypes.byref(bf), 200))
+                elapsed = time.monotonic() - t0
+                self.assertEqual(rc, -4)
+                self.assertGreaterEqual(elapsed, 0.15)
+
+                # Graceful stop while a client is still connected
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+                kernel32.OpenEventW.restype = ctypes.c_void_p
+                kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+                kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+                h_ev = kernel32.OpenEventW(0x0002, 0, f"Local\\LPSCamServiceStop_{ns}")
+                self.assertTrue(h_ev, "managed stop event not found")
+                try:
+                    kernel32.SetEvent(h_ev)
+                finally:
+                    kernel32.CloseHandle(h_ev)
+                self.assertEqual(svc_proc.wait(timeout=5), 0)
+                cam.stop()
+        finally:
+            if svc_proc.poll() is None:
+                svc_proc.terminate()
+                try:
+                    svc_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    svc_proc.kill()
 
     def test_real_onnx_runtime_directml_or_cpu_inference(self):
         ort_dll = ROOT_DIR / "build" / "onnx_runtime" / "onnxruntime.dll"

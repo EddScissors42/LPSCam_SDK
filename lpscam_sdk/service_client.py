@@ -5,12 +5,13 @@ Supports zero-copy stereo video (`Global\\LPSCamVideo`) and on-demand ONNX Runti
 """
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 from pathlib import Path
 import sys
 import threading
-from typing import Optional
+from typing import Iterator, Optional
 
 import cv2
 import numpy as np
@@ -23,6 +24,8 @@ LPSCAM_OK = 0
 LPSCAM_ERR_NO_SERVICE = -2
 LPSCAM_ERR_NO_FRAME = -4
 LPSCAM_ERR_UNSUPPORTED = -6
+
+_STOP_DRAIN_TIMEOUT_S = 1.0
 
 LPSCAM_MAX_WIDTH = 1280
 LPSCAM_MAX_HEIGHT = 800
@@ -349,6 +352,8 @@ class LPSCamServiceBackend:
         self._dll: Optional[ctypes.CDLL] = None
         self._handle: Optional[int] = None
         self._handle_lock = threading.RLock()
+        self._idle_cv = threading.Condition(self._handle_lock)
+        self._in_flight = 0
         self._closing = False
         self._bgr_buf = np.empty((LPSCAM_MAX_HEIGHT, LPSCAM_MAX_WIDTH * 2, 3), dtype=np.uint8)
         self._left_yuy2 = np.empty(LPSCAM_MAX_EYE_YUY2_BYTES, dtype=np.uint8)
@@ -360,11 +365,28 @@ class LPSCamServiceBackend:
         self._body_enabled = False
         self.usb_dev = _ServiceUsbDevProxy(self)
 
-    def _snapshot_handle(self) -> tuple[Optional[ctypes.CDLL], Optional[int]]:
+    @contextlib.contextmanager
+    def _call_slot(self) -> Iterator[tuple[Optional[ctypes.CDLL], Optional[int]]]:
+        """Yields (dll, handle) for one DLL call and counts it as in flight.
+
+        stop() waits for in-flight calls to drain before LPSCam_Close, so a handle is never
+        closed under a concurrent call (yields (None, None) once closing has started).
+        """
         with self._handle_lock:
             if self._closing or self._dll is None or not self._handle:
-                return None, None
-            return self._dll, self._handle
+                dll, handle = None, None
+            else:
+                dll, handle = self._dll, self._handle
+                self._in_flight += 1
+        try:
+            yield dll, handle
+        finally:
+            if handle:
+                with self._handle_lock:
+                    self._in_flight -= 1
+                    if self._in_flight <= 0:
+                        self._in_flight = 0
+                        self._idle_cv.notify_all()
 
     def start(self) -> bool:
         dll = _load_lpscam_dll()
@@ -406,6 +428,11 @@ class LPSCamServiceBackend:
             handle = self._handle
             self._handle = None
             self._body_enabled = False
+            # Let calls already inside the DLL finish before the handle is closed. Reads are
+            # bounded at 50 ms; the wait is capped so a long ENABLE_BODY cannot hang stop():
+            # past the cap, LPSCam_Close cancels it (LPSCam.dll keeps the handle alive until
+            # that call returns, so a late close is still safe).
+            self._idle_cv.wait_for(lambda: self._in_flight == 0, timeout=_STOP_DRAIN_TIMEOUT_S)
         # Closing the pipe handle via LPSCam_Close immediately cancels any in-flight
         # pipe call (<1ms) and causes LPSCamService to release both video & body refcounts.
         if dll is not None and handle:
@@ -422,168 +449,168 @@ class LPSCamServiceBackend:
             self.eye = eye
 
     def _set_led_remote(self, on: bool) -> bool:
-        dll, handle = self._snapshot_handle()
-        if dll is None or not handle:
-            return False
-        rc = int(dll.LPSCam_SetLed(ctypes.c_void_p(handle), 1 if on else 0))
-        return rc == LPSCAM_OK
+        with self._call_slot() as (dll, handle):
+            if dll is None or not handle:
+                return False
+            rc = int(dll.LPSCam_SetLed(ctypes.c_void_p(handle), 1 if on else 0))
+            return rc == LPSCAM_OK
 
     def read_frame(self, only_new: bool = False) -> Optional[np.ndarray]:
-        dll, handle = self._snapshot_handle()
-        if dll is None or not handle:
-            return None
-        eye_enum = _EYE_TO_ENUM.get(self.eye, 0)
-        meta = _LPSCamFrameMeta()
-        meta.struct_size = ctypes.sizeof(_LPSCamFrameMeta)
-        flat_ptr = self._bgr_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
-        timeout_ms = 0 if only_new else 50
-        rc = int(
-            dll.LPSCam_ReadColorBgr(
-                ctypes.c_void_p(handle),
-                eye_enum,
-                flat_ptr,
-                int(self._bgr_buf.nbytes),
-                ctypes.byref(meta),
-                timeout_ms,
+        with self._call_slot() as (dll, handle):
+            if dll is None or not handle:
+                return None
+            eye_enum = _EYE_TO_ENUM.get(self.eye, 0)
+            meta = _LPSCamFrameMeta()
+            meta.struct_size = ctypes.sizeof(_LPSCamFrameMeta)
+            flat_ptr = self._bgr_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            timeout_ms = 0 if only_new else 50
+            rc = int(
+                dll.LPSCam_ReadColorBgr(
+                    ctypes.c_void_p(handle),
+                    eye_enum,
+                    flat_ptr,
+                    int(self._bgr_buf.nbytes),
+                    ctypes.byref(meta),
+                    timeout_ms,
+                )
             )
-        )
-        if rc == LPSCAM_ERR_NO_FRAME:
-            return None if only_new else self._last_frame
-        if rc != LPSCAM_OK or meta.width == 0 or meta.height == 0:
-            return None
+            if rc == LPSCAM_ERR_NO_FRAME:
+                return None if only_new else self._last_frame
+            if rc != LPSCAM_OK or meta.width == 0 or meta.height == 0:
+                return None
 
-        self.actual_width = int(meta.width // 2) if self.eye == EYE_BOTH_SBS else int(meta.width)
-        self.actual_height = int(meta.height)
-        self.actual_fps = int(meta.fps) or self.actual_fps
+            self.actual_width = int(meta.width // 2) if self.eye == EYE_BOTH_SBS else int(meta.width)
+            self.actual_height = int(meta.height)
+            self.actual_fps = int(meta.fps) or self.actual_fps
 
-        nbytes = int(meta.height) * int(meta.width) * 3
-        view = np.frombuffer(self._bgr_buf.data, dtype=np.uint8, count=nbytes).reshape(
-            (int(meta.height), int(meta.width), 3)
-        )
-        frame = view.copy()
-        self._last_frame = frame
-        return frame
+            nbytes = int(meta.height) * int(meta.width) * 3
+            view = np.frombuffer(self._bgr_buf.data, dtype=np.uint8, count=nbytes).reshape(
+                (int(meta.height), int(meta.width), 3)
+            )
+            frame = view.copy()
+            self._last_frame = frame
+            return frame
 
     def read_stereo_frames(self, only_new: bool = False) -> Optional[tuple[np.ndarray, np.ndarray]]:
-        dll, handle = self._snapshot_handle()
-        if dll is None or not handle:
-            return None
-        meta = _LPSCamFrameMeta()
-        meta.struct_size = ctypes.sizeof(_LPSCamFrameMeta)
-        timeout_ms = 0 if only_new else 50
-        rc = int(
-            dll.LPSCam_ReadStereoYuy2(
-                ctypes.c_void_p(handle),
-                self._left_yuy2.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                int(self._left_yuy2.nbytes),
-                self._right_yuy2.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                int(self._right_yuy2.nbytes),
-                ctypes.byref(meta),
-                timeout_ms,
+        with self._call_slot() as (dll, handle):
+            if dll is None or not handle:
+                return None
+            meta = _LPSCamFrameMeta()
+            meta.struct_size = ctypes.sizeof(_LPSCamFrameMeta)
+            timeout_ms = 0 if only_new else 50
+            rc = int(
+                dll.LPSCam_ReadStereoYuy2(
+                    ctypes.c_void_p(handle),
+                    self._left_yuy2.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    int(self._left_yuy2.nbytes),
+                    self._right_yuy2.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    int(self._right_yuy2.nbytes),
+                    ctypes.byref(meta),
+                    timeout_ms,
+                )
             )
-        )
-        if rc != LPSCAM_OK or meta.width == 0 or meta.height == 0:
-            return None
+            if rc != LPSCAM_OK or meta.width == 0 or meta.height == 0:
+                return None
 
-        h, w = int(meta.height), int(meta.width)
-        n = h * w * 2
-        ly = self._left_yuy2[:n].reshape((h, w, 2))
-        ry = self._right_yuy2[:n].reshape((h, w, 2))
-        return cv2.cvtColor(ly, cv2.COLOR_YUV2BGR_YUY2), cv2.cvtColor(ry, cv2.COLOR_YUV2BGR_YUY2)
+            h, w = int(meta.height), int(meta.width)
+            n = h * w * 2
+            ly = self._left_yuy2[:n].reshape((h, w, 2))
+            ry = self._right_yuy2[:n].reshape((h, w, 2))
+            return cv2.cvtColor(ly, cv2.COLOR_YUV2BGR_YUY2), cv2.cvtColor(ry, cv2.COLOR_YUV2BGR_YUY2)
 
     # =========================================================================
     # API v2 — On-Demand ONNX Runtime Body Tracking & Silhouette Mask
     # =========================================================================
     def enable_body_tracking(self, enabled: bool) -> bool:
-        dll, handle = self._snapshot_handle()
-        if dll is None or not handle or not hasattr(dll, "LPSCam_EnableBodyTracking"):
+        with self._call_slot() as (dll, handle):
+            if dll is None or not handle or not hasattr(dll, "LPSCam_EnableBodyTracking"):
+                return False
+            rc = int(dll.LPSCam_EnableBodyTracking(ctypes.c_void_p(handle), 1 if enabled else 0))
+            if rc == LPSCAM_OK:
+                with self._handle_lock:
+                    self._body_enabled = bool(enabled)
+                if not enabled:
+                    self._last_body = None
+                    self._last_mask = None
+                return True
             return False
-        rc = int(dll.LPSCam_EnableBodyTracking(ctypes.c_void_p(handle), 1 if enabled else 0))
-        if rc == LPSCAM_OK:
-            with self._handle_lock:
-                self._body_enabled = bool(enabled)
-            if not enabled:
-                self._last_body = None
-                self._last_mask = None
-            return True
-        return False
 
     def read_body_frame(self, only_new: bool = False) -> Optional[dict]:
-        dll, handle = self._snapshot_handle()
-        if dll is None or not handle or not hasattr(dll, "LPSCam_ReadBodyFrame"):
-            return None
-        raw = _LPSCamBodyFrame()
-        raw.struct_size = ctypes.sizeof(_LPSCamBodyFrame)
-        timeout_ms = 0 if only_new else 50
-        rc = int(dll.LPSCam_ReadBodyFrame(ctypes.c_void_p(handle), ctypes.byref(raw), timeout_ms))
-        if rc == LPSCAM_ERR_NO_FRAME:
-            return None if only_new else self._last_body
-        if rc != LPSCAM_OK:
-            return None
+        with self._call_slot() as (dll, handle):
+            if dll is None or not handle or not hasattr(dll, "LPSCam_ReadBodyFrame"):
+                return None
+            raw = _LPSCamBodyFrame()
+            raw.struct_size = ctypes.sizeof(_LPSCamBodyFrame)
+            timeout_ms = 0 if only_new else 50
+            rc = int(dll.LPSCam_ReadBodyFrame(ctypes.c_void_p(handle), ctypes.byref(raw), timeout_ms))
+            if rc == LPSCAM_ERR_NO_FRAME:
+                return None if only_new else self._last_body
+            if rc != LPSCAM_OK:
+                return None
 
-        bodies: list[dict] = []
-        for idx in range(LPSCAM_MAX_BODIES):
-            slot = raw.bodies[idx]
-            if not slot.tracked:
-                continue
-            lm = np.ctypeslib.as_array(slot.landmarks).view(np.float32).reshape((LPSCAM_LANDMARK_COUNT, 5)).copy()
-            wl = np.ctypeslib.as_array(slot.world_landmarks).view(np.float32).reshape((LPSCAM_LANDMARK_COUNT, 3)).copy()
-            bodies.append(
-                {
-                    "slot": idx,
-                    "body_id": int(slot.body_id),
-                    "presence_score": float(slot.presence_score),
-                    "depth_source": _DEPTH_SOURCE_NAMES.get(int(slot.depth_source), "None"),
-                    "center_x_m": float(slot.center_x_m),
-                    "center_y_m": float(slot.center_y_m),
-                    "depth_m": float(slot.depth_m),
-                    "bbox": tuple(float(slot.bbox[k]) for k in range(4)),
-                    "energy_raw": float(slot.energy_raw),
-                    "energy_norm": float(slot.energy_norm),
-                    "landmarks": lm,
-                    "world_landmarks": wl,
-                }
-            )
+            bodies: list[dict] = []
+            for idx in range(LPSCAM_MAX_BODIES):
+                slot = raw.bodies[idx]
+                if not slot.tracked:
+                    continue
+                lm = np.ctypeslib.as_array(slot.landmarks).view(np.float32).reshape((LPSCAM_LANDMARK_COUNT, 5)).copy()
+                wl = np.ctypeslib.as_array(slot.world_landmarks).view(np.float32).reshape((LPSCAM_LANDMARK_COUNT, 3)).copy()
+                bodies.append(
+                    {
+                        "slot": idx,
+                        "body_id": int(slot.body_id),
+                        "presence_score": float(slot.presence_score),
+                        "depth_source": _DEPTH_SOURCE_NAMES.get(int(slot.depth_source), "None"),
+                        "center_x_m": float(slot.center_x_m),
+                        "center_y_m": float(slot.center_y_m),
+                        "depth_m": float(slot.depth_m),
+                        "bbox": tuple(float(slot.bbox[k]) for k in range(4)),
+                        "energy_raw": float(slot.energy_raw),
+                        "energy_norm": float(slot.energy_norm),
+                        "landmarks": lm,
+                        "world_landmarks": wl,
+                    }
+                )
 
-        out = {
-            "seq": int(raw.seq),
-            "flags": int(raw.flags),
-            "skalitz_active": bool(raw.flags & 0x04),
-            "timestamp_us": int(raw.timestamp_us),
-            "source_video_seq": int(raw.source_video_seq),
-            "tracked_mask": int(raw.tracked_mask),
-            "active_body_clients": int(raw.active_body_clients),
-            "provider_id": int(raw.provider_id),
-            "provider": _PROVIDER_NAMES.get(int(raw.provider_id), "None"),
-            "inference_ms": float(raw.inference_ms),
-            "bodies": bodies,
-        }
-        self._last_body = out
-        return out
+            out = {
+                "seq": int(raw.seq),
+                "flags": int(raw.flags),
+                "skalitz_active": bool(raw.flags & 0x04),
+                "timestamp_us": int(raw.timestamp_us),
+                "source_video_seq": int(raw.source_video_seq),
+                "tracked_mask": int(raw.tracked_mask),
+                "active_body_clients": int(raw.active_body_clients),
+                "provider_id": int(raw.provider_id),
+                "provider": _PROVIDER_NAMES.get(int(raw.provider_id), "None"),
+                "inference_ms": float(raw.inference_ms),
+                "bodies": bodies,
+            }
+            self._last_body = out
+            return out
 
     def read_silhouette_mask(self, only_new: bool = False) -> Optional[np.ndarray]:
-        dll, handle = self._snapshot_handle()
-        if dll is None or not handle or not hasattr(dll, "LPSCam_ReadSilhouetteMask"):
-            return None
-        meta = _LPSCamMaskMeta()
-        meta.struct_size = ctypes.sizeof(_LPSCamMaskMeta)
-        timeout_ms = 0 if only_new else 50
-        rc = int(
-            dll.LPSCam_ReadSilhouetteMask(
-                ctypes.c_void_p(handle),
-                self._mask_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                int(self._mask_buf.nbytes),
-                ctypes.byref(meta),
-                timeout_ms,
+        with self._call_slot() as (dll, handle):
+            if dll is None or not handle or not hasattr(dll, "LPSCam_ReadSilhouetteMask"):
+                return None
+            meta = _LPSCamMaskMeta()
+            meta.struct_size = ctypes.sizeof(_LPSCamMaskMeta)
+            timeout_ms = 0 if only_new else 50
+            rc = int(
+                dll.LPSCam_ReadSilhouetteMask(
+                    ctypes.c_void_p(handle),
+                    self._mask_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    int(self._mask_buf.nbytes),
+                    ctypes.byref(meta),
+                    timeout_ms,
+                )
             )
-        )
-        if rc == LPSCAM_ERR_NO_FRAME:
-            return None if only_new else self._last_mask
-        if rc != LPSCAM_OK:
-            return None
-        mask = self._mask_buf.copy()
-        self._last_mask = mask
-        return mask
+            if rc == LPSCAM_ERR_NO_FRAME:
+                return None if only_new else self._last_mask
+            if rc != LPSCAM_OK:
+                return None
+            mask = self._mask_buf.copy()
+            self._last_mask = mask
+            return mask
 
 
 class AutoPS4CameraBackend:
