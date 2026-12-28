@@ -1,7 +1,7 @@
 """
-Driver & Firmware Management Page for LPSCam SDK (Qt 6).
-Provides live PlayStation 4 Camera hardware/WinUSB status, 1-click Install/Repair/Uninstall,
-DriverStore inspection, and OV580 firmware staging/upload compatible with Legacy Lab & LPSCam.
+Simplified Driver Management Page for LPSCam SDK (Qt 6).
+Designed for everyday users: plain-language camera & driver status, 1-click Install/Repair,
+clean Uninstall, and automatic background firmware staging (no manual firmware buttons).
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from ui.widgets import CardSectionHeader, SettingRow, StatusPill
 
 
 class DriverPage(QWidget):
-    """Page 0: PlayStation 4 Camera WinUSB Driver & OV580 Firmware Manager."""
+    """Page 0: Friendly PlayStation 4 Camera Driver Manager."""
 
     def __init__(
         self,
@@ -38,9 +38,7 @@ class DriverPage(QWidget):
         on_install_repair: Optional[Callable[[], None]] = None,
         on_uninstall: Optional[Callable[[], None]] = None,
         on_open_driver_folder: Optional[Callable[[], None]] = None,
-        on_download_firmware: Optional[Callable[[], None]] = None,
-        on_upload_firmware: Optional[Callable[[], None]] = None,
-        on_open_firmware_folder: Optional[Callable[[], None]] = None,
+        on_open_wizard: Optional[Callable[[], None]] = None,
     ):
         super().__init__(parent)
         self.font_title = font_title
@@ -51,14 +49,11 @@ class DriverPage(QWidget):
         self._on_install_repair = on_install_repair
         self._on_uninstall = on_uninstall
         self._on_open_driver_folder = on_open_driver_folder
-        self._on_download_firmware = on_download_firmware
-        self._on_upload_firmware = on_upload_firmware
-        self._on_open_firmware_folder = on_open_firmware_folder
+        self._on_open_wizard = on_open_wizard
 
         self._hw_status: dict = {"state": "DISCONNECTED"}
         self._drv_info: dict = {}
         self._busy_driver = False
-        self._busy_firmware = False
         self._pix_ok = QPixmap()
         self._pix_warn = QPixmap()
         self._pix_err = QPixmap()
@@ -90,9 +85,9 @@ class DriverPage(QWidget):
         hdr_row.setContentsMargins(2, 0, 2, 2)
         hdr_col = QVBoxLayout()
         hdr_col.setSpacing(2)
-        self.lbl_page_title = QLabel("Driver & Firmware", content)
+        self.lbl_page_title = QLabel("Camera Driver", content)
         self.lbl_page_sub = QLabel(
-            "Install and manage the native WinUSB driver and OV580 firmware for PlayStation 4 Camera.",
+            "Manage your PlayStation 4 Camera driver for Windows and compatible games.",
             content,
         )
         self.lbl_page_sub.setWordWrap(True)
@@ -127,7 +122,7 @@ class DriverPage(QWidget):
         st_text = QVBoxLayout()
         st_text.setSpacing(2)
         self.lbl_hw_title = QLabel("Checking PlayStation 4 Camera...", self.status_card)
-        self.lbl_hw_subtitle = QLabel("Probing USB PnP and WinUSB interfaces...", self.status_card)
+        self.lbl_hw_subtitle = QLabel("Looking for your camera and driver status...", self.status_card)
         self.lbl_hw_subtitle.setWordWrap(True)
         st_text.addWidget(self.lbl_hw_title)
         st_text.addWidget(self.lbl_hw_subtitle)
@@ -136,19 +131,17 @@ class DriverPage(QWidget):
 
         pills_row = QHBoxLayout()
         pills_row.setSpacing(8)
-        self.pill_driver = StatusPill("WinUSB: Checking", "neutral", self.font_heading, self.status_card)
-        self.pill_firmware = StatusPill("Firmware: Checking", "neutral", self.font_heading, self.status_card)
-        self.pill_hardware = StatusPill("USB: Checking", "neutral", self.font_heading, self.status_card)
-        self._theme_widgets.extend([self.pill_driver, self.pill_firmware, self.pill_hardware])
+        self.pill_driver = StatusPill("Driver: Checking", "neutral", self.font_heading, self.status_card)
+        self.pill_hardware = StatusPill("Camera: Checking", "neutral", self.font_heading, self.status_card)
+        self._theme_widgets.extend([self.pill_driver, self.pill_hardware])
         pills_row.addWidget(self.pill_driver)
-        pills_row.addWidget(self.pill_firmware)
         pills_row.addWidget(self.pill_hardware)
         pills_row.addStretch()
         st_outer.addLayout(pills_row)
         layout.addWidget(self.status_card)
 
-        # Prominent 1-click Install CTA when driver is missing
-        self.btn_quick_install = QPushButton("Install PlayStation 4 Camera WinUSB Driver", content)
+        # Prominent 1-click Install CTA when driver is not installed
+        self.btn_quick_install = QPushButton("Install PlayStation 4 Camera Driver", content)
         self.btn_quick_install.setProperty("class", "btn_balloon_action")
         self.btn_quick_install.setFixedHeight(42)
         self.btn_quick_install.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -157,7 +150,7 @@ class DriverPage(QWidget):
         self.btn_quick_install.setVisible(False)
         layout.addWidget(self.btn_quick_install)
 
-        # Progress bar box during installation / repair
+        # Progress bar box during install / repair / uninstall
         self.progress_box = QFrame(content)
         self.progress_box.setObjectName("ps4DriverProgressBox")
         prog_lay = QVBoxLayout(self.progress_box)
@@ -172,7 +165,7 @@ class DriverPage(QWidget):
         prog_lay.addWidget(self.progress_bar)
 
         prog_meta = QHBoxLayout()
-        self.lbl_progress_step = QLabel("Preparing WinUSB driver installation...", self.progress_box)
+        self.lbl_progress_step = QLabel("Preparing driver installation...", self.progress_box)
         self.lbl_progress_pct = QLabel("0%", self.progress_box)
         self.lbl_progress_pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         prog_meta.addWidget(self.lbl_progress_step, stretch=1)
@@ -181,16 +174,16 @@ class DriverPage(QWidget):
         self.progress_box.setVisible(False)
         layout.addWidget(self.progress_box)
 
-        # Card 1: WinUSB Kernel Driver Management
+        # Unified Driver Management Card
         self.driver_card = QFrame(content)
         self.driver_card.setProperty("class", "card")
         drv_lay = QVBoxLayout(self.driver_card)
-        drv_lay.setContentsMargins(0, 0, 0, 8)
+        drv_lay.setContentsMargins(0, 0, 0, 6)
         drv_lay.setSpacing(0)
 
         hdr_drv = CardSectionHeader(
-            "WinUSB Kernel Driver",
-            "Binds Microsoft WinUSB.sys to OV580 Bootloader (0580) & Video Interface (058B&MI_00 / 058A)",
+            "PlayStation 4 Camera Driver",
+            "Driver and firmware are configured automatically for Windows and Legacy Lab",
             font_heading=self.font_heading,
             font_body=self.font_body,
             parent=self.driver_card,
@@ -199,8 +192,8 @@ class DriverPage(QWidget):
         drv_lay.addWidget(hdr_drv)
 
         row_drv_status = SettingRow(
-            "Driver Store Package",
-            "Checking Windows DriverStore...",
+            "Installation Status",
+            "Checking Windows driver status...",
             font_heading=self.font_heading,
             font_body=self.font_body,
             show_divider=True,
@@ -218,21 +211,12 @@ class DriverPage(QWidget):
         self._theme_widgets.append(row_drv_status)
         drv_lay.addWidget(row_drv_status)
 
-        drv_path_wrap = QWidget(self.driver_card)
-        drv_path_lay = QVBoxLayout(drv_path_wrap)
-        drv_path_lay.setContentsMargins(16, 4, 16, 6)
-        self.lbl_driver_path = QLabel("Driver: Detecting...", drv_path_wrap)
-        self.lbl_driver_path.setWordWrap(True)
-        self.lbl_driver_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        drv_path_lay.addWidget(self.lbl_driver_path)
-        drv_lay.addWidget(drv_path_wrap)
-
         row_drv_maint = SettingRow(
-            "Driver Maintenance",
-            "Install or repair the WinUSB association (UAC required), or remove LPSCam's INF package.",
+            "Driver Actions",
+            "Reinstall if your camera stops appearing, or remove the driver cleanly.",
             font_heading=self.font_heading,
             font_body=self.font_body,
-            show_divider=False,
+            show_divider=True,
             parent=self.driver_card,
         )
         self.btn_repair_driver = QPushButton("Install", row_drv_maint)
@@ -253,82 +237,26 @@ class DriverPage(QWidget):
         row_drv_maint.control_layout.addWidget(self.btn_uninstall_driver)
         self._theme_widgets.append(row_drv_maint)
         drv_lay.addWidget(row_drv_maint)
-        layout.addWidget(self.driver_card)
 
-        # Card 2: OV580 Firmware Cache & Bootloader Upload
-        self.firmware_card = QFrame(content)
-        self.firmware_card.setProperty("class", "card")
-        fw_lay = QVBoxLayout(self.firmware_card)
-        fw_lay.setContentsMargins(0, 0, 0, 8)
-        fw_lay.setSpacing(0)
-
-        hdr_fw = CardSectionHeader(
-            "OV580 Camera Firmware",
-            "Verified 68,032-byte firmware shared with Legacy Lab & Legacy PSCam Sensor",
-            font_heading=self.font_heading,
-            font_body=self.font_body,
-            parent=self.firmware_card,
-        )
-        self._theme_widgets.append(hdr_fw)
-        fw_lay.addWidget(hdr_fw)
-
-        row_fw_status = SettingRow(
-            "Firmware Cache",
-            "Checking %ProgramData%\\LegacySensor\\Firmware\\firmware.bin...",
-            font_heading=self.font_heading,
-            font_body=self.font_body,
-            show_divider=True,
-            parent=self.firmware_card,
-        )
-        self.lbl_firmware_status = row_fw_status.lbl_subtitle
-        self.btn_open_fw_folder = QPushButton("Open Folder", row_fw_status)
-        self.btn_open_fw_folder.setProperty("class", "btn_secondary")
-        self.btn_open_fw_folder.setFixedHeight(32)
-        self.btn_open_fw_folder.setEnabled(False)
-        self.btn_open_fw_folder.setCursor(Qt.CursorShape.PointingHandCursor)
-        if self._on_open_firmware_folder is not None:
-            self.btn_open_fw_folder.clicked.connect(self._on_open_firmware_folder)
-        row_fw_status.control_layout.addWidget(self.btn_open_fw_folder)
-        self._theme_widgets.append(row_fw_status)
-        fw_lay.addWidget(row_fw_status)
-
-        fw_path_wrap = QWidget(self.firmware_card)
-        fw_path_lay = QVBoxLayout(fw_path_wrap)
-        fw_path_lay.setContentsMargins(16, 4, 16, 6)
-        self.lbl_firmware_path = QLabel("Firmware: Detecting...", fw_path_wrap)
-        self.lbl_firmware_path.setWordWrap(True)
-        self.lbl_firmware_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        fw_path_lay.addWidget(self.lbl_firmware_path)
-        fw_lay.addWidget(fw_path_wrap)
-
-        row_fw_act = SettingRow(
-            "Firmware Actions",
-            "Download & SHA-256 verify firmware.bin on disk, or upload directly to bootloader (0580).",
+        row_wizard = SettingRow(
+            "Guided Setup Wizard",
+            "Run the step-by-step Windows installer wizard at any time.",
             font_heading=self.font_heading,
             font_body=self.font_body,
             show_divider=False,
-            parent=self.firmware_card,
+            parent=self.driver_card,
         )
-        self.btn_download_firmware = QPushButton("Download & Verify", row_fw_act)
-        self.btn_download_firmware.setProperty("class", "btn_secondary")
-        self.btn_download_firmware.setFixedHeight(32)
-        self.btn_download_firmware.setCursor(Qt.CursorShape.PointingHandCursor)
-        if self._on_download_firmware is not None:
-            self.btn_download_firmware.clicked.connect(self._on_download_firmware)
-        row_fw_act.control_layout.addWidget(self.btn_download_firmware)
+        self.btn_open_wizard = QPushButton("Run Setup Wizard", row_wizard)
+        self.btn_open_wizard.setProperty("class", "btn_secondary")
+        self.btn_open_wizard.setFixedHeight(32)
+        self.btn_open_wizard.setCursor(Qt.CursorShape.PointingHandCursor)
+        if self._on_open_wizard is not None:
+            self.btn_open_wizard.clicked.connect(self._on_open_wizard)
+        row_wizard.control_layout.addWidget(self.btn_open_wizard)
+        self._theme_widgets.append(row_wizard)
+        drv_lay.addWidget(row_wizard)
 
-        self.btn_upload_firmware = QPushButton("Upload to Camera", row_fw_act)
-        self.btn_upload_firmware.setProperty("class", "btn_secondary")
-        self.btn_upload_firmware.setFixedHeight(32)
-        self.btn_upload_firmware.setEnabled(False)
-        self.btn_upload_firmware.setCursor(Qt.CursorShape.PointingHandCursor)
-        if self._on_upload_firmware is not None:
-            self.btn_upload_firmware.clicked.connect(self._on_upload_firmware)
-        row_fw_act.control_layout.addWidget(self.btn_upload_firmware)
-        self._theme_widgets.append(row_fw_act)
-        fw_lay.addWidget(row_fw_act)
-        layout.addWidget(self.firmware_card)
-
+        layout.addWidget(self.driver_card)
         layout.addStretch()
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
@@ -351,12 +279,6 @@ class DriverPage(QWidget):
             self.progress_box.setVisible(False)
         self._apply_status_visuals()
 
-    def set_busy_firmware(self, busy: bool, status_text: str = "") -> None:
-        self._busy_firmware = bool(busy)
-        if status_text and self.lbl_firmware_status is not None:
-            self.lbl_firmware_status.setText(status_text)
-        self._apply_status_visuals()
-
     def set_progress(self, pct: int, step_text: str) -> None:
         val = max(0, min(100, int(pct)))
         self.progress_bar.setValue(val)
@@ -375,82 +297,63 @@ class DriverPage(QWidget):
         is_own = bool(self._drv_info.get("is_own", False))
         fw_present = bool(self._drv_info.get("firmware_present", self._hw_status.get("firmware_cached", False)))
         drv_path = str(self._drv_info.get("driver_path") or "").strip()
-        fw_path = str(self._drv_info.get("firmware_path") or "").strip()
 
         if state == "READY":
             self.lbl_status_icon.setPixmap(self._pix_ok)
             self.lbl_hw_title.setText("PlayStation 4 Camera Ready")
             self.lbl_hw_subtitle.setText(
-                "OV580 firmware loaded and WinUSB streaming interface active (ready for Preview and Legacy Lab)."
+                "Connected and ready! Switch to Camera Preview on the left to view your camera live."
             )
-            self.pill_hardware.set_tone("ok", "USB: 058B Streaming")
+            self.pill_hardware.set_tone("ok", "Camera: Connected")
         elif state == "BOOTLOADER_UPLOADING":
-            self.lbl_status_icon.setPixmap(self._pix_warn)
-            self.lbl_hw_title.setText("Bootloader Mode (OV580)")
+            self.lbl_status_icon.setPixmap(self._pix_ok if installed else self._pix_warn)
+            self.lbl_hw_title.setText("PlayStation 4 Camera Connected")
             self.lbl_hw_subtitle.setText(
-                "WinUSB is bound to 05A9:0580. Firmware uploads automatically on Preview, or click Upload to Camera."
+                "Driver is ready! Open Camera Preview or launch your game to activate the camera automatically."
             )
-            self.pill_hardware.set_tone("warn", "USB: 0580 Bootloader")
+            self.pill_hardware.set_tone("ok", "Camera: Connected")
         elif state == "DRIVER_MISSING":
             self.lbl_status_icon.setPixmap(self._pix_warn)
-            self.lbl_hw_title.setText("WinUSB Driver Required")
+            self.lbl_hw_title.setText("Driver Needed")
             self.lbl_hw_subtitle.setText(
-                "PlayStation 4 Camera detected on USB, but WinUSB is not bound yet. Click Install Driver below."
+                "Your PlayStation 4 Camera is plugged in, but the Windows driver isn't installed yet."
             )
-            self.pill_hardware.set_tone("warn", "USB: No WinUSB")
+            self.pill_hardware.set_tone("warn", "Camera: Needs Driver")
         else:
             self.lbl_status_icon.setPixmap(self._pix_err)
             self.lbl_hw_title.setText("PlayStation 4 Camera Not Connected")
             self.lbl_hw_subtitle.setText(
-                "Connect the PlayStation 4 Camera to a USB 3.0 port using an AUX-to-USB adapter."
+                "Plug your PlayStation 4 Camera into a USB 3.0 port using an AUX-to-USB adapter."
             )
-            self.pill_hardware.set_tone("err", "USB: Disconnected")
+            self.pill_hardware.set_tone("err", "Camera: Disconnected")
 
-        if installed:
-            self.pill_driver.set_tone("ok", "WinUSB: Installed")
+        if installed and fw_present:
+            self.pill_driver.set_tone("ok", "Driver: Ready")
+        elif installed:
+            self.pill_driver.set_tone("warn", "Driver: Ready (Firmware Pending)")
         else:
-            self.pill_driver.set_tone("err", "WinUSB: Missing")
-
-        if fw_present:
-            self.pill_firmware.set_tone("ok", "Firmware: Verified")
-        else:
-            self.pill_firmware.set_tone("warn", "Firmware: Missing")
+            self.pill_driver.set_tone("err", "Driver: Not Installed")
 
         self.btn_quick_install.setVisible((state == "DRIVER_MISSING" or not installed) and not self._busy_driver)
         self.btn_quick_install.setEnabled(not self._busy_driver)
 
         if self.lbl_driver_status is not None:
             if self._busy_driver:
-                self.lbl_driver_status.setText("Working on WinUSB driver package (UAC prompt may appear)...")
+                self.lbl_driver_status.setText("Installing driver (approve the Windows permission prompt if asked)...")
+            elif installed and fw_present:
+                self.lbl_driver_status.setText("Installed and ready — driver and camera firmware are up to date.")
+            elif installed:
+                self.lbl_driver_status.setText("Driver installed — firmware will be downloaded automatically on first use.")
             else:
-                self.lbl_driver_status.setText(str(self._drv_info.get("status_label") or "Not installed"))
-        self.lbl_driver_path.setText(
-            f"Driver: {drv_path}" if drv_path else "Driver: Not staged in Windows DriverStore"
-        )
+                self.lbl_driver_status.setText("Not installed yet. Click Install to set up your camera.")
+
         self.btn_open_driver_folder.setEnabled((not self._busy_driver) and bool(drv_path))
         self.btn_repair_driver.setEnabled(not self._busy_driver)
         self.btn_repair_driver.setText(
             "Working..." if self._busy_driver else ("Repair" if installed else "Install")
         )
         self.btn_uninstall_driver.setEnabled((not self._busy_driver) and is_own)
-
-        if self.lbl_firmware_status is not None and not self._busy_firmware:
-            self.lbl_firmware_status.setText(
-                "Valid 68,032-byte OV580 firmware cached (SHA-1 & SHA-256 verified)"
-                if fw_present
-                else "Not found on disk yet — required by both LPSCam SDK and Legacy Lab"
-            )
-        self.lbl_firmware_path.setText(
-            f"Path: {fw_path}" if fw_path else r"Target: C:\ProgramData\LegacySensor\Firmware\firmware.bin"
-        )
-        self.btn_open_fw_folder.setEnabled(bool(fw_path))
-        self.btn_download_firmware.setEnabled(not self._busy_firmware)
-        self.btn_download_firmware.setText(
-            "Working..." if self._busy_firmware else ("Re-Verify" if fw_present else "Download & Verify")
-        )
-        self.btn_upload_firmware.setEnabled(
-            (not self._busy_firmware) and (not self._busy_driver) and state == "BOOTLOADER_UPLOADING"
-        )
+        self.btn_open_wizard.setEnabled(not self._busy_driver)
 
     def _style_progress_bar(self) -> None:
         pct = self.progress_bar.value()
@@ -489,13 +392,6 @@ class DriverPage(QWidget):
             f"font-family: '{self.font_body}'; font-size: 11px; "
             f"color: {PALETTE['text_muted']}; background: transparent; border: none;"
         )
-        path_css = (
-            f"font-family: 'Consolas', '{self.font_body}'; font-size: 10.5px; "
-            f"color: {PALETTE['text_muted']}; background-color: {PALETTE['input_bg']}; "
-            f"border: 1px solid {PALETTE['border_subtle']}; border-radius: 8px; padding: 6px 10px;"
-        )
-        self.lbl_driver_path.setStyleSheet(path_css)
-        self.lbl_firmware_path.setStyleSheet(path_css)
         self.btn_uninstall_driver.setStyleSheet(
             f"QPushButton {{ font-family: '{self.font_heading}'; font-size: 11px; font-weight: 600; "
             f"background-color: {PALETTE['input_bg']}; color: #DC2626; "

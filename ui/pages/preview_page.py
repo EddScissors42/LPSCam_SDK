@@ -1,8 +1,7 @@
 """
-Embedded Live Camera Preview Page for LPSCam SDK (Qt 6).
-Streams live PlayStation 4 Camera BGR frames directly inside the Qt window via WinUSB,
-with live switching of eye (Right / Left / Stereo SBS), resolution/FPS, orientation,
-mirror, and front camera LED (0x2706).
+Instant Auto-Starting Embedded Camera Preview Page for LPSCam SDK (Qt 6).
+Starts streaming automatically as soon as the user enters the Preview tab (no Start button needed)
+and automatically releases the camera when leaving the tab.
 """
 from __future__ import annotations
 
@@ -33,17 +32,16 @@ from ui.widgets import (
 )
 
 PREVIEW_PRESETS: list[tuple[str, int, int, int]] = [
-    ("1280x800 @ 60 FPS", 1280, 800, 60),
-    ("1280x800 @ 30 FPS", 1280, 800, 30),
-    ("640x400 @ 60 FPS", 640, 400, 60),
-    ("640x400 @ 30 FPS", 640, 400, 30),
-    ("640x400 @ 120 FPS", 640, 400, 120),
+    ("HD · 60 FPS (1280×800)", 1280, 800, 60),
+    ("HD · 30 FPS (1280×800)", 1280, 800, 30),
+    ("Fast · 60 FPS (640×400)", 640, 400, 60),
+    ("Fast · 30 FPS (640×400)", 640, 400, 30),
 ]
 
 EYE_OPTIONS: list[tuple[str, str]] = [
     ("Right", EYE_RIGHT),
     ("Left", EYE_LEFT),
-    ("Stereo SBS", EYE_BOTH_SBS),
+    ("Both Eyes", EYE_BOTH_SBS),
 ]
 
 ORIENT_OPTIONS: list[int] = [0, 90, 180, 270]
@@ -70,7 +68,7 @@ def transform_preview_frame(
 
 
 class PreviewPage(QWidget):
-    """Page 1: Embedded PlayStation 4 Camera Live Preview & Stream Controls."""
+    """Page 1: Auto-starting embedded PlayStation 4 Camera Preview with simplified controls."""
 
     def __init__(
         self,
@@ -79,7 +77,7 @@ class PreviewPage(QWidget):
         font_title: str = "Segoe UI",
         font_heading: str = "Segoe UI",
         font_body: str = "Segoe UI",
-        on_toggle_preview: Optional[Callable[[], None]] = None,
+        on_retry_preview: Optional[Callable[[], None]] = None,
         on_preset_changed: Optional[Callable[[int, int, int], None]] = None,
         on_eye_changed: Optional[Callable[[str], None]] = None,
         on_led_toggled: Optional[Callable[[bool], None]] = None,
@@ -90,13 +88,15 @@ class PreviewPage(QWidget):
         self.font_heading = font_heading
         self.font_body = font_body
 
-        self._on_toggle_preview = on_toggle_preview
+        self._on_retry_preview = on_retry_preview
         self._on_preset_changed = on_preset_changed
         self._on_eye_changed = on_eye_changed
         self._on_led_toggled = on_led_toggled
         self._on_open_driver_page = on_open_driver_page
 
         self._streaming = False
+        self._starting = False
+        self._error_text = ""
         self._hw_state = "DISCONNECTED"
         self._theme_widgets = []
 
@@ -115,14 +115,32 @@ class PreviewPage(QWidget):
         title_col.setSpacing(1)
         self.lbl_title = QLabel("Camera Preview", self)
         self.lbl_sub = QLabel(
-            "Live WinUSB video stream directly from the PlayStation 4 Camera.",
+            "Starts automatically when your PlayStation 4 Camera is connected.",
             self,
         )
         title_col.addWidget(self.lbl_title)
         title_col.addWidget(self.lbl_sub)
         hdr.addLayout(title_col, stretch=1)
 
-        self.pill_stream = StatusPill("Idle", "neutral", self.font_heading, self)
+        self.btn_retry = QPushButton("Retry", self)
+        self.btn_retry.setProperty("class", "btn_secondary")
+        self.btn_retry.setFixedHeight(30)
+        self.btn_retry.setCursor(Qt.CursorShape.PointingHandCursor)
+        if self._on_retry_preview is not None:
+            self.btn_retry.clicked.connect(self._on_retry_preview)
+        self.btn_retry.setVisible(False)
+        hdr.addWidget(self.btn_retry, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        self.btn_go_driver = QPushButton("Install Driver", self)
+        self.btn_go_driver.setProperty("class", "btn_cta")
+        self.btn_go_driver.setFixedHeight(32)
+        self.btn_go_driver.setCursor(Qt.CursorShape.PointingHandCursor)
+        if self._on_open_driver_page is not None:
+            self.btn_go_driver.clicked.connect(self._on_open_driver_page)
+        self.btn_go_driver.setVisible(False)
+        hdr.addWidget(self.btn_go_driver, alignment=Qt.AlignmentFlag.AlignVCenter)
+
+        self.pill_stream = StatusPill("Waiting", "neutral", self.font_heading, self)
         self._theme_widgets.append(self.pill_stream)
         hdr.addWidget(self.pill_stream, alignment=Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(hdr)
@@ -132,7 +150,7 @@ class PreviewPage(QWidget):
         self._theme_widgets.append(self.canvas)
         layout.addWidget(self.canvas, stretch=1)
 
-        # Controls Card
+        # Simplified Camera Controls Card
         self.controls_card = QFrame(self)
         self.controls_card.setProperty("class", "card")
         ctrl_lay = QVBoxLayout(self.controls_card)
@@ -140,8 +158,8 @@ class PreviewPage(QWidget):
         ctrl_lay.setSpacing(0)
 
         hdr_ctrl = CardSectionHeader(
-            "Stream Options",
-            "Switch resolution, stereo lens, orientation, mirror, and camera LED live",
+            "Preview Settings",
+            "Adjust lens view, quality, mirror, rotation, and camera light",
             font_heading=self.font_heading,
             font_body=self.font_body,
             parent=self.controls_card,
@@ -150,8 +168,8 @@ class PreviewPage(QWidget):
         ctrl_lay.addWidget(hdr_ctrl)
 
         row_stream = SettingRow(
-            "Video Mode & Eye",
-            "OV580 native YUY2 geometry and optical lens selection",
+            "Quality & Camera View",
+            "Choose video resolution and which lens to view",
             font_heading=self.font_heading,
             font_body=self.font_body,
             show_divider=True,
@@ -160,13 +178,13 @@ class PreviewPage(QWidget):
         self.cb_preset = QComboBox(row_stream)
         for label, _w, _h, _fps in PREVIEW_PRESETS:
             self.cb_preset.addItem(label)
-        self.cb_preset.setMinimumWidth(162)
+        self.cb_preset.setMinimumWidth(182)
         self.cb_preset.currentIndexChanged.connect(self._handle_preset_index_changed)
         row_stream.control_layout.addWidget(self.cb_preset)
 
         self.seg_eye = SegmentedControl(
             [lbl for lbl, _ in EYE_OPTIONS],
-            tooltips=["Right lens (default)", "Left lens", "Both lenses side-by-side"],
+            tooltips=["Right camera lens", "Left camera lens", "Both lenses side by side"],
             font_heading=self.font_heading,
             parent=row_stream,
         )
@@ -176,8 +194,8 @@ class PreviewPage(QWidget):
         ctrl_lay.addWidget(row_stream)
 
         row_display = SettingRow(
-            "Display & Hardware",
-            "Preview orientation, horizontal mirror, and front camera LED",
+            "Display & Camera Light",
+            "Rotate or mirror the preview image and toggle the camera LED",
             font_heading=self.font_heading,
             font_body=self.font_body,
             show_divider=False,
@@ -209,27 +227,6 @@ class PreviewPage(QWidget):
         self._theme_widgets.extend([row_display, self.seg_orient, self.chk_mirror, self.chk_led])
         ctrl_lay.addWidget(row_display)
         layout.addWidget(self.controls_card)
-
-        # Bottom CTA Row
-        cta_row = QHBoxLayout()
-        cta_row.setSpacing(10)
-        self.btn_toggle_preview = QPushButton("START PREVIEW", self)
-        self.btn_toggle_preview.setProperty("class", "btn_cta")
-        self.btn_toggle_preview.setFixedHeight(46)
-        self.btn_toggle_preview.setCursor(Qt.CursorShape.PointingHandCursor)
-        if self._on_toggle_preview is not None:
-            self.btn_toggle_preview.clicked.connect(self._on_toggle_preview)
-        cta_row.addWidget(self.btn_toggle_preview, stretch=1)
-
-        self.btn_go_driver = QPushButton("Open Driver Setup", self)
-        self.btn_go_driver.setProperty("class", "btn_secondary")
-        self.btn_go_driver.setFixedHeight(46)
-        self.btn_go_driver.setCursor(Qt.CursorShape.PointingHandCursor)
-        if self._on_open_driver_page is not None:
-            self.btn_go_driver.clicked.connect(self._on_open_driver_page)
-        self.btn_go_driver.setVisible(False)
-        cta_row.addWidget(self.btn_go_driver)
-        layout.addLayout(cta_row)
 
     def current_preset(self) -> tuple[int, int, int]:
         idx = max(0, min(self.cb_preset.currentIndex(), len(PREVIEW_PRESETS) - 1))
@@ -264,49 +261,61 @@ class PreviewPage(QWidget):
         self._hw_state = str(state or "DISCONNECTED")
         self._sync_controls_state()
 
-    def set_streaming_state(self, streaming: bool, status_text: str = "") -> None:
+    def set_starting_state(self, message: str = "Starting your PlayStation 4 Camera...") -> None:
+        self._starting = True
+        self._streaming = False
+        self._error_text = ""
+        self.chk_led.setEnabled(False)
+        self.btn_retry.setVisible(False)
+        self.btn_go_driver.setVisible(False)
+        self.pill_stream.set_tone("warn", "Connecting...")
+        self.canvas.clear_frame("Opening Camera...", message)
+
+    def set_streaming_state(self, streaming: bool, status_text: str = "", error_text: str = "") -> None:
+        self._starting = False
         self._streaming = bool(streaming)
+        self._error_text = str(error_text or "")
         self.chk_led.setEnabled(self._streaming)
         if self._streaming:
-            self.btn_toggle_preview.setText("STOP PREVIEW")
-            self.btn_toggle_preview.setProperty("class", "btn_danger")
-            self.pill_stream.set_tone("ok", status_text or "Streaming")
+            self.pill_stream.set_tone("ok", status_text or "Live")
+            self.btn_retry.setVisible(False)
+            self.btn_go_driver.setVisible(False)
+        elif self._error_text:
+            self.pill_stream.set_tone("err", status_text or "Unavailable")
+            self.btn_retry.setVisible(True)
+            self.btn_go_driver.setVisible(False)
+            self.canvas.clear_frame("Could Not Start Preview", self._error_text)
         else:
-            self.btn_toggle_preview.setText("START PREVIEW")
-            self.btn_toggle_preview.setProperty("class", "btn_cta")
-            self.pill_stream.set_tone("neutral", status_text or "Idle")
-        self.btn_toggle_preview.style().unpolish(self.btn_toggle_preview)
-        self.btn_toggle_preview.style().polish(self.btn_toggle_preview)
-        self._sync_controls_state()
+            self.pill_stream.set_tone("neutral", status_text or "Waiting")
+            self._sync_controls_state()
 
     def _sync_controls_state(self) -> None:
-        if self._streaming:
-            self.btn_toggle_preview.setEnabled(True)
+        if self._streaming or self._starting:
+            return
+        if self._error_text:
+            self.btn_retry.setVisible(True)
             self.btn_go_driver.setVisible(False)
             return
 
-        ready = self._hw_state in ("READY", "BOOTLOADER_UPLOADING")
-        self.btn_toggle_preview.setEnabled(ready)
+        self.btn_retry.setVisible(False)
         self.btn_go_driver.setVisible(self._hw_state == "DRIVER_MISSING")
         if self._hw_state == "DRIVER_MISSING":
+            self.pill_stream.set_tone("warn", "Driver Needed")
             self.canvas.clear_frame(
-                "WinUSB Driver Not Installed",
-                "Open Driver & Firmware to install the WinUSB driver before starting the preview.",
+                "Driver Not Installed",
+                "Install the PlayStation 4 Camera driver first so Windows can open your camera.",
             )
         elif self._hw_state == "DISCONNECTED":
+            self.pill_stream.set_tone("neutral", "Disconnected")
             self.canvas.clear_frame(
-                "PlayStation 4 Camera Disconnected",
-                "Connect the PlayStation 4 Camera to a USB 3.0 port to enable Live Preview.",
-            )
-        elif self._hw_state == "BOOTLOADER_UPLOADING":
-            self.canvas.clear_frame(
-                "Camera in Bootloader Mode (0580)",
-                "Click Start Preview to upload OV580 firmware automatically and begin streaming.",
+                "Plug in your PlayStation 4 Camera",
+                "Connect your camera to a USB 3.0 port — the live preview will start automatically.",
             )
         else:
+            self.pill_stream.set_tone("neutral", "Ready")
             self.canvas.clear_frame(
-                "Camera Ready",
-                "Click Start Preview below to view the live PlayStation 4 Camera video feed.",
+                "Preparing Preview...",
+                "Your PlayStation 4 Camera is connected and starting up.",
             )
 
     def refresh_theme(self) -> None:

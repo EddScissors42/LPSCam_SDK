@@ -1,7 +1,7 @@
 """
 LPSCam SDK — Entry Point & CLI Utility.
-Launches the PlayStation 4 Camera Driver Manager & Live Preview Qt 6 UI by default,
-or executes lightweight driver/firmware CLI commands.
+Launches the PlayStation 4 Camera Driver Manager & Instant Live Preview Qt 6 UI
+(automatically opening the First-Start Installer Wizard if the driver is not installed yet).
 """
 from __future__ import annotations
 
@@ -20,9 +20,10 @@ from version import WINDOW_TITLE  # noqa: E402
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="lpscam-sdk",
-        description="LPSCam SDK — PlayStation 4 Camera WinUSB Driver Manager & Live Preview",
+        description="LPSCam SDK — PlayStation 4 Camera Driver Installer & Live Preview",
     )
     p.add_argument("--version", action="store_true", help="Print version and exit")
+    p.add_argument("--setup", action="store_true", help="Open directly in the First-Start Setup Wizard")
     p.add_argument("--status", action="store_true", help="Print hardware, WinUSB driver, and firmware status as JSON")
     p.add_argument("--install-driver", action="store_true", help="Install or repair the WinUSB driver (UAC prompt)")
     p.add_argument("--ensure-firmware", action="store_true", help="Download and SHA-256 verify OV580 firmware.bin")
@@ -66,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from ui import launch_app
 
-    return launch_app()
+    return launch_app(force_setup=bool(args.setup))
 
 
 if __name__ == "__main__":

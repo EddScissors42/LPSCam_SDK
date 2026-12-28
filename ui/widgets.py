@@ -660,8 +660,8 @@ class CameraPreviewCanvas(QFrame):
         self._font_heading = font_heading
         self._font_body = font_body
         self._qimage: Optional[QImage] = None
-        self._placeholder_title = "Camera Preview Idle"
-        self._placeholder_sub = "Click Start Preview below to open the PlayStation 4 Camera WinUSB stream."
+        self._placeholder_title = "Plug in your PlayStation 4 Camera"
+        self._placeholder_sub = "Connect your camera to a USB 3.0 port — the live preview starts automatically."
         self._overlay_badge = ""
         self.setObjectName("cameraPreviewCanvas")
         self.setMinimumHeight(290)
