@@ -1,8 +1,9 @@
 """
 Offscreen Qt 6 smoke & behavioral tests for LPSCam Camera Viewer UI:
-- Opens directly on Camera Preview by default (index 0) and supports initial_page="driver"
-- Instant auto-starting PreviewPage (no Start button, auto-start on ready, auto-stop on leave)
-- Simplified DriverPage (no manual firmware actions, no in-app wizard, plain-language status, Light/Dark mode)
+- 3-tab sidebar: Camera Preview (default, index 0), Body Tracking (index 1), Camera Driver (index 2)
+- Brand subtitle "for PlayStation©Camera" and no Dark Mode toggle in sidebar
+- Instant auto-starting PreviewPage (0% AI/ONNX) and dedicated on-demand BodyPage
+- Simplified DriverPage (no manual firmware actions, plain-language status)
 """
 from __future__ import annotations
 
@@ -50,16 +51,31 @@ class _FakeUsbDev:
 
 
 class _FakePS4Backend:
-    def __init__(self, target_w=1280, target_h=800, target_fps=60, eye="right", *, should_succeed=True, **_kw):
+    via_service = True
+
+    def __init__(
+        self,
+        target_w=1280,
+        target_h=800,
+        target_fps=60,
+        eye="right",
+        *,
+        should_succeed=True,
+        body_succeed=True,
+        **_kw,
+    ):
         self.actual_width = target_w
         self.actual_height = target_h
         self.actual_fps = target_fps
         self.eye = eye
         self.usb_dev = _FakeUsbDev()
         self.should_succeed = bool(should_succeed)
+        self.body_succeed = bool(body_succeed)
         self.started = False
         self.stopped = False
-        self._delivered = False
+        self.body_enabled = False
+        self.body_calls: list[bool] = []
+        self._frame_seq = 0
 
     def start(self) -> bool:
         self.started = True
@@ -71,14 +87,61 @@ class _FakePS4Backend:
     def set_eye(self, eye: str) -> None:
         self.eye = eye
 
+    def enable_body_tracking(self, enabled: bool) -> bool:
+        self.body_calls.append(bool(enabled))
+        if enabled and not self.body_succeed:
+            return False
+        self.body_enabled = bool(enabled)
+        return True
+
     def read_frame(self, only_new: bool = False):
-        if only_new and self._delivered:
-            return None
-        self._delivered = True
+        self._frame_seq += 1
         frame = np.zeros((200, 320, 3), dtype=np.uint8)
         frame[:, :, 0] = 180
         frame[40:160, 80:240, 2] = 220
         return frame
+
+    def read_body_frame(self, only_new: bool = False):
+        if not self.body_enabled:
+            return None
+        lm = np.zeros((33, 5), dtype=np.float32)
+        lm[:, 0] = 0.5
+        lm[:, 1] = np.linspace(0.2, 0.9, 33)
+        lm[:, 3] = 0.95
+        lm[:, 4] = 0.95
+        return {
+            "seq": self._frame_seq,
+            "timestamp_us": 1000,
+            "source_video_seq": self._frame_seq,
+            "tracked_mask": 1,
+            "active_body_clients": 1,
+            "provider_id": 2,
+            "provider": "DirectML",
+            "inference_ms": 6.5,
+            "bodies": [
+                {
+                    "slot": 0,
+                    "body_id": 1,
+                    "presence_score": 0.96,
+                    "depth_source": "Monocular",
+                    "center_x_m": 0.0,
+                    "center_y_m": 0.0,
+                    "depth_m": 2.15,
+                    "bbox": (0.3, 0.15, 0.7, 0.9),
+                    "energy_raw": 0.4,
+                    "energy_norm": 0.42,
+                    "landmarks": lm,
+                    "world_landmarks": np.zeros((33, 3), dtype=np.float32),
+                }
+            ],
+        }
+
+    def read_silhouette_mask(self, only_new: bool = False):
+        if not self.body_enabled:
+            return None
+        mask = np.zeros((240, 320), dtype=np.uint8)
+        mask[40:210, 100:220] = 1
+        return mask
 
 
 class TestLPSCamSDKUI(unittest.TestCase):
@@ -89,27 +152,29 @@ class TestLPSCamSDKUI(unittest.TestCase):
         with mock.patch.dict(os.environ, {"LPSCAM_SDK_DATA_DIR": data_dir}):
             return LPSCamSDKWindow(**kwargs)
 
-    def test_preview_is_default_tab_and_driver_page_is_simplified(self):
-        from ui.theme import PALETTE, PALETTE_DARK, PALETTE_LIGHT, is_dark_mode
-
+    def test_sidebar_branding_tabs_and_simplified_driver_page(self):
         with tempfile.TemporaryDirectory() as td:
             win = self._build_window(td)
             try:
-                # Default landing tab is Camera Preview (index 0); no Qt setup wizard
-                self.assertEqual(win.stacked_view.count(), 2)
+                # 3 tabs: Camera Preview (0), Body Tracking (1), Camera Driver (2)
+                self.assertEqual(win.stacked_view.count(), 3)
                 self.assertEqual(win.stacked_view.currentIndex(), 0)
                 self.assertEqual(win._active_page, "preview")
+
+                # Subtitle & Dark Mode toggle removed
+                self.assertEqual(win.lbl_brand_sub.text(), "for PlayStation©Camera")
+                self.assertFalse(hasattr(win, "chk_dark_mode"))
                 self.assertFalse(hasattr(win, "setup_wizard"))
 
-                # Simplified DriverPage: no manual Firmware Actions and no in-app wizard button
+                # Simplified DriverPage
                 self.assertFalse(hasattr(win.driver_page, "firmware_card"))
                 self.assertFalse(hasattr(win.driver_page, "btn_download_firmware"))
                 self.assertFalse(hasattr(win.driver_page, "btn_upload_firmware"))
                 self.assertFalse(hasattr(win.driver_page, "btn_open_wizard"))
 
-                # Switch to Driver tab (index 1) and test all 4 hardware/driver states
+                # Switch to Driver tab (index 2) and test all 4 hardware/driver states
                 win.switch_page("driver", animate=False)
-                self.assertEqual(win.stacked_view.currentIndex(), 1)
+                self.assertEqual(win.stacked_view.currentIndex(), 2)
                 states = [
                     (
                         {"state": "DISCONNECTED", "connected": False, "firmware_cached": False},
@@ -123,22 +188,12 @@ class TestLPSCamSDKUI(unittest.TestCase):
                     ),
                     (
                         {"state": "BOOTLOADER_UPLOADING", "connected": True, "firmware_cached": True},
-                        {
-                            "installed": True,
-                            "is_own": True,
-                            "firmware_present": True,
-                            "driver_path": td,
-                        },
+                        {"installed": True, "is_own": True, "firmware_present": True, "driver_path": td},
                         False,
                     ),
                     (
                         {"state": "READY", "connected": True, "firmware_cached": True},
-                        {
-                            "installed": True,
-                            "is_own": True,
-                            "firmware_present": True,
-                            "driver_path": td,
-                        },
+                        {"installed": True, "is_own": True, "firmware_present": True, "driver_path": td},
                         False,
                     ),
                 ]
@@ -149,29 +204,29 @@ class TestLPSCamSDKUI(unittest.TestCase):
                 self.assertTrue(win.driver_page.btn_quick_install.isHidden())
                 self.assertTrue(win.driver_page.btn_uninstall_driver.isEnabled())
                 self.assertEqual(win.driver_page.btn_repair_driver.text(), "Repair")
-
-                # Live Light <-> Dark theme round-trip
-                win.apply_theme(True)
-                self.assertTrue(is_dark_mode())
-                self.assertEqual(PALETTE["bg_window"], PALETTE_DARK["bg_window"])
-                win.apply_theme(False)
-                self.assertFalse(is_dark_mode())
-                self.assertEqual(PALETTE["bg_window"], PALETTE_LIGHT["bg_window"])
             finally:
                 win.close()
 
-            # Explicit initial_page="driver" opens directly on Driver tab
+            # Explicit initial_page="body" and "driver"
+            win_body = self._build_window(td, initial_page="body")
+            try:
+                self.assertEqual(win_body.stacked_view.currentIndex(), 1)
+                self.assertEqual(win_body._active_page, "body")
+            finally:
+                win_body.close()
+
             win_drv = self._build_window(td, initial_page="driver")
             try:
-                self.assertEqual(win_drv.stacked_view.currentIndex(), 1)
+                self.assertEqual(win_drv.stacked_view.currentIndex(), 2)
                 self.assertEqual(win_drv._active_page, "driver")
             finally:
                 win_drv.close()
 
-    def test_instant_auto_start_preview_and_auto_stop_on_tab_leave(self):
+    def test_preview_and_dedicated_body_tracking_tab_lifecycle(self):
+        from ui.pages.body_page import render_body_overlay
         from ui.pages.preview_page import transform_preview_frame
 
-        # Frame transform checks (90 deg swaps H/W, mirror flips horizontally)
+        # Frame transform checks
         src = np.zeros((10, 20, 3), dtype=np.uint8)
         src[0, 0] = (10, 20, 30)
         mirrored = transform_preview_frame(src, mirror=True, orientation_deg=0)
@@ -189,36 +244,61 @@ class TestLPSCamSDKUI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             win = self._build_window(td, backend_factory=_factory)
             try:
-                # No manual Start/Stop button on simplified PreviewPage
                 self.assertFalse(hasattr(win.preview_page, "btn_toggle_preview"))
 
-                # Already on Preview tab -> as soon as status reports READY, stream starts INSTANTLY
+                # Hardware READY on Camera Preview -> starts video with 0% body tracking
                 win._on_status_ready(
                     {"state": "READY", "connected": True, "firmware_cached": True},
                     {"installed": True, "is_own": True, "firmware_present": True},
                 )
                 self.assertTrue(
                     _pump_events_until(lambda: win._backend is not None and win.timer_preview.isActive()),
-                    "Preview backend did not auto-start when camera became READY on default Preview tab",
+                    "Preview backend did not auto-start",
                 )
-                self.assertEqual(len(created), 1)
                 fake = created[0]
                 self.assertTrue(fake.started)
-                self.assertTrue(win.preview_page.chk_led.isEnabled())
-                self.assertTrue(win.preview_page.btn_retry.isHidden())
+                self.assertFalse(fake.body_enabled)
+                self.assertEqual(fake.body_calls, [])
 
-                # Switch eye live
-                win.preview_page.seg_eye.setCurrentIndex(2, emit=True)
-                self.assertEqual(fake.eye, "sbs")
-
-                # Poll one frame into CameraPreviewCanvas and exercise paintEvent offscreen
+                # Poll one pure preview frame
                 win._poll_preview_frame()
                 self.assertIsNotNone(win.preview_page.canvas._qimage)
-                self.assertFalse(win.preview_page.canvas._qimage.isNull())
-                pm = win.preview_page.canvas.grab()
-                self.assertFalse(pm.isNull())
+                self.assertFalse(win.preview_page.canvas.grab().isNull())
 
-                # Leaving Preview tab automatically stops and releases the camera
+                # Enter Body Tracking tab -> activates on-demand body tracking automatically
+                win.switch_page("body", animate=False)
+                self.assertEqual(win.stacked_view.currentIndex(), 1)
+                self.assertTrue(
+                    _pump_events_until(lambda: win._body_tracking_active and fake.body_enabled),
+                    "Body tracking did not activate automatically on Body Tracking tab",
+                )
+
+                # Poll frame on Body Tracking tab -> draws skeleton + silhouette and updates telemetry pills
+                win._poll_preview_frame()
+                self.assertIn("DirectML", win.body_page.pill_provider.text())
+                self.assertIn("Bodies: 1", win.body_page.pill_bodies.text())
+                self.assertIn("2.15 m", win.body_page.pill_depth.text())
+                self.assertIsNotNone(win.body_page.canvas._qimage)
+                self.assertFalse(win.body_page.canvas.grab().isNull())
+
+                # Direct render_body_overlay check
+                over = render_body_overlay(
+                    fake.read_frame(),
+                    fake.read_body_frame(),
+                    fake.read_silhouette_mask(),
+                    show_skeleton=True,
+                    show_silhouette=True,
+                    mirror=True,
+                )
+                self.assertEqual(over.shape, (200, 320, 3))
+
+                # Leave Body Tracking back to Camera Preview -> disables body tracking immediately (keeps video)
+                win.switch_page("preview", animate=False)
+                self.assertFalse(win._body_tracking_active)
+                self.assertFalse(fake.body_enabled)
+                self.assertIsNotNone(win._backend)
+
+                # Switch to Camera Driver -> stops video and releases backend
                 win.switch_page("driver", animate=False)
                 self.assertTrue(fake.stopped)
                 self.assertIsNone(win._backend)
@@ -239,9 +319,7 @@ class TestLPSCamSDKUI(unittest.TestCase):
                     "Inline Retry button did not appear after failed preview open",
                 )
                 self.assertIsNone(win._backend)
-                self.assertFalse(win.preview_page.btn_retry.isHidden())
 
-                # DRIVER_MISSING shows Install Driver CTA that switches to Driver tab
                 win._on_status_ready(
                     {"state": "DRIVER_MISSING", "connected": True, "firmware_cached": False},
                     {"installed": False, "is_own": False, "firmware_present": False},

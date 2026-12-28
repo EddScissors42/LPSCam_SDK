@@ -119,6 +119,9 @@ class TestInstallerPackaging(unittest.TestCase):
             "LPSCamMonitor.exe",
             "LPSCamService.exe",
             "LPSCam.dll",
+            "onnxruntime.dll",
+            "DirectML.dll",
+            "pose_landmark_full.onnx",
             'DestDir: "{sys}"',
             "--install-service",
             "--uninstall-service",
@@ -153,6 +156,7 @@ class TestInstallerPackaging(unittest.TestCase):
             self.assertTrue((stage / "include" / "lpscam.h").is_file())
             self.assertTrue((stage / "examples" / "check_status.py").is_file())
             self.assertTrue((stage / "examples" / "preview_opencv.py").is_file())
+            self.assertTrue((stage / "examples" / "body_tracking_preview.py").is_file())
             self.assertTrue((stage / "examples" / "c_preview.c").is_file())
             self.assertEqual(list(stage.rglob("__pycache__")), [])
 

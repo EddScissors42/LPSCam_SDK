@@ -106,7 +106,7 @@ def render_sidebar_bmp(width: int, height: int) -> Image.Image:
     ty = cam_y + cam.height + int(18 * scale)
     draw.text(((width - tw) // 2, ty), title, font=f_title, fill=(255, 255, 255, 255))
 
-    sub = "PlayStation 4 Camera"
+    sub = "for PlayStation©Camera"
     sb = draw.textbbox((0, 0), sub, font=f_sub)
     sw = sb[2] - sb[0]
     sy = ty + (tb[3] - tb[1]) + int(8 * scale)

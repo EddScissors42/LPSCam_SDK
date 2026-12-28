@@ -13,6 +13,9 @@
 #ifndef NativeDir
   #define NativeDir "..\..\build\native"
 #endif
+#ifndef OnnxRuntimeDir
+  #define OnnxRuntimeDir "..\..\build\onnx_runtime"
+#endif
 #ifndef ViewerDistDir
   #define ViewerDistDir "..\..\dist\LPSCamViewer"
 #endif
@@ -80,11 +83,15 @@ Source: "uninstall_driver.ps1"; DestDir: "{app}\driver"; Flags: ignoreversion
 Source: "..\..\assets\icons\app_icon.ico"; DestDir: "{app}\driver"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
-; Native Runtime Service (LPSCamMonitor + LPSCamService) & Client DLL (Runtime\ + System32\)
+; Native Runtime Service (LPSCamMonitor + LPSCamService), Client DLL (Runtime\ + System32\) & ONNX Runtime (DirectML/CPU)
 Source: "{#NativeDir}\LPSCamMonitor.exe"; DestDir: "{app}\Runtime"; Flags: ignoreversion
 Source: "{#NativeDir}\LPSCamService.exe"; DestDir: "{app}\Runtime"; Flags: ignoreversion
 Source: "{#NativeDir}\LPSCam.dll"; DestDir: "{app}\Runtime"; Flags: ignoreversion
 Source: "{#NativeDir}\LPSCam.dll"; DestDir: "{sys}"; Flags: replacesameversion restartreplace
+Source: "{#OnnxRuntimeDir}\onnxruntime.dll"; DestDir: "{app}\Runtime"; Flags: ignoreversion
+Source: "{#OnnxRuntimeDir}\DirectML.dll"; DestDir: "{app}\Runtime"; Flags: ignoreversion
+Source: "{#OnnxRuntimeDir}\LICENSE_onnxruntime.txt"; DestDir: "{app}\Runtime"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#OnnxRuntimeDir}\models\pose_landmark_full.onnx"; DestDir: "{app}\Runtime\models"; Flags: ignoreversion
 
 ; LPSCam Camera Viewer (--onedir fast-launch build)
 Source: "{#ViewerDistDir}\*"; DestDir: "{app}\Viewer"; Flags: ignoreversion recursesubdirs createallsubdirs

@@ -114,6 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build LPSCam SDK Windows Installer (Native + PyInstaller + Inno Setup).")
     parser.add_argument("--skip-tests", action="store_true", help="Skip ruff & unittest pre-build checks")
     parser.add_argument("--skip-native", action="store_true", help="Reuse existing build/native without recompiling C++")
+    parser.add_argument("--skip-onnx", action="store_true", help="Reuse existing build/onnx_runtime without fetching")
     parser.add_argument("--skip-viewer", action="store_true", help="Reuse existing dist/LPSCamViewer without rebuilding")
     parser.add_argument("--skip-iscc", action="store_true", help="Stop before invoking Inno Setup ISCC.exe")
     parser.add_argument("--iscc", default=None, help="Explicit path to ISCC.exe")
@@ -123,9 +124,15 @@ def main(argv: list[str] | None = None) -> int:
 
     art_dir = ROOT_DIR / "build" / "installer_art"
     native_dir = ROOT_DIR / "build" / "native"
+    onnx_dir = ROOT_DIR / "build" / "onnx_runtime"
     sdk_stage = ROOT_DIR / "build" / "sdk_stage"
     dist_dir = ROOT_DIR / "dist"
     viewer_dist = dist_dir / "LPSCamViewer"
+
+    if not args.skip_onnx:
+        print("[STEP] Verifying/fetching ONNX Runtime DirectML & BlazePose Full model...")
+        fetch_onnx = _load_script_fn(ROOT_DIR / "packaging" / "fetch_onnx_runtime.py", "fetch_all")
+        fetch_onnx(onnx_dir)
 
     if not args.skip_native:
         print("[STEP] Compiling native C++20 runtime (LPSCamMonitor, LPSCamService, LPSCam.dll)...")
@@ -186,6 +193,7 @@ def main(argv: list[str] | None = None) -> int:
             str(iscc),
             f"/DMyAppVersion={__version__}",
             f"/DNativeDir={native_dir}",
+            f"/DOnnxRuntimeDir={onnx_dir}",
             f"/DViewerDistDir={viewer_dist}",
             f"/DSdkStageDir={sdk_stage}",
             f"/DArtDir={art_dir}",

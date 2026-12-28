@@ -92,6 +92,7 @@ a = Analysis(
         "ui.theme",
         "ui.widgets",
         "ui.pages",
+        "ui.pages.body_page",
         "ui.pages.driver_page",
         "ui.pages.preview_page",
         "assets",

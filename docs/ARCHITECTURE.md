@@ -91,8 +91,11 @@ Troca pacotes binários fixos `LPSCamPipeRequest` (32 bytes) → `LPSCamPipeResp
 - `CMD_SET_MODE (4)`: altera geometria/FPS solicitados.
 - `CMD_ENABLE_BODY (5)`: reservado para o Marco 2 (ativa/desativa tracking corporal sob demanda).
 
-### 3.3 Canal de Corpo — `Global\LPSCamBody` (Magic `'LPB1'`, Reservado Marco 2/3)
-- Seqlock próprio com até 4 jogadores (`33` landmarks 2D+3D + métricas estéreo + energia) e máscara de silhueta indexada `320×240`, completamente independente de contratos Kinect.
+### 3.3 Canal de Corpo — `Global\LPSCamBody` (Magic `'LPB1'`, v1 — 81.312 bytes)
+- Cabeçalho seqlock de 64 bytes (`magic = 0x3142504C`, `version = 1`, `header_size = 64`, `flags`, `seq`, `timestamp_us`, `source_video_seq`, `tracked_mask`, `active_body_clients`, `provider_id` [`1=CPU`, `2=DirectML`, `3=Synthetic`], `inference_ms`, `mask_width = 320`, `mask_height = 240`).
+- **4 slots `LPSCamBodySlot`** (`4 × 1.112 = 4.448` bytes): `tracked`, `body_id`, `depth_source`, `presence_score`, `(center_x_m, center_y_m, depth_m)`, `bbox[4]`, `energy_raw`/`energy_norm`, 33 landmarks 2D+Z (`LPSCamLandmark`) e 33 world landmarks 3D em metros (`LPSCamWorldPoint`).
+- **Máscara de silhueta indexada `320×240`** (`76.800` bytes; `0` = fundo, `1..4` = jogador `1..4`).
+- **Carregamento estritamente sob demanda:** `onnxruntime.dll` + `pose_landmark_full.onnx` só são carregados enquanto `active_body_clients > 0`, e descarregados (RAII `ReleaseSession` + `FreeLibrary`) assim que o último cliente desativa ou encerra.
 
 ---
 

@@ -1,10 +1,9 @@
 r"""
-End-to-end native C++20 runtime tests for LPSCamMonitor.exe, LPSCamService.exe, and LPSCam.dll:
-- PE32+ verification and exported C ABI symbol table check
-- Multi-client simultaneous streaming over \\.\pipe\LPSCamControl + Local\LPSCamVideo ('LPV1')
-- Distinct stereo Left / Right / Side-by-Side frames via LPSCam.dll
-- Remote LED control via LPSCam_SetLed
-- Automatic refcount cleanup when a client process terminates abruptly (crash recovery)
+End-to-end native C++20 runtime tests for LPSCamMonitor.exe, LPSCamService.exe, and LPSCam.dll (API v2):
+- PE32+ verification and all 11 exported C ABI symbols
+- Multi-client simultaneous video streaming + on-demand Global\LPSCamBody ('LPB1') body & silhouette masks
+- Automatic refcount cleanup for both video & body tracking on abrupt client crash
+- Real Microsoft ONNX Runtime (DirectML / CPU) BlazePose Full C++ inference verification when runtime is staged
 """
 from __future__ import annotations
 
@@ -64,7 +63,7 @@ class TestNativeServiceAndDll(unittest.TestCase):
         self.assertEqual(p_svc.returncode, 0)
         self.assertIn("LPSCamService", p_svc.stdout)
 
-    def test_multi_client_streaming_and_crash_auto_release(self):
+    def test_multi_client_video_body_and_crash_auto_release(self):
         from lpscam_sdk import EYE_BOTH_SBS, EYE_LEFT, EYE_RIGHT, LPSCamServiceBackend, query_service_status
 
         ns = f"ut_{secrets.token_hex(4)}"
@@ -80,7 +79,6 @@ class TestNativeServiceAndDll(unittest.TestCase):
         )
         try:
             with mock.patch.dict(os.environ, {"LPSCAM_IPC_NAMESPACE": ns, "LPSCAM_DLL_PATH": env["LPSCAM_DLL_PATH"]}):
-                # Wait until service pipe is accepting connections
                 st0 = None
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
@@ -89,7 +87,7 @@ class TestNativeServiceAndDll(unittest.TestCase):
                         break
                     time.sleep(0.05)
                 self.assertIsNotNone(st0, "LPSCamService did not become reachable via LPSCam.dll")
-                self.assertEqual(st0["api_version"], 1)
+                self.assertEqual(st0["api_version"], 2)
                 self.assertTrue(st0["service_running"])
                 self.assertEqual(st0["active_clients"], 0)
                 self.assertEqual(st0["device_state"], "READY")
@@ -105,6 +103,9 @@ class TestNativeServiceAndDll(unittest.TestCase):
                     self.assertIsNotNone(st2)
                     self.assertEqual(st2["active_clients"], 2)
                     self.assertEqual(st2["device_state"], "STREAMING")
+
+                    # Before enabling body tracking, LPB1 must stay idle (0% AI work)
+                    self.assertIsNone(c1.read_body_frame(only_new=True))
 
                     # Read distinct stereo frames from both clients simultaneously
                     f_right = None
@@ -122,7 +123,6 @@ class TestNativeServiceAndDll(unittest.TestCase):
                     self.assertIsNotNone(f_left)
                     self.assertEqual(f_right.shape, (400, 640, 3))
                     self.assertEqual(f_left.shape, (400, 640, 3))
-                    # Left and Right synthetic streams carry distinct chroma -> frames must differ
                     self.assertGreater(float(np.abs(f_right.astype(np.int16) - f_left.astype(np.int16)).mean()), 15.0)
 
                     # Side-by-side mode doubles output width
@@ -147,18 +147,50 @@ class TestNativeServiceAndDll(unittest.TestCase):
                     self.assertEqual(stereo[0].shape, (400, 640, 3))
                     self.assertEqual(stereo[1].shape, (400, 640, 3))
 
-                    # Remote LED toggle updates service status
+                    # Enable on-demand Body Tracking on BOTH clients simultaneously
+                    self.assertTrue(c1.enable_body_tracking(True))
+                    self.assertTrue(c2.enable_body_tracking(True))
+
+                    b1 = b2 = None
+                    m1 = None
+                    for _ in range(50):
+                        cur_b1 = c1.read_body_frame(only_new=True)
+                        if cur_b1 is not None:
+                            b1 = cur_b1
+                        cur_b2 = c2.read_body_frame(only_new=True)
+                        if cur_b2 is not None:
+                            b2 = cur_b2
+                        if m1 is None:
+                            m1 = c1.read_silhouette_mask(only_new=False)
+                        if b1 is not None and b2 is not None and m1 is not None and b1["active_body_clients"] == 2:
+                            break
+                        time.sleep(0.02)
+
+                    self.assertIsNotNone(b1)
+                    self.assertIsNotNone(b2)
+                    self.assertIsNotNone(m1)
+                    self.assertEqual(b1["provider"], "Synthetic")
+                    self.assertGreater(b1["source_video_seq"], 0)
+                    self.assertEqual(b1["active_body_clients"], 2)
+                    self.assertEqual(len(b1["bodies"]), 1)
+                    self.assertEqual(b1["bodies"][0]["landmarks"].shape, (33, 5))
+                    self.assertEqual(b1["bodies"][0]["world_landmarks"].shape, (33, 3))
+                    self.assertEqual(m1.shape, (240, 320))
+                    self.assertGreater(int((m1 == 1).sum()), 1000)
+
+                    # Remote LED toggle
                     self.assertTrue(c1.usb_dev.set_led(False))
                     self.assertFalse(query_service_status()["led_on"])
                     self.assertTrue(c1.usb_dev.set_led(True))
                     self.assertTrue(query_service_status()["led_on"])
 
-                    # Crash recovery: spawn 3rd client in subprocess and kill abruptly
+                    # Crash recovery: spawn 3rd client with BOTH video + body enabled and kill abruptly
                     crash_code = (
                         "import time\n"
                         "from lpscam_sdk import LPSCamServiceBackend\n"
                         "b = LPSCamServiceBackend(target_w=640, target_h=400, target_fps=60)\n"
                         "assert b.start()\n"
+                        "assert b.enable_body_tracking(True)\n"
                         "print('CONNECTED', flush=True)\n"
                         "time.sleep(30)\n"
                     )
@@ -187,7 +219,6 @@ class TestNativeServiceAndDll(unittest.TestCase):
                         if c3_proc.stderr:
                             c3_proc.stderr.close()
 
-                    # Kernel pipe close must drop active_clients back from 3 -> 2 automatically
                     recovered = False
                     dl = time.monotonic() + 3.0
                     while time.monotonic() < dl:
@@ -196,11 +227,14 @@ class TestNativeServiceAndDll(unittest.TestCase):
                             break
                         time.sleep(0.05)
                     self.assertTrue(recovered, "LPSCamService did not auto-release crashed client refcount")
+
+                    # Disabling body tracking on both clients returns body_clients to 0
+                    self.assertTrue(c1.enable_body_tracking(False))
+                    self.assertTrue(c2.enable_body_tracking(False))
                 finally:
                     c1.stop()
                     c2.stop()
 
-                # Closing all clients stops capture cleanly and returns to READY (0 clients)
                 idle_ok = False
                 dl = time.monotonic() + 3.0
                 while time.monotonic() < dl:
@@ -210,6 +244,58 @@ class TestNativeServiceAndDll(unittest.TestCase):
                         break
                     time.sleep(0.05)
                 self.assertTrue(idle_ok, "LPSCamService did not return to READY idle state after all clients closed")
+        finally:
+            svc_proc.terminate()
+            try:
+                svc_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                svc_proc.kill()
+
+    def test_real_onnx_runtime_directml_or_cpu_inference(self):
+        ort_dll = ROOT_DIR / "build" / "onnx_runtime" / "onnxruntime.dll"
+        model = ROOT_DIR / "build" / "onnx_runtime" / "models" / "pose_landmark_full.onnx"
+        if not ort_dll.is_file() or not model.is_file():
+            self.skipTest("Staged ONNX Runtime / BlazePose model not present in build/onnx_runtime/")
+
+        from lpscam_sdk import LPSCamServiceBackend, query_service_status
+
+        ns = f"ort_{secrets.token_hex(4)}"
+        env = dict(os.environ)
+        env["LPSCAM_IPC_NAMESPACE"] = ns
+        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "LPSCam.dll")
+        env["LPSCAM_ORT_DLL"] = str(ort_dll)
+        env["LPSCAM_POSE_MODEL"] = str(model)
+
+        svc_proc = subprocess.Popen(
+            [str(self.native_dir / "LPSCamService.exe"), "--console", "--test-synthetic", "--test-real-onnx"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            with mock.patch.dict(os.environ, {"LPSCAM_IPC_NAMESPACE": ns, "LPSCAM_DLL_PATH": env["LPSCAM_DLL_PATH"]}):
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and query_service_status() is None:
+                    time.sleep(0.05)
+
+                cam = LPSCamServiceBackend(target_w=640, target_h=400, target_fps=60)
+                self.assertTrue(cam.start())
+                try:
+                    self.assertTrue(cam.enable_body_tracking(True), "Real ONNX Runtime session failed to initialize")
+                    bf = None
+                    dl = time.monotonic() + 8.0
+                    while time.monotonic() < dl:
+                        bf = cam.read_body_frame(only_new=False)
+                        if bf is not None:
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(bf, "No body frame received from real ONNX Runtime C++ inference")
+                    self.assertIn(bf["provider"], ("DirectML", "CPU"))
+                    self.assertGreater(bf["inference_ms"], 0.0)
+                    print(f"[OK] Real ONNX inference verified: provider={bf['provider']} ({bf['inference_ms']:.1f} ms)")
+                    self.assertTrue(cam.enable_body_tracking(False))
+                finally:
+                    cam.stop()
         finally:
             svc_proc.terminate()
             try:

@@ -12,7 +12,7 @@ A biblioteca **`LPSCam.dll`** (64-bit x64) expõe uma ABI C estável, sem depend
 ```c
 #include "lpscam.h"
 
-uint32_t api_ver = LPSCam_GetApiVersion(); // 1
+uint32_t api_ver = LPSCam_GetApiVersion(); // 2
 ```
 
 | Código | Valor | Significado |
@@ -106,5 +106,19 @@ if (mod) {
 }
 ```
 
-## 4. Extensões Reservadas (Marcos 2 e 3)
-As funções de rastreamento corporal (`LPSCam_EnableBodyTracking`, `LPSCam_ReadBodyFrame`, `LPSCam_ReadSilhouetteMask`) serão adicionadas preservando 100% de compatibilidade binária com os clientes do Marco 1 (`struct_size` + `LPSCAM_API_VERSION`).
+## 4. Rastreamento Corporal Sob Demanda (API v2 — `Global\LPSCamBody`)
+
+```c
+if (LPSCam_EnableBodyTracking(cam, 1) == LPSCAM_OK) {
+    LPSCamBodyFrame body = {0};
+    body.struct_size = sizeof(body);
+    if (LPSCam_ReadBodyFrame(cam, &body, 100) == LPSCAM_OK) {
+        // body.provider_id (1=CPU, 2=DirectML), body.inference_ms, body.bodies[0..3]
+    }
+    uint8_t mask[LPSCAM_MASK_BYTES];
+    LPSCamMaskMeta mmeta = {0};
+    mmeta.struct_size = sizeof(mmeta);
+    LPSCam_ReadSilhouetteMask(cam, mask, sizeof(mask), &mmeta, 100);
+    LPSCam_EnableBodyTracking(cam, 0); // descarrega ONNX imediatamente se último cliente
+}
+```
