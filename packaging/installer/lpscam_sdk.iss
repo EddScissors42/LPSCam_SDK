@@ -92,6 +92,8 @@ Source: "{#OnnxRuntimeDir}\onnxruntime.dll"; DestDir: "{app}\Runtime"; Flags: ig
 Source: "{#OnnxRuntimeDir}\DirectML.dll"; DestDir: "{app}\Runtime"; Flags: ignoreversion
 Source: "{#OnnxRuntimeDir}\LICENSE_onnxruntime.txt"; DestDir: "{app}\Runtime"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#OnnxRuntimeDir}\models\pose_landmark_full.onnx"; DestDir: "{app}\Runtime\models"; Flags: ignoreversion
+Source: "{#OnnxRuntimeDir}\models\pose_detection.onnx"; DestDir: "{app}\Runtime\models"; Flags: ignoreversion
+Source: "NOTICE_models.txt"; DestDir: "{app}\Runtime\models"; DestName: "NOTICE.txt"; Flags: ignoreversion
 
 ; LPSCam Camera Viewer (--onedir fast-launch build)
 Source: "{#ViewerDistDir}\*"; DestDir: "{app}\Viewer"; Flags: ignoreversion recursesubdirs createallsubdirs

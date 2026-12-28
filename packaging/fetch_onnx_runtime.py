@@ -8,6 +8,7 @@ Outputs into `build/onnx_runtime/` (ignored by Git; bundled by Inno Setup):
   - DirectML.dll               (Microsoft.AI.DirectML — MIT License)
   - LICENSE_onnxruntime.txt
   - models/pose_landmark_full.onnx  (BlazePose Full 33-landmark + segmentation mask — Apache-2.0)
+  - models/pose_detection.onnx      (BlazePose person detector, SSD 224x224 — Apache-2.0)
 
 Usage:
   py packaging/fetch_onnx_runtime.py
@@ -42,10 +43,16 @@ POSE_MODEL_URLS = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/pose_estimation_mediapipe/pose_estimation_mediapipe_2023mar.onnx",
 )
 
+DETECTOR_MODEL_URLS = (
+    "https://huggingface.co/unity/inference-engine-blaze-pose/resolve/main/models/pose_detection.onnx",
+)
+DETECTOR_MODEL_SIZE = 15_058_101
+
 EXPECTED_SHA256: dict[str, str] = {
     "onnxruntime.dll": "e7eedec6a6f26dc39dc948276a75ef6d2bee3fff944d874ceed0bbd3b97bff40",
     "DirectML.dll": "9c9e6d822561c6c41b90e6994b3e8857cf1d66dbfb1e0c4c799c7c89b4e92da1",
     "pose_landmark_full.onnx": "ae17ee8f076a5bbc28f65b939f46139c10f10c51ec4392a011e56d06d3f76c5d",
+    "pose_detection.onnx": "72081da8481170bc6d8fafa716455ee210b61a8cefed84c67fcbbf889a4c38cf",
 }
 
 
@@ -86,6 +93,7 @@ def fetch_all(out_dir: Path, extract_headers_dir: Path | None = None, force: boo
     dml_dll = out_dir / "DirectML.dll"
     ort_lic = out_dir / "LICENSE_onnxruntime.txt"
     model_path = out_dir / "models" / "pose_landmark_full.onnx"
+    detector_path = out_dir / "models" / "pose_detection.onnx"
 
     need_ort = force or (not ort_dll.is_file()) or (extract_headers_dir is not None)
     if need_ort:
@@ -143,10 +151,34 @@ def fetch_all(out_dir: Path, extract_headers_dir: Path | None = None, force: boo
         model_path.write_bytes(model_data)
         print(f"[OK] {model_path.name} ({len(model_data) / (1024*1024):.2f} MB) sha256={got_sha}")
 
+    detector_expected = EXPECTED_SHA256["pose_detection.onnx"]
+    if force or not detector_path.is_file() or _sha256_file(detector_path) != detector_expected:
+        detector_data = None
+        last_err = None
+        for url in DETECTOR_MODEL_URLS:
+            try:
+                blob = _download(url, timeout_s=90.0)
+                if len(blob) == DETECTOR_MODEL_SIZE:
+                    detector_data = blob
+                    break
+                print(f"[WARN] {url}: unexpected size {len(blob)} (expected {DETECTOR_MODEL_SIZE})")
+            except Exception as exc:
+                last_err = exc
+                print(f"[WARN] Failed {url}: {exc}")
+        if detector_data is None:
+            raise RuntimeError(f"Could not download BlazePose person detector ONNX model: {last_err}")
+        got_sha = _sha256_bytes(detector_data)
+        if got_sha != detector_expected:
+            raise RuntimeError(f"pose_detection.onnx SHA-256 mismatch: {got_sha} != {detector_expected}")
+        detector_path.parent.mkdir(parents=True, exist_ok=True)
+        detector_path.write_bytes(detector_data)
+        print(f"[OK] {detector_path.name} ({len(detector_data) / (1024*1024):.2f} MB) sha256={got_sha}")
+
     return {
         "onnxruntime_dll": ort_dll,
         "directml_dll": dml_dll,
         "model": model_path,
+        "detector_model": detector_path,
     }
 
 

@@ -122,6 +122,8 @@ class TestInstallerPackaging(unittest.TestCase):
             "onnxruntime.dll",
             "DirectML.dll",
             "pose_landmark_full.onnx",
+            "pose_detection.onnx",
+            "NOTICE_models.txt",
             'DestDir: "{sys}"',
             "--install-service",
             "--uninstall-service",
