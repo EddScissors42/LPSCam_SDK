@@ -3,8 +3,9 @@ Offscreen Qt 6 smoke & behavioral tests for LPSCam Camera Viewer UI:
 - "Components" sidebar with 2 tabs: Camera Preview (default, index 0) and Body Tracking (index 1)
 - Brand subtitle "for PlayStation©Camera" and no Dark Mode toggle in sidebar
 - Instant auto-starting PreviewPage (0% AI/ONNX) and dedicated on-demand BodyPage
-- "..." settings button on the version row opening a read-only PS4 Camera driver status popover
-  (no install / repair / uninstall in the UI: that is only done by LPSCam SDK Setup)
+- "..." settings button on the version row sliding the whole window to a full-window Settings page
+  (General = read-only PS4 Camera driver status, About; "<" / Esc slides back; no install / repair /
+  uninstall in the UI: that is only done by LPSCam SDK Setup)
 """
 from __future__ import annotations
 
@@ -159,7 +160,9 @@ class TestLPSCamSDKUI(unittest.TestCase):
         with mock.patch.dict(os.environ, {"LPSCAM_SDK_DATA_DIR": data_dir}):
             return LPSCamSDKWindow(**kwargs)
 
-    def test_sidebar_components_header_and_settings_popover(self):
+    def test_sidebar_components_header_and_settings_page(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QPushButton, QToolButton
 
         with tempfile.TemporaryDirectory() as td:
@@ -185,7 +188,22 @@ class TestLPSCamSDKUI(unittest.TestCase):
                 self.assertFalse(win.btn_settings_menu.icon().isNull())
                 self.assertEqual(win.btn_settings_menu.toolTip(), "Settings")
 
-                pop = win.settings_popover
+                # Root stack: 0 = shell (sidebar + components), 1 = full-window Settings page
+                self.assertEqual(win.root_stack.count(), 2)
+                self.assertIs(win.root_stack.widget(0), win.main_shell)
+                self.assertIs(win.root_stack.widget(1), win.settings_page)
+                self.assertEqual(win.root_stack.currentIndex(), 0)
+                self.assertTrue(win.main_shell.isAncestorOf(win.sidebar_frame))
+                self.assertFalse(win.settings_page.isAncestorOf(win.sidebar_frame))
+                self.assertFalse(hasattr(win, "settings_popover"))
+                self.assertFalse((ROOT_DIR / "ui" / "settings_popover.py").exists())
+
+                pop = win.settings_page
+                self.assertEqual(pop.TAB_ORDER, ("general", "about"))
+                self.assertEqual(pop.btn_tab_general.text().strip(), "General")
+                self.assertEqual(pop.btn_tab_about.text().strip(), "About")
+                self.assertEqual(pop.btn_back.toolTip(), "Back")
+                self.assertIn("LPSCam SDK Setup", pop.lbl_footnote.text())
                 states = [
                     (
                         {"state": "DISCONNECTED", "connected": False, "firmware_cached": False},
@@ -220,26 +238,61 @@ class TestLPSCamSDKUI(unittest.TestCase):
                         self.assertIn("LPSCam SDK Setup", pop.lbl_hw_subtitle.text())
 
                 # Read-only: no install / repair / uninstall controls anywhere in the UI
-                for attr in ("btn_uninstall_driver", "btn_repair_driver", "btn_quick_install", "progress_box"):
+                for attr in (
+                    "btn_uninstall_driver",
+                    "btn_repair_driver",
+                    "btn_quick_install",
+                    "progress_box",
+                    "btn_ps4_repair",
+                    "btn_ps4_uninstall",
+                ):
                     self.assertFalse(hasattr(pop, attr), attr)
+                    self.assertFalse(hasattr(win, attr), attr)
                 forbidden = re.compile(r"install|repair|uninstall", re.IGNORECASE)
-                buttons = (
-                    win.findChildren(QPushButton)
-                    + win.findChildren(QToolButton)
-                    + pop.findChildren(QPushButton)
-                    + pop.findChildren(QToolButton)
-                )
+                buttons = win.findChildren(QPushButton) + win.findChildren(QToolButton)
+                self.assertIn(pop.btn_refresh, buttons)
                 for btn in buttons:
                     self.assertIsNone(forbidden.search(btn.text()), btn.text())
+                    self.assertIsNone(forbidden.search(btn.toolTip()), btn.toolTip())
 
-                # Clicking "..." opens the popover without leaving (or stopping) the current page
+                # Clicking "..." slides the whole window to Settings > General and refreshes the status
                 with mock.patch.object(win, "_probe_status_async") as probe:
                     win.btn_settings_menu.click()
                     probe.assert_called_with(use_cache=False)
-                self.assertTrue(_pump_events_until(lambda: pop.isVisible()))
+                self.assertTrue(_pump_events_until(lambda: win.root_stack.currentIndex() == 1))
+                self.assertTrue(win._settings_open)
+                self.assertEqual(pop.active_tab, "general")
+                self.assertEqual(pop.tab_stack.currentIndex(), 0)
                 self.assertEqual(win._active_page, "preview")
-                win._toggle_settings_popover()
-                self.assertFalse(pop.isVisible())
+
+                # Refresh button re-probes off the UI thread
+                with mock.patch.object(win, "_probe_status_async") as probe:
+                    pop.btn_refresh.click()
+                    probe.assert_called_with(use_cache=False)
+
+                # About tab: app name + version
+                from version import VERSION_STRING
+
+                pop.btn_tab_about.click()
+                self.assertTrue(_pump_events_until(lambda: pop.tab_stack.currentIndex() == 1))
+                self.assertEqual(pop.active_tab, "about")
+                self.assertEqual(pop.about_header.lbl_title.text(), "LPSCam Camera Viewer")
+                self.assertIn(VERSION_STRING, pop.about_header.lbl_subtitle.text())
+
+                # Back button slides back to the shell on the same component page
+                pop.btn_back.click()
+                self.assertTrue(_pump_events_until(lambda: win.root_stack.currentIndex() == 0))
+                self.assertFalse(win._settings_open)
+                self.assertEqual(win.stacked_view.currentIndex(), 0)
+
+                # Reopening always lands on General; Esc also goes back
+                with mock.patch.object(win, "_probe_status_async"):
+                    win.btn_settings_menu.click()
+                self.assertTrue(_pump_events_until(lambda: win.root_stack.currentIndex() == 1))
+                self.assertEqual(pop.active_tab, "general")
+                QTest.keyClick(pop, Qt.Key.Key_Escape)
+                self.assertTrue(_pump_events_until(lambda: win.root_stack.currentIndex() == 0))
+                self.assertFalse(win._settings_open)
             finally:
                 win.close()
 
@@ -364,12 +417,33 @@ class TestLPSCamSDKUI(unittest.TestCase):
                 self.assertEqual(fake.body_calls[-1], False)
                 self.assertIsNotNone(win._backend)
 
-                # Opening the settings popover keeps the live preview running
-                win.btn_settings_menu.click()
-                self.assertTrue(_pump_events_until(lambda: win.settings_popover.isVisible()))
+                # Opening Settings keeps the backend alive (only frame polling pauses); Back resumes it
+                with mock.patch.object(win, "_probe_status_async"):
+                    win.btn_settings_menu.click()
+                self.assertTrue(_pump_events_until(lambda: win.root_stack.currentIndex() == 1))
+                self.assertIs(win._backend, fake)
+                self.assertFalse(fake.stopped)
+                self.assertFalse(win.timer_preview.isActive())
+                win.settings_page.btn_back.click()
+                self.assertTrue(_pump_events_until(lambda: win.root_stack.currentIndex() == 0))
                 self.assertIs(win._backend, fake)
                 self.assertTrue(win.timer_preview.isActive())
-                win.settings_popover.hide()
+                self.assertEqual(win._active_page, "preview")
+
+                # Settings opened from Body Tracking keeps body tracking up and returns to Body Tracking
+                win.switch_page("body", animate=False)
+                self.assertTrue(_pump_events_until(lambda: win._body_tracking_active and fake.body_enabled))
+                with mock.patch.object(win, "_probe_status_async"):
+                    win._open_settings_page()
+                self.assertTrue(_pump_events_until(lambda: win.root_stack.currentIndex() == 1))
+                self.assertTrue(win._body_tracking_active)
+                self.assertTrue(fake.body_enabled)
+                win._close_settings_page()
+                self.assertTrue(_pump_events_until(lambda: win.root_stack.currentIndex() == 0))
+                self.assertEqual(win.stacked_view.currentIndex(), 1)
+                self.assertTrue(win.timer_preview.isActive())
+                win.switch_page("preview", animate=False)
+                self.assertTrue(_pump_events_until(lambda: not fake.body_enabled))
 
                 # stop_preview releases the backend
                 win.stop_preview()

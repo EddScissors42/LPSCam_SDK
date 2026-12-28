@@ -3,7 +3,8 @@ Main PlayStation-Themed Qt 6 Window for LPSCam Camera Viewer (LPSCam SDK).
 Features:
 - Tab 0: Camera Preview (instant 60 FPS video, 0% AI/ONNX)
 - Tab 1: Body Tracking (on-demand ONNX Runtime skeleton & silhouette via LPSCamService)
-- Settings popover ("..." next to the version label): read-only PlayStation 4 Camera driver status.
+- Full-window Settings page ("..." next to the version label slides the whole window to it, sidebar
+  included; "<" or Esc slides back): General (read-only PlayStation 4 Camera driver status) and About.
   Driver install / repair / removal happen only in LPSCam SDK Setup (the installer).
 - Crisp PlayStation Light Mode with subtitle "for PlayStation©Camera"
 """
@@ -39,13 +40,13 @@ from ui.icons import (
     generate_more_icon_pil,
     generate_pscam_icons_pil,
     generate_reload_icon_pil,
+    generate_settings_tab_icons_pil,
     generate_status_icons_pil,
     get_dropdown_arrow_url,
 )
-from ui.pages import BodyPage, PreviewPage
+from ui.pages import BodyPage, PreviewPage, SettingsPage
 from ui.pages.body_page import render_body_canvas
 from ui.pages.preview_page import transform_preview_frame
-from ui.settings_popover import SettingsPopover
 from ui.styles import build_main_stylesheet
 from ui.theme import (
     FONT_BODY,
@@ -106,6 +107,8 @@ class LPSCamSDKWindow(QMainWindow):
         self._preview_failed_once = False
         self._body_failed_once = False
         self._active_page = initial_page if initial_page in _PAGE_INDEX else "preview"
+        # True while the full-window Settings page is shown (root_stack index 1): frame polling is paused
+        self._settings_open = False
         self._hw_status: dict = {"state": "DISCONNECTED"}
         self._drv_info: dict = {}
         self._backend: Optional[object] = None
@@ -156,6 +159,7 @@ class LPSCamSDKWindow(QMainWindow):
         p_err, p_ok, p_warn = generate_status_icons_pil(size=(38, 38), scale=4, dark_mode=False)
         p_rel_a, p_rel_d = generate_reload_icon_pil(size=(15, 15), scale=4, dark_mode=False)
         p_more_n, p_more_h = generate_more_icon_pil(size=(18, 18), scale=4, dark_mode=False)
+        p_gear_a, p_gear_i, p_info_a, p_info_i = generate_settings_tab_icons_pil(size=(18, 18), scale=4, dark_mode=False)
 
         self.pix_cam_act = pil_to_qpixmap(p_cam_a, dpr=4.0)
         self.pix_cam_inact = pil_to_qpixmap(p_cam_i, dpr=4.0)
@@ -164,6 +168,10 @@ class LPSCamSDKWindow(QMainWindow):
         self.pix_status_err = pil_to_qpixmap(p_err, dpr=4.0)
         self.pix_status_ok = pil_to_qpixmap(p_ok, dpr=4.0)
         self.pix_status_warn = pil_to_qpixmap(p_warn, dpr=4.0)
+        self.pix_gear_act = pil_to_qpixmap(p_gear_a, dpr=4.0)
+        self.pix_gear_inact = pil_to_qpixmap(p_gear_i, dpr=4.0)
+        self.pix_info_act = pil_to_qpixmap(p_info_a, dpr=4.0)
+        self.pix_info_inact = pil_to_qpixmap(p_info_i, dpr=4.0)
 
         self.icon_reload = QIcon()
         self.icon_reload.addPixmap(pil_to_qpixmap(p_rel_a, dpr=4.0), QIcon.Mode.Normal, QIcon.State.Off)
@@ -193,20 +201,31 @@ class LPSCamSDKWindow(QMainWindow):
             cb.view().setStyleSheet(popup_css)
 
     # =========================================================================
-    # UI LAYOUT (0 = CAMERA PREVIEW, 1 = BODY TRACKING; driver status lives in the settings popover)
+    # UI LAYOUT
+    # root_stack: 0 = main shell (sidebar + components), 1 = full-window Settings page
+    # stacked_view (inside the shell): 0 = CAMERA PREVIEW, 1 = BODY TRACKING
     # =========================================================================
     def _build_ui(self) -> None:
         central = QWidget(self)
         central.setObjectName("centralWidget")
         self.setCentralWidget(central)
 
-        shell_lay = QHBoxLayout(central)
+        root_lay = QVBoxLayout(central)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(0)
+
+        self.root_stack = SlidingStackedWidget(central)
+        root_lay.addWidget(self.root_stack)
+
+        # Root view 0: main application shell (sidebar + component pages)
+        self.main_shell = QWidget(self.root_stack)
+        shell_lay = QHBoxLayout(self.main_shell)
         shell_lay.setContentsMargins(0, 0, 0, 0)
         shell_lay.setSpacing(0)
 
-        shell_lay.addWidget(self._build_sidebar(central))
+        shell_lay.addWidget(self._build_sidebar(self.main_shell))
 
-        content = QWidget(central)
+        content = QWidget(self.main_shell)
         content_lay = QVBoxLayout(content)
         content_lay.setContentsMargins(24, 18, 24, 16)
         content_lay.setSpacing(10)
@@ -233,19 +252,33 @@ class LPSCamSDKWindow(QMainWindow):
             on_display_option_changed=self._on_body_display_option_changed,
         )
 
-        # Read-only driver status popup (Qt.Popup top-level, not part of the page stack)
-        self.settings_popover = SettingsPopover(
-            self,
-            font_heading=self.font_heading,
-            font_body=self.font_body,
-            on_refresh=lambda: self._probe_status_async(use_cache=False),
-        )
-        self.settings_popover.set_icons(self.pix_status_ok, self.pix_status_warn, self.pix_status_err, self.icon_reload)
-
         self.stacked_view.addWidget(self.preview_page)
         self.stacked_view.addWidget(self.body_page)
         content_lay.addWidget(self.stacked_view, stretch=1)
         shell_lay.addWidget(content, stretch=1)
+        self.root_stack.addWidget(self.main_shell)
+
+        # Root view 1: full-window Settings page (General = read-only driver status, About)
+        self.settings_page = SettingsPage(
+            self.root_stack,
+            font_title=self.font_title,
+            font_heading=self.font_heading,
+            font_body=self.font_body,
+            on_back=self._close_settings_page,
+            on_refresh=lambda: self._probe_status_async(use_cache=False),
+        )
+        self.settings_page.set_icons(
+            pix_ok=self.pix_status_ok,
+            pix_warn=self.pix_status_warn,
+            pix_err=self.pix_status_err,
+            icon_reload=self.icon_reload,
+            pix_gear_act=self.pix_gear_act,
+            pix_gear_inact=self.pix_gear_inact,
+            pix_info_act=self.pix_info_act,
+            pix_info_inact=self.pix_info_inact,
+        )
+        self.root_stack.addWidget(self.settings_page)
+        self.root_stack.setCurrentIndex(0)
 
         self._refresh_combobox_views()
 
@@ -313,7 +346,7 @@ class LPSCamSDKWindow(QMainWindow):
         self.btn_settings_menu.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_settings_menu.setToolTip("Settings")
         self.btn_settings_menu.setAccessibleName("Settings")
-        self.btn_settings_menu.clicked.connect(self._toggle_settings_popover)
+        self.btn_settings_menu.clicked.connect(lambda: self._open_settings_page("general"))
 
         self.sidebar_footer_row.addWidget(self.lbl_version, 1, Qt.AlignmentFlag.AlignVCenter)
         self.sidebar_footer_row.addWidget(self.btn_settings_menu, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -354,16 +387,40 @@ class LPSCamSDKWindow(QMainWindow):
         self.body_start_done_signal.connect(self._on_body_start_done)
 
     # =========================================================================
-    # SETTINGS POPOVER (read-only driver status)
+    # FULL-WINDOW SETTINGS PAGE (General = read-only driver status, About)
     # =========================================================================
-    def _toggle_settings_popover(self) -> None:
-        if self.settings_popover.isVisible():
-            self.settings_popover.hide()
+    def _open_settings_page(self, tab_id: str = "general") -> None:
+        """Slides the whole window (sidebar included) to the Settings page.
+
+        The camera backend and body tracking stay up; only the frame polling timer pauses, since
+        neither the preview nor the body canvas is visible behind the Settings page.
+        """
+        if self._is_closing:
             return
-        if time.monotonic() - self.settings_popover.last_hidden_at < 0.25:
-            return  # this click is the one that just auto-closed the popup
+        self.settings_page.switch_tab(tab_id, animate=False)
+        if not self._settings_open:
+            self._settings_open = True
+            self.timer_preview.stop()
+            self.root_stack.slide_to_index(1)
+        self.settings_page.setFocus(Qt.FocusReason.OtherFocusReason)
         self._probe_status_async(use_cache=False)
-        self.settings_popover.show_anchored(self.btn_settings_menu)
+
+    def _close_settings_page(self) -> None:
+        """Slides back from Settings to the main shell, on the page that was open before."""
+        if not self._settings_open:
+            return
+        self._settings_open = False
+        self.root_stack.slide_to_index(0)
+        if self._is_closing:
+            return
+        if self._backend is not None and not self.timer_preview.isActive():
+            now = time.monotonic()
+            self._fps_frames = 0
+            self._fps_t0 = now
+            self._body_fps_frames = 0
+            self._body_fps_t0 = now
+            self._body_canvas_dirty = True
+            self.timer_preview.start(16)
 
     # =========================================================================
     # NAVIGATION
@@ -438,7 +495,7 @@ class LPSCamSDKWindow(QMainWindow):
         self._drv_info = dict(drv_info or {})
         state = str(self._hw_status.get("state") or "DISCONNECTED")
 
-        self.settings_popover.update_status(self._hw_status, self._drv_info)
+        self.settings_page.update_status(self._hw_status, self._drv_info)
         self.preview_page.set_hardware_state(state)
 
         if state == "DISCONNECTED":
@@ -573,7 +630,8 @@ class LPSCamSDKWindow(QMainWindow):
         self.preview_page.chk_led.setChecked(bool(getattr(usb_dev, "led_on", True)))
         self.preview_page.chk_led.blockSignals(False)
         self.preview_page.set_streaming_state(True, status_text="Live")
-        self.timer_preview.start(16)
+        if not self._settings_open:
+            self.timer_preview.start(16)  # otherwise _close_settings_page starts it
 
         if self._active_page == "body":
             self._maybe_enable_body_tracking()
@@ -828,14 +886,11 @@ class LPSCamSDKWindow(QMainWindow):
         if self.timer_probe is not None:
             self.timer_probe.stop()
         self.timer_preview.stop()
-        try:
-            self.settings_popover.hide()
-        except Exception:
-            pass
-        try:
-            self.stacked_view.stop_animation()
-        except Exception:
-            pass
+        for stack in (self.root_stack, self.stacked_view, self.settings_page):
+            try:
+                stack.stop_animation()
+            except Exception:
+                pass
         # Cancels any in-flight overlapped pipe I/O in LPSCam.dll (<1ms) before closing
         self.stop_preview(closing=True)
         self._body_cmd_queue.put(None)

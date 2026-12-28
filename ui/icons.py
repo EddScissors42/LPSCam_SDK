@@ -11,7 +11,7 @@ import tempfile
 import numpy as np
 from PIL import Image, ImageDraw
 
-from assets import ICON_PSCAMERA_PATH, ICON_RELOAD_PATH
+from assets import ICON_INFO_PATH, ICON_PSCAMERA_PATH, ICON_RELOAD_PATH, ICON_SETTINGS_PATH
 
 
 def render_svg_icon_pil(svg_path: Path, size=(18, 18), color_hex: str = "#0052B4", scale: int = 4):
@@ -192,6 +192,24 @@ def generate_more_icon_pil(size=(18, 18), scale: int = 4, dark_mode: bool = Fals
     return _draw(normal_rgb), _draw(hover_rgb)
 
 
+def generate_settings_tab_icons_pil(size=(18, 18), scale: int = 4, dark_mode: bool = False):
+    """Returns `(gear_act, gear_inact, info_act, info_inact)` icons for the Settings page tabs."""
+    act_hex = "#1A73E8" if dark_mode else "#0052B4"
+    inact_hex = "#B0BACE" if dark_mode else "#6E6E73"
+    act_rgb = tuple(int(act_hex[i:i + 2], 16) for i in (1, 3, 5))
+    inact_rgb = tuple(int(inact_hex[i:i + 2], 16) for i in (1, 3, 5))
+    w, h = size[0] * scale, size[1] * scale
+
+    def _blank():
+        return Image.new("RGBA", (w, h), (0, 0, 0, 0))
+
+    gear_act = render_svg_icon_pil(ICON_SETTINGS_PATH, size=size, color_hex=act_hex, scale=scale) or _blank()
+    gear_inact = render_svg_icon_pil(ICON_SETTINGS_PATH, size=size, color_hex=inact_hex, scale=scale) or _blank()
+    info_act = _recolor_icon_png(ICON_INFO_PATH, target_box=size, color=act_rgb, scale=scale) or _blank()
+    info_inact = _recolor_icon_png(ICON_INFO_PATH, target_box=size, color=inact_rgb, scale=scale) or _blank()
+    return gear_act, gear_inact, info_act, info_inact
+
+
 def generate_status_icons_pil(size=(38, 38), scale: int = 4, dark_mode: bool = False):
     """Returns `(pil_err, pil_ok, pil_warn)` supersampled circular status badges."""
     w, h = size[0] * scale, size[1] * scale
@@ -303,6 +321,7 @@ __all__ = [
     "generate_more_icon_pil",
     "generate_pscam_icons_pil",
     "generate_reload_icon_pil",
+    "generate_settings_tab_icons_pil",
     "generate_status_icons_pil",
     "get_dropdown_arrow_url",
     "render_svg_icon_pil",

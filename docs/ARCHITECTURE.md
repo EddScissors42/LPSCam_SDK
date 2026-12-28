@@ -30,7 +30,7 @@ Este documento descreve a arquitetura de dois processos (`LPSCamMonitor` + `LPSC
 ```
 *\*`Global\LPSCamBody` (`LPB1`) foi adicionado no Marco 2 e o motor Skalitz C++ no Marco 3. O mapeamento é criado junto com o de vídeo; ONNX Runtime e Skalitz só são carregados enquanto há clientes de body tracking.*
 
-O **LPSCam Camera Viewer** (`LPSCamViewer.exe`) é um cliente comum da `LPSCam.dll`. Ele tem dois componentes na barra lateral (**Camera Preview** e **Body Tracking**) e um popover **Settings** (botão "..." ao lado da versão) que só mostra o status do driver e do firmware, sem ações. A instalação, o reparo e a remoção do driver WinUSB ficam no assistente **LPSCam SDK Setup** (`packaging/installer/`).
+O **LPSCam Camera Viewer** (`LPSCamViewer.exe`) é um cliente comum da `LPSCam.dll`. Ele tem dois componentes na barra lateral (**Camera Preview** e **Body Tracking**) e uma página **Settings** em tela cheia (o botão "..." ao lado da versão desliza a janela inteira, barra lateral incluída, para ela; o botão "<" ou Esc volta), no mesmo padrão do Legacy PSCam Sensor. A aba **General** só mostra o status do driver e do firmware (com Refresh), sem ações, e a aba **About** mostra nome e versão do app. A câmera continua aberta enquanto Settings está na tela (só a leitura dos quadros pausa). A instalação, o reparo e a remoção do driver WinUSB ficam no assistente **LPSCam SDK Setup** (`packaging/installer/`).
 
 ---
 
