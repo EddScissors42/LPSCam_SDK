@@ -29,13 +29,14 @@
 #include "../include/lpscam_ipc.h"
 #include "../common/ipc_win32.hpp"
 #include "../common/winusb_ov580.hpp"
+#include "../skalitz_cpp/skalitz_pipeline.hpp"
 #include "onnx_backend.hpp"
 
 using namespace lpscam;
 
 namespace {
 
-constexpr const char* kServiceVersion = "LPSCamService v0.2.0";
+constexpr const char* kServiceVersion = "LPSCamService v0.3.0 (Skalitz C++20)";
 
 std::atomic<bool>     g_shutdown{ false };
 HANDLE                g_stop_event = nullptr;
@@ -324,7 +325,8 @@ static void publish_body_to_shm(
     uint64_t source_video_seq,
     uint32_t provider_id,
     float inference_ms,
-    bool is_synthetic
+    bool is_synthetic,
+    bool skalitz_active
 ) {
     uint32_t body_clients = 0;
     {
@@ -358,7 +360,8 @@ static void publish_body_to_shm(
     g_body_hdr->mask_width          = LPSCAM_MASK_WIDTH;
     g_body_hdr->mask_height         = LPSCAM_MASK_HEIGHT;
     uint32_t flags = mask_320x240 ? LPSCAM_BODY_FLAG_MASK_VALID : 0u;
-    if (is_synthetic) flags |= LPSCAM_BODY_FLAG_SYNTHETIC;
+    if (is_synthetic)   flags |= LPSCAM_BODY_FLAG_SYNTHETIC;
+    if (skalitz_active) flags |= LPSCAM_BODY_FLAG_SKALITZ_ACTIVE;
     g_body_hdr->flags = flags;
 
     MemoryBarrier();
@@ -424,11 +427,13 @@ static void fill_synthetic_body(uint32_t tick, LPSCamBodySlot& slot, uint8_t* ma
     }
 }
 
-static bool copy_latest_right_yuy2_from_shm(
+static bool copy_latest_stereo_yuy2_from_shm(
     uint64_t& last_video_seq,
-    std::vector<uint8_t>& dst,
+    std::vector<uint8_t>& left_dst,
+    std::vector<uint8_t>& right_dst,
     uint32_t& out_w,
-    uint32_t& out_h
+    uint32_t& out_h,
+    uint64_t& out_ts_us
 ) {
     if (!g_hdr) return false;
     uint64_t seq1 = __atomic_load_n(&g_hdr->seq, __ATOMIC_ACQUIRE);
@@ -439,8 +444,10 @@ static bool copy_latest_right_yuy2_from_shm(
         return false;
     }
     const uint32_t bytes = snap.width * snap.height * 2u;
-    if (dst.size() < bytes) dst.resize(bytes);
-    std::memcpy(dst.data(), g_shm_base + snap.right_offset, bytes);
+    if (left_dst.size() < bytes)  left_dst.resize(bytes);
+    if (right_dst.size() < bytes) right_dst.resize(bytes);
+    std::memcpy(left_dst.data(),  g_shm_base + snap.left_offset,  bytes);
+    std::memcpy(right_dst.data(), g_shm_base + snap.right_offset, bytes);
 
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint64_t seq2 = __atomic_load_n(&g_hdr->seq, __ATOMIC_ACQUIRE);
@@ -449,6 +456,7 @@ static bool copy_latest_right_yuy2_from_shm(
     last_video_seq = seq2;
     out_w = snap.width;
     out_h = snap.height;
+    out_ts_us = snap.timestamp_us;
     return true;
 }
 
@@ -459,6 +467,7 @@ static void run_body_tracking_loop() {
     } running_guard;
 
     std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
+    skalitz::SkalitzPipelineCpp skalitz_engine;
 
     if (g_synthetic_mode && !g_force_real_onnx) {
         g_body_init_state.store(1);
@@ -470,7 +479,9 @@ static void run_body_tracking_loop() {
                 last_vseq = cur_vseq;
                 LPSCamBodySlot slot{};
                 fill_synthetic_body(++tick, slot, mask_buf.data());
-                publish_body_to_shm(slot, mask_buf.data(), cur_vseq, LPSCAM_PROVIDER_SYNTHETIC, 1.5f, true);
+                const double ts_s = static_cast<double>(monotonic_us()) * 1e-6;
+                skalitz_engine.process(nullptr, nullptr, 640u, 400u, ts_s, slot, mask_buf.data(), true);
+                publish_body_to_shm(slot, mask_buf.data(), cur_vseq, LPSCAM_PROVIDER_SYNTHETIC, 1.5f, true, true);
             } else {
                 Sleep(8);
             }
@@ -480,7 +491,7 @@ static void run_body_tracking_loop() {
         return;
     }
 
-    // Real ONNX Runtime backend (RAII unloads session & DLL cleanly on thread exit)
+    // Real ONNX Runtime + Skalitz C++20 Engine (RAII unloads session & DLL cleanly on thread exit)
     OnnxPoseBackend backend;
     if (!backend.initialize()) {
         g_body_init_state.store(-1);
@@ -489,19 +500,32 @@ static void run_body_tracking_loop() {
     }
     g_body_init_state.store(1);
 
-    std::vector<uint8_t> yuy2_copy;
+    std::vector<uint8_t> left_yuy2;
+    std::vector<uint8_t> right_yuy2;
     uint64_t last_vseq = 0;
     uint32_t w = 0, h = 0;
+    uint64_t ts_us = 0;
 
     while (!g_body_stop.load() && !g_shutdown.load()) {
-        if (!copy_latest_right_yuy2_from_shm(last_vseq, yuy2_copy, w, h)) {
+        if (!copy_latest_stereo_yuy2_from_shm(last_vseq, left_yuy2, right_yuy2, w, h, ts_us)) {
             Sleep(4);
             continue;
         }
         LPSCamBodySlot slot{};
         float infer_ms = 0.0f;
-        if (backend.infer_yuy2(yuy2_copy.data(), w, h, slot, mask_buf.data(), infer_ms)) {
-            publish_body_to_shm(slot, mask_buf.data(), last_vseq, backend.provider_id(), infer_ms, false);
+        if (backend.infer_yuy2(right_yuy2.data(), w, h, slot, mask_buf.data(), infer_ms)) {
+            const double ts_s = static_cast<double>(ts_us ? ts_us : monotonic_us()) * 1e-6;
+            skalitz_engine.process(
+                left_yuy2.data(),
+                right_yuy2.data(),
+                w,
+                h,
+                ts_s,
+                slot,
+                mask_buf.data(),
+                g_synthetic_mode
+            );
+            publish_body_to_shm(slot, mask_buf.data(), last_vseq, backend.provider_id(), infer_ms, false, true);
         }
     }
 
