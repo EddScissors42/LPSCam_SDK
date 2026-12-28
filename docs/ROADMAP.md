@@ -1,0 +1,45 @@
+# LPSCam SDK — Roadmap da Plataforma Nativa
+
+O **LPSCam SDK** é uma plataforma nativa e independente para a **PlayStation 4 Camera (CUH-ZEY1 / CUH-ZEY2 — OV580 + Dual OV9713)** no Windows, inspirada na arquitetura limpa de serviço + DLL do Kinect for Windows SDK v2.0, **sem qualquer emulação de `Kinect20.dll`**.
+
+---
+
+## Visão dos 3 Marcos
+
+| Marco | Escopo Principal | Binários & Contratos | Status |
+|---|---|---|---|
+| **Marco 1** | **Native Core Runtime:** serviço supervisor `LPSCamMonitor` (PnP + auto-firmware), worker multi-cliente `LPSCamService` (WinUSB 8-URB 60 FPS sob demanda), memória compartilhada `Global\LPSCamVideo`, biblioteca cliente `LPSCam.dll` + `lpscam.h`, integração no `lpscam_sdk`, `LPSCamViewer` e instalador Inno Setup (`System32\LPSCam.dll`) | `LPSCamMonitor.exe`, `LPSCamService.exe`, `LPSCam.dll`, `lpscam.h`, `Global\LPSCamVideo` (`LPV1`), `\\.\pipe\LPSCamControl` | **Em andamento** |
+| **Marco 2** | **ONNX Body Runtime (`LPB1`):** contrato binário próprio `Global\LPSCamBody`, carregamento dinâmico de `onnxruntime.dll` (`OrtGetApiBase`) sob demanda (DirectML GPU + fallback CPU), pipeline de detecção + BlazePose Full em C++ e componente opcional *Skalitz Body Tracking Runtime* no instalador | `Global\LPSCamBody` (`LPB1`), `onnx_backend.cpp`, `LPSCam_EnableBodyTracking`, `LPSCam_ReadBodyFrame`, `LPSCam_ReadSilhouetteMask` | **Planejado** |
+| **Marco 3** | **Skalitz C++ Engine & LPSCam Studio:** port do núcleo matemático/estéreo da Skalitz Engine para C++20 dentro do `LPSCamService` (profundidade estéreo real pelas 2 lentes OV9713, `HandAnchor`, IMM Kalman adaptativo, `arm_guards`, `LimbEnergyScaler`, `PersonLock`/`PlayerReID` 1P–4P, silhueta `320×240`) + visualização ao vivo no `LPSCamViewer` (Skeleton / Silhouette / Depth) rodando em paralelo com jogos | `native/skalitz_cpp/`, `tests/test_skalitz_parity.py`, overlays Studio no `LPSCamViewer` | **Planejado** |
+
+---
+
+## Detalhamento por Marco
+
+### Marco 1 — `LPSCamMonitor` + `LPSCamService` + `LPSCam.dll` (Vídeo Estéreo Multi-Cliente)
+- **`LPSCamMonitor.exe` (Serviço Windows `LPSCamMonitor`):**
+  - Inicia com o Windows (`SERVICE_AUTO_START`) consumindo ~2 MB de RAM e **0% CPU em idle**.
+  - Escuta notificações PnP nativas (`CM_Register_Notification`) para `VID_05A9&PID_0580`, `PID_058A` e `PID_058B`.
+  - Quando a PS4 Camera é conectada em modo bootloader (`0580`), valida (SHA-256 via `bcrypt.dll`) e envia `%ProgramData%\LegacySensor\Firmware\firmware.bin` automaticamente.
+  - Assim que a câmera está pronta (`058B`/`058A`), inicia e supervisiona o processo **`LPSCamService.exe`** (mantendo-o "quente" enquanto o hardware estiver conectado, e encerrando-o limpo quando a câmera for desconectada).
+- **`LPSCamService.exe` (Frame Broker Multi-Cliente em C++20):**
+  - Aceita conexões simultâneas via Named Pipe `\\.\pipe\LPSCamControl`.
+  - **WinUSB sob demanda:** só abre a interface isócrona da PS4 Camera quando `active_clients > 0`; quando o último cliente fecha (ou cai), desliga o LED frontal (`0x2706`) e libera o dispositivo USB imediatamente — mantendo compatibilidade total com apps que ainda acessam WinUSB diretamente.
+  - Publica os dois sensores (Left + Right YUY2) em `Global\LPSCamVideo` com seqlock zero-copy a 60 FPS para múltiplos aplicativos simultâneos.
+- **`LPSCam.dll` + `lpscam.h`:**
+  - Instalada em `C:\Program Files\LPSCam SDK\Runtime\LPSCam.dll` e em `C:\Windows\System32\LPSCam.dll` para carregamento imediato via `LoadLibraryW(L"LPSCam.dll")`.
+  - API C estável (`LPSCAM_API_VERSION = 1`) consumida pelo Python SDK (`lpscam_sdk`), `LPSCamViewer`, exemplos C/C++ e jogos integrados.
+
+### Marco 2 — Contrato `LPSCamBody` (`LPB1`) + ONNX Runtime Dinâmico
+- Carregamento dinâmico de `onnxruntime.dll` **apenas quando um cliente ativa body tracking** (`LPSCam_EnableBodyTracking`), evitando consumo de memória/GPU quando apenas vídeo estiver em uso.
+- Suporte a **DirectML (GPU)** com fallback automático para CPU multi-thread.
+- Canal de memória compartilhada próprio `Global\LPSCamBody` (`LPB1`, 100% independente de structs Kinect): 4 slots de jogadores (33 landmarks 2D+3D, confiança, centro métrico, energia) + máscara de silhueta indexada `320×240`.
+
+### Marco 3 — Skalitz Engine Nativa em C++20 + LPSCam Studio
+- Port dos algoritmos centrais de rastreamento corporal para C++20 sem GIL:
+  - Profundidade estéreo real (`StereoMatcher` nas duas lentes OV9713).
+  - Filtragem cinemática (`HandAnchorFilter`, IMM Kalman, `arm_guards`, `arm_surgery`, `SkeletonCalibrator`).
+  - Energia de movimento (`LimbEnergyScaler`, `EnergyMeter`, `RootSwayFilter`).
+  - Rastreamento multi-jogador 1P–4P anti-swap (`PersonLock`, `PlayerReID`) e `SilhouetteMaskBuilder`.
+- Suíte de paridade numérica Python vs C++ (`tests/test_skalitz_parity.py`).
+- Evolução do `LPSCamViewer` com visualização opcional de esqueleto, silhueta e profundidade ao vivo via `LPSCam.dll`.
