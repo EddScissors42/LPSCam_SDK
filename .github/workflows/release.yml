@@ -1,0 +1,126 @@
+name: Build & Release LPSCam SDK Installer
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Publish as GitHub Release (true/false)'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+
+jobs:
+  build-installer:
+    name: Build Windows Installer (Inno Setup)
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    env:
+      QT_QPA_PLATFORM: offscreen
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Read Version Metadata & Validate Tag
+        shell: pwsh
+        run: |
+          $ver = python -c "from version import __version__; print(__version__)"
+          $verStr = python -c "from version import VERSION_STRING; print(VERSION_STRING)"
+          $stage = python -c "from version import STAGE; print(STAGE)"
+          $expectedTag = "v$ver"
+          echo "APP_VER=$expectedTag" >> $env:GITHUB_ENV
+          echo "APP_RAW_VER=$ver" >> $env:GITHUB_ENV
+          echo "APP_VERSION_STRING=$verStr" >> $env:GITHUB_ENV
+          echo "APP_STAGE=$stage" >> $env:GITHUB_ENV
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            if ("${{ github.ref_name }}" -ne $expectedTag) {
+              Write-Error "Git tag '${{ github.ref_name }}' does not match version.py ('$expectedTag')."
+              exit 1
+            }
+          }
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller==6.22.3 ruff
+
+      - name: Lint & Automated Test Suite
+        run: |
+          ruff check .
+          python -m compileall -q main.py version.py assets lpscam_sdk ui packaging examples tests
+          python -m unittest discover -s tests -v
+
+      - name: Build LPSCamViewer & Inno Setup Installer
+        run: |
+          python packaging/build_installer.py --skip-tests
+
+      - name: Smoke Test Built Viewer & Installer Artifact
+        shell: pwsh
+        run: |
+          $viewer = "dist/LPSCamViewer/LPSCamViewer.exe"
+          $setup  = "dist/LPSCamSDK-Setup-v$($env:APP_RAW_VER).exe"
+          foreach ($req in @(
+            $viewer,
+            "dist/LPSCamViewer/_internal/assets/driver/legacy_pscam_device.inf",
+            "dist/LPSCamViewer/_internal/assets/icons/app_icon.ico",
+            $setup,
+            "dist/SHA256SUMS.txt"
+          )) {
+            if (-not (Test-Path $req)) {
+              Write-Error "Missing expected build artifact: $req"
+              exit 1
+            }
+          }
+
+          $outFile = [System.IO.Path]::GetTempFileName()
+          $p = Start-Process -FilePath $viewer -ArgumentList "--version" -NoNewWindow -RedirectStandardOutput $outFile -PassThru
+          if (-not $p.WaitForExit(30000)) {
+            try { $p.Kill($true) } catch {}
+            Write-Error "LPSCamViewer.exe --version timed out"
+            exit 1
+          }
+          $verOut = (Get-Content $outFile -Raw -ErrorAction SilentlyContinue).Trim()
+          Remove-Item $outFile -Force -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0 -or -not $verOut.Contains("LPSCam SDK")) {
+            Write-Error "Unexpected --version output (exit=$($p.ExitCode)): $verOut"
+            exit 1
+          }
+          Write-Host "[OK] Viewer --version -> $verOut"
+          Get-Content "dist/SHA256SUMS.txt"
+
+      - name: Upload Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LPSCamSDK-Windows-Installer
+          path: |
+            dist/LPSCamSDK-Setup-v*.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.APP_VER }}
+          files: |
+            dist/LPSCamSDK-Setup-v*.exe
+            dist/SHA256SUMS.txt
+          name: LPSCam SDK ${{ env.APP_VERSION_STRING }}
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ env.APP_STAGE != 'Stable' }}
+          make_latest: ${{ env.APP_STAGE == 'Stable' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
