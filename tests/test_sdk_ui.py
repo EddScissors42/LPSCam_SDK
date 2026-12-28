@@ -1,8 +1,8 @@
 """
-Offscreen Qt 6 smoke & behavioral tests for LPSCam SDK UI:
-- First-Start Windows-Installer-style Setup Wizard auto-launch & 3-step flow
-- Simplified DriverPage (no manual firmware actions, plain-language status, Light/Dark mode)
-- Instant auto-starting PreviewPage (no Start button, auto-start on tab enter, auto-stop on leave)
+Offscreen Qt 6 smoke & behavioral tests for LPSCam Camera Viewer UI:
+- Opens directly on Camera Preview by default (index 0) and supports initial_page="driver"
+- Instant auto-starting PreviewPage (no Start button, auto-start on ready, auto-stop on leave)
+- Simplified DriverPage (no manual firmware actions, no in-app wizard, plain-language status, Light/Dark mode)
 """
 from __future__ import annotations
 
@@ -89,93 +89,27 @@ class TestLPSCamSDKUI(unittest.TestCase):
         with mock.patch.dict(os.environ, {"LPSCAM_SDK_DATA_DIR": data_dir}):
             return LPSCamSDKWindow(**kwargs)
 
-    def test_first_start_wizard_auto_launch_and_steps(self):
-        from ui import LPSCamSDKWindow
-        from ui.pages.setup_wizard import FirstStartWizardPage
-
-        with tempfile.TemporaryDirectory() as td:
-            # 1. Auto-opens Setup Wizard on first start when driver is NOT installed
-            with (
-                mock.patch.dict(os.environ, {"LPSCAM_SDK_DATA_DIR": td}),
-                mock.patch("ui.main_window.PS4DriverInstaller.has_driver_store_package_fast", return_value=False),
-                mock.patch("ui.main_window.find_ps4_device_paths", return_value=[]),
-                mock.patch.object(LPSCamSDKWindow, "_probe_status_async", return_value=None),
-            ):
-                win_first = LPSCamSDKWindow(auto_poll=True)
-                try:
-                    self.assertTrue(win_first.is_wizard_open())
-                    self.assertEqual(win_first.root_stack.currentIndex(), 1)
-                    self.assertEqual(win_first.setup_wizard.step_stack.currentIndex(), FirstStartWizardPage.STEP_WELCOME)
-                finally:
-                    win_first.close()
-
-            # 2. Opens main shell directly when driver IS already installed
-            with (
-                mock.patch.dict(os.environ, {"LPSCAM_SDK_DATA_DIR": td}),
-                mock.patch("ui.main_window.PS4DriverInstaller.has_driver_store_package_fast", return_value=True),
-                mock.patch.object(LPSCamSDKWindow, "_probe_status_async", return_value=None),
-            ):
-                win_ready = LPSCamSDKWindow(auto_poll=True)
-                try:
-                    self.assertFalse(win_ready.is_wizard_open())
-                    self.assertEqual(win_ready.root_stack.currentIndex(), 0)
-                finally:
-                    win_ready.close()
-
-            # 3. Full 3-step wizard walkthrough with --setup (`force_setup=True`)
-            win = self._build_window(td, force_setup=True)
-            try:
-                wiz = win.setup_wizard
-                self.assertTrue(win.is_wizard_open())
-                self.assertEqual(wiz.btn_primary.text(), "Install Driver")
-                self.assertEqual(wiz.btn_secondary.text(), "Skip for now")
-
-                wiz.set_hardware_connected(True, "DRIVER_MISSING")
-                self.assertIn("detected", wiz.lbl_hint_text.text().lower())
-                wiz.set_hardware_connected(False, "DISCONNECTED")
-
-                # Step 1: Installing progress ticks
-                wiz.show_installing()
-                self.assertEqual(wiz.step_stack.currentIndex(), FirstStartWizardPage.STEP_INSTALLING)
-                self.assertFalse(wiz.btn_primary.isEnabled())
-                for pct, label in (
-                    (25, "Installing WinUSB..."),
-                    (75, "Preparing firmware..."),
-                    (92, "Checking camera..."),
-                    (100, "Done!"),
-                ):
-                    wiz.set_install_progress(pct, label)
-                    self.assertEqual(wiz.progress_bar.value(), pct)
-
-                # Step 2 (Error branch)
-                wiz.show_finish(False, "UAC cancelled")
-                self.assertEqual(wiz.step_stack.currentIndex(), FirstStartWizardPage.STEP_FINISH)
-                self.assertEqual(wiz.btn_primary.text(), "Try Again")
-                self.assertEqual(wiz.btn_secondary.text(), "Skip for now")
-
-                # Step 2 (Success branch) -> Open Camera Preview exits wizard onto Preview tab
-                wiz.show_finish(True, "Driver and firmware installed.")
-                self.assertEqual(wiz.btn_primary.text(), "Open Camera Preview")
-                self.assertEqual(wiz.btn_secondary.text(), "Open Driver Manager")
-                wiz._handle_primary_clicked()
-                self.assertFalse(win.is_wizard_open())
-                self.assertEqual(win._active_page, "preview")
-            finally:
-                win.close()
-
-    def test_simplified_driver_page_no_firmware_actions_and_theme(self):
+    def test_preview_is_default_tab_and_driver_page_is_simplified(self):
         from ui.theme import PALETTE, PALETTE_DARK, PALETTE_LIGHT, is_dark_mode
 
         with tempfile.TemporaryDirectory() as td:
             win = self._build_window(td)
             try:
-                # Simplified UI: no manual Firmware Actions card/buttons
+                # Default landing tab is Camera Preview (index 0); no Qt setup wizard
+                self.assertEqual(win.stacked_view.count(), 2)
+                self.assertEqual(win.stacked_view.currentIndex(), 0)
+                self.assertEqual(win._active_page, "preview")
+                self.assertFalse(hasattr(win, "setup_wizard"))
+
+                # Simplified DriverPage: no manual Firmware Actions and no in-app wizard button
                 self.assertFalse(hasattr(win.driver_page, "firmware_card"))
                 self.assertFalse(hasattr(win.driver_page, "btn_download_firmware"))
                 self.assertFalse(hasattr(win.driver_page, "btn_upload_firmware"))
-                self.assertTrue(hasattr(win.driver_page, "btn_open_wizard"))
+                self.assertFalse(hasattr(win.driver_page, "btn_open_wizard"))
 
-                # All 4 hardware/driver states render cleanly
+                # Switch to Driver tab (index 1) and test all 4 hardware/driver states
+                win.switch_page("driver", animate=False)
+                self.assertEqual(win.stacked_view.currentIndex(), 1)
                 states = [
                     (
                         {"state": "DISCONNECTED", "connected": False, "firmware_cached": False},
@@ -216,12 +150,6 @@ class TestLPSCamSDKUI(unittest.TestCase):
                 self.assertTrue(win.driver_page.btn_uninstall_driver.isEnabled())
                 self.assertEqual(win.driver_page.btn_repair_driver.text(), "Repair")
 
-                # Guided Setup Wizard button opens wizard cleanly
-                win.driver_page.btn_open_wizard.click()
-                self.assertTrue(win.is_wizard_open())
-                win.close_setup_wizard(target_page="driver", animate=False)
-                self.assertFalse(win.is_wizard_open())
-
                 # Live Light <-> Dark theme round-trip
                 win.apply_theme(True)
                 self.assertTrue(is_dark_mode())
@@ -231,6 +159,14 @@ class TestLPSCamSDKUI(unittest.TestCase):
                 self.assertEqual(PALETTE["bg_window"], PALETTE_LIGHT["bg_window"])
             finally:
                 win.close()
+
+            # Explicit initial_page="driver" opens directly on Driver tab
+            win_drv = self._build_window(td, initial_page="driver")
+            try:
+                self.assertEqual(win_drv.stacked_view.currentIndex(), 1)
+                self.assertEqual(win_drv._active_page, "driver")
+            finally:
+                win_drv.close()
 
     def test_instant_auto_start_preview_and_auto_stop_on_tab_leave(self):
         from ui.pages.preview_page import transform_preview_frame
@@ -256,15 +192,14 @@ class TestLPSCamSDKUI(unittest.TestCase):
                 # No manual Start/Stop button on simplified PreviewPage
                 self.assertFalse(hasattr(win.preview_page, "btn_toggle_preview"))
 
-                # Hardware READY -> switching to Preview starts stream INSTANTLY
+                # Already on Preview tab -> as soon as status reports READY, stream starts INSTANTLY
                 win._on_status_ready(
                     {"state": "READY", "connected": True, "firmware_cached": True},
                     {"installed": True, "is_own": True, "firmware_present": True},
                 )
-                win.switch_page("preview", animate=False)
                 self.assertTrue(
                     _pump_events_until(lambda: win._backend is not None and win.timer_preview.isActive()),
-                    "Preview backend did not auto-start when entering Preview tab",
+                    "Preview backend did not auto-start when camera became READY on default Preview tab",
                 )
                 self.assertEqual(len(created), 1)
                 fake = created[0]
@@ -291,7 +226,7 @@ class TestLPSCamSDKUI(unittest.TestCase):
             finally:
                 win.close()
 
-    def test_preview_error_shows_inline_retry_without_popup(self):
+    def test_preview_error_and_driver_missing_navigation(self):
         with tempfile.TemporaryDirectory() as td:
             win = self._build_window(td, backend_factory=lambda **kw: _FakePS4Backend(should_succeed=False, **kw))
             try:
@@ -299,7 +234,6 @@ class TestLPSCamSDKUI(unittest.TestCase):
                     {"state": "READY", "connected": True, "firmware_cached": True},
                     {"installed": True, "is_own": True, "firmware_present": True},
                 )
-                win.switch_page("preview", animate=False)
                 self.assertTrue(
                     _pump_events_until(lambda: not win._is_starting_preview and not win.preview_page.btn_retry.isHidden()),
                     "Inline Retry button did not appear after failed preview open",
@@ -307,13 +241,15 @@ class TestLPSCamSDKUI(unittest.TestCase):
                 self.assertIsNone(win._backend)
                 self.assertFalse(win.preview_page.btn_retry.isHidden())
 
-                # DRIVER_MISSING shows Install Driver CTA when idle
+                # DRIVER_MISSING shows Install Driver CTA that switches to Driver tab
                 win._on_status_ready(
                     {"state": "DRIVER_MISSING", "connected": True, "firmware_cached": False},
                     {"installed": False, "is_own": False, "firmware_present": False},
                 )
                 win.preview_page.set_streaming_state(False, status_text="Waiting")
                 self.assertFalse(win.preview_page.btn_go_driver.isHidden())
+                win.preview_page.btn_go_driver.click()
+                self.assertEqual(win._active_page, "driver")
             finally:
                 win.close()
 

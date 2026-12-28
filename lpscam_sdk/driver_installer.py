@@ -204,10 +204,18 @@ class PS4DriverInstaller:
         in either frozen executable or source tree.
         """
         candidates: list[Path] = []
+        sdk_env = os.environ.get("LPSCAM_SDK_DIR", "").strip()
+        if sdk_env:
+            sdk_root = Path(sdk_env)
+            candidates.append(sdk_root / "driver" / OWN_INF_FILENAME)
+            candidates.append(sdk_root / "assets" / "driver" / OWN_INF_FILENAME)
+
         if getattr(sys, "frozen", False):
             exe_dir = Path(sys.executable).resolve().parent
             candidates.append(exe_dir / "assets" / "driver" / OWN_INF_FILENAME)
             candidates.append(exe_dir / "driver" / OWN_INF_FILENAME)
+            # Installed layout: <InstallDir>\Viewer\LPSCamViewer.exe -> <InstallDir>\driver\
+            candidates.append(exe_dir.parent / "driver" / OWN_INF_FILENAME)
             if hasattr(sys, "_MEIPASS"):
                 candidates.append(Path(sys._MEIPASS) / "assets" / "driver" / OWN_INF_FILENAME)
                 candidates.append(Path(sys._MEIPASS) / "driver" / OWN_INF_FILENAME)

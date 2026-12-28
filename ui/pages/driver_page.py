@@ -38,7 +38,6 @@ class DriverPage(QWidget):
         on_install_repair: Optional[Callable[[], None]] = None,
         on_uninstall: Optional[Callable[[], None]] = None,
         on_open_driver_folder: Optional[Callable[[], None]] = None,
-        on_open_wizard: Optional[Callable[[], None]] = None,
     ):
         super().__init__(parent)
         self.font_title = font_title
@@ -49,7 +48,6 @@ class DriverPage(QWidget):
         self._on_install_repair = on_install_repair
         self._on_uninstall = on_uninstall
         self._on_open_driver_folder = on_open_driver_folder
-        self._on_open_wizard = on_open_wizard
 
         self._hw_status: dict = {"state": "DISCONNECTED"}
         self._drv_info: dict = {}
@@ -216,7 +214,7 @@ class DriverPage(QWidget):
             "Reinstall if your camera stops appearing, or remove the driver cleanly.",
             font_heading=self.font_heading,
             font_body=self.font_body,
-            show_divider=True,
+            show_divider=False,
             parent=self.driver_card,
         )
         self.btn_repair_driver = QPushButton("Install", row_drv_maint)
@@ -237,24 +235,6 @@ class DriverPage(QWidget):
         row_drv_maint.control_layout.addWidget(self.btn_uninstall_driver)
         self._theme_widgets.append(row_drv_maint)
         drv_lay.addWidget(row_drv_maint)
-
-        row_wizard = SettingRow(
-            "Guided Setup Wizard",
-            "Run the step-by-step Windows installer wizard at any time.",
-            font_heading=self.font_heading,
-            font_body=self.font_body,
-            show_divider=False,
-            parent=self.driver_card,
-        )
-        self.btn_open_wizard = QPushButton("Run Setup Wizard", row_wizard)
-        self.btn_open_wizard.setProperty("class", "btn_secondary")
-        self.btn_open_wizard.setFixedHeight(32)
-        self.btn_open_wizard.setCursor(Qt.CursorShape.PointingHandCursor)
-        if self._on_open_wizard is not None:
-            self.btn_open_wizard.clicked.connect(self._on_open_wizard)
-        row_wizard.control_layout.addWidget(self.btn_open_wizard)
-        self._theme_widgets.append(row_wizard)
-        drv_lay.addWidget(row_wizard)
 
         layout.addWidget(self.driver_card)
         layout.addStretch()
@@ -353,7 +333,6 @@ class DriverPage(QWidget):
             "Working..." if self._busy_driver else ("Repair" if installed else "Install")
         )
         self.btn_uninstall_driver.setEnabled((not self._busy_driver) and is_own)
-        self.btn_open_wizard.setEnabled(not self._busy_driver)
 
     def _style_progress_bar(self) -> None:
         pct = self.progress_bar.value()

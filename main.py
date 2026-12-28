@@ -1,7 +1,6 @@
 """
 LPSCam SDK — Entry Point & CLI Utility.
-Launches the PlayStation 4 Camera Driver Manager & Instant Live Preview Qt 6 UI
-(automatically opening the First-Start Installer Wizard if the driver is not installed yet).
+Launches LPSCam Camera Viewer directly on the instant Camera Preview tab by default.
 """
 from __future__ import annotations
 
@@ -19,13 +18,15 @@ from version import WINDOW_TITLE  # noqa: E402
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="lpscam-sdk",
-        description="LPSCam SDK — PlayStation 4 Camera Driver Installer & Live Preview",
+        prog="lpscam-viewer",
+        description="LPSCam SDK — PlayStation 4 Camera Viewer & Driver Utility",
     )
     p.add_argument("--version", action="store_true", help="Print version and exit")
-    p.add_argument("--setup", action="store_true", help="Open directly in the First-Start Setup Wizard")
+    p.add_argument("--preview", action="store_true", help="Open directly on Camera Preview (default)")
+    p.add_argument("--driver", action="store_true", help="Open directly on Camera Driver status & repair")
     p.add_argument("--status", action="store_true", help="Print hardware, WinUSB driver, and firmware status as JSON")
     p.add_argument("--install-driver", action="store_true", help="Install or repair the WinUSB driver (UAC prompt)")
+    p.add_argument("--uninstall-driver", action="store_true", help="Uninstall LPSCam's WinUSB driver package")
     p.add_argument("--ensure-firmware", action="store_true", help="Download and SHA-256 verify OV580 firmware.bin")
     return p
 
@@ -65,9 +66,17 @@ def main(argv: list[str] | None = None) -> int:
         print(res.get("message", ""))
         return 0 if res.get("ok") else 1
 
+    if args.uninstall_driver:
+        from lpscam_sdk import PS4DriverInstaller
+
+        ok, msg = PS4DriverInstaller.uninstall_own_driver()
+        print(msg)
+        return 0 if ok else 1
+
     from ui import launch_app
 
-    return launch_app(force_setup=bool(args.setup))
+    initial_page = "driver" if (args.driver and not args.preview) else "preview"
+    return launch_app(initial_page=initial_page)
 
 
 if __name__ == "__main__":

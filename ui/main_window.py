@@ -1,9 +1,9 @@
 """
-Main PlayStation-Themed Qt 6 Window for LPSCam SDK.
+Main PlayStation-Themed Qt 6 Window for LPSCam Camera Viewer (LPSCam SDK).
 Features:
-- Full-window First-Start Windows-Installer-style Setup Wizard when the WinUSB driver is not installed yet
-- Simplified Camera Driver manager (driver + firmware handled automatically)
-- Instant auto-starting embedded Camera Preview when switching to the Preview tab
+- Opens directly on the instant auto-starting Camera Preview tab by default
+- Clean Camera Driver tab for status checks, 1-click Repair/Install, and clean Uninstall
+- Automatic background firmware staging with zero manual firmware steps
 """
 from __future__ import annotations
 
@@ -33,7 +33,6 @@ from lpscam_sdk import (
     PS4DriverInstaller,
     PS4FirmwareManager,
     PS4UsbDevice,
-    find_ps4_device_paths,
     get_app_data_dir,
     open_in_shell,
 )
@@ -44,7 +43,7 @@ from ui.icons import (
     generate_status_icons_pil,
     get_dropdown_arrow_url,
 )
-from ui.pages import DriverPage, FirstStartWizardPage, PreviewPage
+from ui.pages import DriverPage, PreviewPage
 from ui.pages.preview_page import transform_preview_frame
 from ui.styles import build_main_stylesheet
 from ui.theme import (
@@ -63,10 +62,10 @@ from version import VERSION_STRING, WINDOW_TITLE
 
 
 class LPSCamSDKWindow(QMainWindow):
-    """Primary window for LPSCam SDK (First-Start Installer + Driver Manager + Auto-Start Preview)."""
+    """Primary window for LPSCam Camera Viewer (Auto-Start Camera Preview + Driver Status/Repair)."""
 
     status_ready_signal = Signal(dict, dict)
-    driver_progress_signal = Signal(str, int, str)
+    driver_progress_signal = Signal(int, str)
     driver_action_done_signal = Signal(str, bool, str)
     preview_start_done_signal = Signal(int, bool, str)
 
@@ -75,7 +74,7 @@ class LPSCamSDKWindow(QMainWindow):
         parent=None,
         *,
         auto_poll: bool = True,
-        force_setup: bool = False,
+        initial_page: str = "preview",
         backend_factory: Callable[..., PS4CameraBackend] = PS4CameraBackend,
     ):
         super().__init__(parent)
@@ -97,10 +96,9 @@ class LPSCamSDKWindow(QMainWindow):
         self._is_closing = False
         self._is_probing = False
         self._is_starting_preview = False
-        self._wizard_open = False
         self._preview_generation = 0
         self._preview_failed_once = False
-        self._active_page = "driver"
+        self._active_page = "preview" if initial_page != "driver" else "driver"
         self._hw_status: dict = {"state": "DISCONNECTED"}
         self._drv_info: dict = {}
         self._backend: Optional[PS4CameraBackend] = None
@@ -122,24 +120,7 @@ class LPSCamSDKWindow(QMainWindow):
         self.timer_preview.timeout.connect(self._poll_preview_frame)
 
         self._connect_signals()
-        self.switch_page("driver", animate=False)
-
-        # Decide whether to open directly in First-Start Setup Wizard
-        should_show_wizard = bool(force_setup)
-        if not should_show_wizard and auto_poll:
-            try:
-                has_drv = PS4DriverInstaller.has_driver_store_package_fast(use_cache=False) or bool(
-                    find_ps4_device_paths()
-                )
-                should_show_wizard = not has_drv
-            except Exception:
-                should_show_wizard = False
-
-        if should_show_wizard:
-            self.open_setup_wizard(animate=False)
-        else:
-            self._wizard_open = False
-            self.root_stack.setCurrentIndex(0)
+        self.switch_page(self._active_page, animate=False)
 
         if auto_poll:
             self._probe_status_async(use_cache=False)
@@ -183,7 +164,6 @@ class LPSCamSDKWindow(QMainWindow):
         dark = is_dark_mode()
         p_drv_a, p_drv_i = generate_driver_icons_pil(target_box=(38, 26), scale=4, dark_mode=dark)
         p_cam_a, p_cam_i = generate_pscam_icons_pil(target_box=(38, 26), scale=4, dark_mode=dark)
-        p_hero_a, _ = generate_pscam_icons_pil(target_box=(64, 44), scale=4, dark_mode=dark)
         p_err, p_ok, p_warn = generate_status_icons_pil(size=(38, 38), scale=4, dark_mode=dark)
         p_rel_a, p_rel_d = generate_reload_icon_pil(size=(15, 15), scale=4, dark_mode=dark)
 
@@ -191,7 +171,6 @@ class LPSCamSDKWindow(QMainWindow):
         self.pix_driver_inact = pil_to_qpixmap(p_drv_i, dpr=4.0)
         self.pix_cam_act = pil_to_qpixmap(p_cam_a, dpr=4.0)
         self.pix_cam_inact = pil_to_qpixmap(p_cam_i, dpr=4.0)
-        self.pix_cam_hero = pil_to_qpixmap(p_hero_a, dpr=4.0)
         self.pix_status_err = pil_to_qpixmap(p_err, dpr=4.0)
         self.pix_status_ok = pil_to_qpixmap(p_ok, dpr=4.0)
         self.pix_status_warn = pil_to_qpixmap(p_warn, dpr=4.0)
@@ -221,46 +200,25 @@ class LPSCamSDKWindow(QMainWindow):
             cb.view().setStyleSheet(popup_css)
 
     # =========================================================================
-    # UI LAYOUT (ROOT STACK: 0 = MAIN APP SHELL, 1 = FIRST-START INSTALLER WIZARD)
+    # UI LAYOUT (INDEX 0 = CAMERA PREVIEW, INDEX 1 = CAMERA DRIVER)
     # =========================================================================
     def _build_ui(self) -> None:
         central = QWidget(self)
         central.setObjectName("centralWidget")
         self.setCentralWidget(central)
 
-        outer = QVBoxLayout(central)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-
-        self.root_stack = SlidingStackedWidget(central)
-        outer.addWidget(self.root_stack)
-
-        # Root View 0: Main Application Shell
-        self.main_shell = QWidget(self.root_stack)
-        shell_lay = QHBoxLayout(self.main_shell)
+        shell_lay = QHBoxLayout(central)
         shell_lay.setContentsMargins(0, 0, 0, 0)
         shell_lay.setSpacing(0)
 
-        shell_lay.addWidget(self._build_sidebar(self.main_shell))
+        shell_lay.addWidget(self._build_sidebar(central))
 
-        content = QWidget(self.main_shell)
+        content = QWidget(central)
         content_lay = QVBoxLayout(content)
         content_lay.setContentsMargins(24, 18, 24, 16)
         content_lay.setSpacing(10)
 
         self.stacked_view = SlidingStackedWidget(content)
-        self.driver_page = DriverPage(
-            self.stacked_view,
-            font_title=self.font_title,
-            font_heading=self.font_heading,
-            font_body=self.font_body,
-            on_refresh=lambda: self._probe_status_async(use_cache=False),
-            on_install_repair=self._on_install_repair_driver,
-            on_uninstall=self._on_uninstall_driver,
-            on_open_driver_folder=self._on_open_driver_folder,
-            on_open_wizard=lambda: self.open_setup_wizard(animate=True),
-        )
-        self.driver_page.set_icons(self.pix_status_ok, self.pix_status_warn, self.pix_status_err, self.icon_reload)
 
         self.preview_page = PreviewPage(
             self.stacked_view,
@@ -271,30 +229,25 @@ class LPSCamSDKWindow(QMainWindow):
             on_preset_changed=self._on_preview_preset_changed,
             on_eye_changed=self._on_preview_eye_changed,
             on_led_toggled=self._on_preview_led_toggled,
-            on_open_driver_page=lambda: self.open_setup_wizard(animate=True),
+            on_open_driver_page=lambda: self.switch_page("driver"),
         )
 
-        self.stacked_view.addWidget(self.driver_page)
-        self.stacked_view.addWidget(self.preview_page)
-        content_lay.addWidget(self.stacked_view, stretch=1)
-        shell_lay.addWidget(content, stretch=1)
-        self.root_stack.addWidget(self.main_shell)
-
-        # Root View 1: Full-Window First-Start Windows Installer Wizard
-        self.setup_wizard = FirstStartWizardPage(
-            self.root_stack,
+        self.driver_page = DriverPage(
+            self.stacked_view,
             font_title=self.font_title,
             font_heading=self.font_heading,
             font_body=self.font_body,
-            on_start_install=self._on_wizard_start_install,
-            on_skip=lambda: self.close_setup_wizard(target_page="driver"),
-            on_open_preview=lambda: self.close_setup_wizard(target_page="preview"),
-            on_open_driver=lambda: self.close_setup_wizard(target_page="driver"),
+            on_refresh=lambda: self._probe_status_async(use_cache=False),
+            on_install_repair=self._on_install_repair_driver,
+            on_uninstall=self._on_uninstall_driver,
+            on_open_driver_folder=self._on_open_driver_folder,
         )
-        self.setup_wizard.set_icons(
-            self.pix_cam_hero, self.pix_status_ok, self.pix_status_warn, self.pix_status_err
-        )
-        self.root_stack.addWidget(self.setup_wizard)
+        self.driver_page.set_icons(self.pix_status_ok, self.pix_status_warn, self.pix_status_err, self.icon_reload)
+
+        self.stacked_view.addWidget(self.preview_page)
+        self.stacked_view.addWidget(self.driver_page)
+        content_lay.addWidget(self.stacked_view, stretch=1)
+        shell_lay.addWidget(content, stretch=1)
 
         self._refresh_combobox_views()
 
@@ -324,20 +277,20 @@ class LPSCamSDKWindow(QMainWindow):
         lay.addWidget(self.lbl_nav_hdr)
         lay.addSpacing(8)
 
-        self.card_driver = DeviceNavCard(
-            "Camera Driver", "Install, Repair & Status", self.font_heading, self.font_body, self.sidebar_frame
-        )
-        self.card_driver.set_icons(self.pix_driver_act, self.pix_driver_inact)
-        self.card_driver.clicked.connect(lambda: self.switch_page("driver"))
-        lay.addWidget(self.card_driver)
-        lay.addSpacing(7)
-
         self.card_preview = DeviceNavCard(
             "Camera Preview", "Instant Live Video", self.font_heading, self.font_body, self.sidebar_frame
         )
         self.card_preview.set_icons(self.pix_cam_act, self.pix_cam_inact)
         self.card_preview.clicked.connect(lambda: self.switch_page("preview"))
         lay.addWidget(self.card_preview)
+        lay.addSpacing(7)
+
+        self.card_driver = DeviceNavCard(
+            "Camera Driver", "Status, Repair & Removal", self.font_heading, self.font_body, self.sidebar_frame
+        )
+        self.card_driver.set_icons(self.pix_driver_act, self.pix_driver_inact)
+        self.card_driver.clicked.connect(lambda: self.switch_page("driver"))
+        lay.addWidget(self.card_driver)
 
         lay.addStretch()
 
@@ -397,39 +350,13 @@ class LPSCamSDKWindow(QMainWindow):
         self.preview_start_done_signal.connect(self._on_preview_start_done)
 
     # =========================================================================
-    # NAVIGATION & WIZARD TRANSITIONS
+    # NAVIGATION & THEME
     # =========================================================================
-    def open_setup_wizard(self, animate: bool = True) -> None:
-        """Opens the full-window First-Start Setup Wizard and releases any live camera stream."""
-        self._wizard_open = True
-        self.stop_preview()
-        self.setup_wizard.show_welcome()
-        self.setup_wizard.set_hardware_connected(
-            bool(self._hw_status.get("connected", False)),
-            str(self._hw_status.get("state") or ""),
-        )
-        if animate:
-            self.root_stack.slide_to_index(1)
-        else:
-            self.root_stack.setCurrentIndex(1)
-
-    def close_setup_wizard(self, target_page: str = "driver", animate: bool = True) -> None:
-        """Returns from the Setup Wizard to the main shell on `target_page` ('driver' or 'preview')."""
-        self._wizard_open = False
-        if animate:
-            self.root_stack.slide_to_index(0)
-        else:
-            self.root_stack.setCurrentIndex(0)
-        self.switch_page(target_page, animate=False)
-
-    def is_wizard_open(self) -> bool:
-        return bool(self._wizard_open)
-
     def switch_page(self, page_id: str, animate: bool = True) -> None:
-        idx = 1 if page_id == "preview" else 0
-        self._active_page = "preview" if idx == 1 else "driver"
-        self.card_driver.set_active(idx == 0)
-        self.card_preview.set_active(idx == 1)
+        idx = 1 if page_id == "driver" else 0
+        self._active_page = "driver" if idx == 1 else "preview"
+        self.card_preview.set_active(idx == 0)
+        self.card_driver.set_active(idx == 1)
         if animate:
             self.stacked_view.slide_to_index(idx)
         else:
@@ -457,18 +384,14 @@ class LPSCamSDKWindow(QMainWindow):
             pass
 
         self._style_sidebar()
-        self.card_driver.set_icons(self.pix_driver_act, self.pix_driver_inact)
-        self.card_driver.refresh_theme()
         self.card_preview.set_icons(self.pix_cam_act, self.pix_cam_inact)
         self.card_preview.refresh_theme()
+        self.card_driver.set_icons(self.pix_driver_act, self.pix_driver_inact)
+        self.card_driver.refresh_theme()
         self.chk_dark_mode.refresh_theme()
         self.driver_page.set_icons(self.pix_status_ok, self.pix_status_warn, self.pix_status_err, self.icon_reload)
         self.driver_page.refresh_theme()
         self.preview_page.refresh_theme()
-        self.setup_wizard.set_icons(
-            self.pix_cam_hero, self.pix_status_ok, self.pix_status_warn, self.pix_status_err
-        )
-        self.setup_wizard.refresh_theme()
         self._refresh_combobox_views()
         self.update()
 
@@ -506,53 +429,43 @@ class LPSCamSDKWindow(QMainWindow):
 
         self.driver_page.update_status(self._hw_status, self._drv_info)
         self.preview_page.set_hardware_state(state)
-        self.setup_wizard.set_hardware_connected(bool(self._hw_status.get("connected", False)), state)
 
         if state == "DISCONNECTED":
             self._preview_failed_once = False
             if self._backend is not None or self._is_starting_preview:
                 self.stop_preview()
-        elif self._active_page == "preview" and not self.is_wizard_open():
+        elif self._active_page == "preview":
             self._maybe_auto_start_preview()
 
     # =========================================================================
-    # DRIVER INSTALLATION (AUTOMATICALLY STAGES FIRMWARE TOO — ZERO MANUAL STEPS)
+    # DRIVER MAINTENANCE (AUTOMATICALLY STAGES FIRMWARE TOO)
     # =========================================================================
-    def _on_wizard_start_install(self) -> None:
-        self.stop_preview()
-        self.setup_wizard.show_installing()
-        self._run_driver_install_worker(source="wizard", force_reinstall=bool(self._drv_info.get("installed", False)))
-
     def _on_install_repair_driver(self) -> None:
         self.stop_preview()
         force = bool(self._drv_info.get("installed", False))
         self.driver_page.set_busy_driver(True, "Requesting Administrator permission (UAC)...")
         self.driver_page.set_progress(5, "Requesting Administrator permission (UAC)...")
-        self._run_driver_install_worker(source="driver", force_reinstall=force)
 
-    def _run_driver_install_worker(self, *, source: str, force_reinstall: bool) -> None:
         def _emit_prog(pct: int, step: str) -> None:
             if not self._is_closing:
                 try:
-                    self.driver_progress_signal.emit(source, int(pct), str(step))
+                    self.driver_progress_signal.emit(int(pct), str(step))
                 except RuntimeError:
                     pass
 
         def _worker():
             try:
-                # 1. Install / repair WinUSB INF package (0 -> 70%)
                 res = PS4DriverInstaller.install_or_repair_driver_detailed(
-                    force_reinstall=force_reinstall,
+                    force_reinstall=force,
                     progress_callback=lambda p, s: _emit_prog(min(70, int(p * 0.70)), s),
                 )
                 ok = bool(res.get("ok", False))
                 msg = str(res.get("message") or "")
                 if not ok:
                     if not self._is_closing:
-                        self.driver_action_done_signal.emit(source, False, msg or "Driver installation failed.")
+                        self.driver_action_done_signal.emit("install", False, msg or "Driver installation failed.")
                     return
 
-                # 2. Automatically ensure verified OV580 firmware is cached (72 -> 88%)
                 _emit_prog(75, "Preparing camera firmware...")
                 fw = PS4FirmwareManager.ensure_firmware(allow_download=True)
                 fw_note = ""
@@ -562,7 +475,6 @@ class LPSCamSDKWindow(QMainWindow):
                         "(offline?). Connect to the internet once when opening Camera Preview."
                     )
                 else:
-                    # 3. If camera is plugged in bootloader 0580, initialize it right away (90 -> 100%)
                     _emit_prog(90, "Checking connected PlayStation 4 Camera...")
                     hw = PS4UsbDevice.probe_hardware_status()
                     if hw.get("state") == "BOOTLOADER_UPLOADING":
@@ -570,15 +482,13 @@ class LPSCamSDKWindow(QMainWindow):
                         PS4FirmwareManager.upload_to_bootloader_device(allow_download=False, wait_reenumerate_s=5.0)
 
                 _emit_prog(100, "Installation complete!")
-                final_msg = (
-                    "PlayStation 4 Camera WinUSB driver and firmware are installed and ready." + fw_note
-                )
+                final_msg = "PlayStation 4 Camera WinUSB driver and firmware are installed and ready." + fw_note
                 if not self._is_closing:
-                    self.driver_action_done_signal.emit(source, True, final_msg)
+                    self.driver_action_done_signal.emit("install", True, final_msg)
             except Exception as exc:
                 if not self._is_closing:
                     try:
-                        self.driver_action_done_signal.emit(source, False, f"Driver setup error: {exc}")
+                        self.driver_action_done_signal.emit("install", False, f"Driver setup error: {exc}")
                     except RuntimeError:
                         pass
 
@@ -613,28 +523,20 @@ class LPSCamSDKWindow(QMainWindow):
 
         threading.Thread(target=_worker, name="LPSCamDriverUninstall", daemon=True).start()
 
-    @Slot(str, int, str)
-    def _on_driver_progress(self, source: str, pct: int, step: str) -> None:
-        if self._is_closing:
-            return
-        if source == "wizard":
-            self.setup_wizard.set_install_progress(pct, step)
-        else:
+    @Slot(int, str)
+    def _on_driver_progress(self, pct: int, step: str) -> None:
+        if not self._is_closing:
             self.driver_page.set_progress(pct, step)
 
     @Slot(str, bool, str)
-    def _on_driver_action_done(self, source: str, ok: bool, msg: str) -> None:
+    def _on_driver_action_done(self, action: str, ok: bool, msg: str) -> None:
         if self._is_closing:
             return
         PS4DriverInstaller.invalidate_cache()
         self._probe_status_async(use_cache=False)
-
-        if source == "wizard":
-            self.setup_wizard.show_finish(ok, msg)
-            return
-
         self.driver_page.set_busy_driver(False)
-        title = "PlayStation 4 Camera Driver" if source == "driver" else "Uninstall Driver"
+
+        title = "PlayStation 4 Camera Driver" if action == "install" else "Uninstall Driver"
         if ok:
             QMessageBox.information(self, title, msg)
         else:
@@ -654,7 +556,7 @@ class LPSCamSDKWindow(QMainWindow):
     # INSTANT AUTO-STARTING EMBEDDED CAMERA PREVIEW
     # =========================================================================
     def _maybe_auto_start_preview(self) -> None:
-        if self._is_closing or self.is_wizard_open() or self._active_page != "preview":
+        if self._is_closing or self._active_page != "preview":
             return
         if self._backend is not None or self._is_starting_preview or self._preview_failed_once:
             return
@@ -721,7 +623,7 @@ class LPSCamSDKWindow(QMainWindow):
         if gen != self._preview_generation:
             return
         self._is_starting_preview = False
-        if self._is_closing or self._active_page != "preview" or self.is_wizard_open():
+        if self._is_closing or self._active_page != "preview":
             self.stop_preview()
             return
         if not ok or self._backend is None:
