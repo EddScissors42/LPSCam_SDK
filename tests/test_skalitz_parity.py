@@ -8,6 +8,7 @@ and verifies exact agreement against:
 """
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import math
@@ -76,14 +77,44 @@ def _run_cli_feed(exe: Path, flag: str, numbers) -> dict:
     return json.loads(proc.stdout.strip())
 
 
+# Top-level module names that exist in both repos: LegacyPSCam_Sensor's skalitz package imports its own
+# `version` at import time, while the SDK tests import the SDK's `ui` and `version`.
+_SHARED_TOP_LEVEL = ("ui", "version")
+
+
+def _is_shared(module_name: str) -> bool:
+    return module_name.split(".", 1)[0] in _SHARED_TOP_LEVEL
+
+
+@contextlib.contextmanager
+def _legacy_import_scope():
+    """Puts LegacyPSCam_Sensor first on sys.path only while importing a reference module.
+
+    The SDK's own `ui` / `version` entries in sys.modules are set aside during the import and restored after,
+    so a later SDK test in the same process (e.g. test_sdk_ui under `unittest discover`) does not get
+    LegacyPSCam_Sensor's packages of the same name.
+    """
+    saved_path = list(sys.path)
+    saved_modules = {k: v for k, v in sys.modules.items() if _is_shared(k)}
+    for k in saved_modules:
+        del sys.modules[k]
+    sys.path.insert(0, str(LEGACY_SENSOR_DIR))
+    try:
+        yield
+    finally:
+        sys.path[:] = saved_path
+        for k in [k for k in sys.modules if _is_shared(k)]:
+            del sys.modules[k]
+        sys.modules.update(saved_modules)
+
+
 def _legacy_module(name: str):
     """Imports a Python reference module from LegacyPSCam_Sensor, or returns None when it is not available."""
     if not (LEGACY_SENSOR_DIR / "skalitz").is_dir():
         return None
-    if str(LEGACY_SENSOR_DIR) not in sys.path:
-        sys.path.insert(0, str(LEGACY_SENSOR_DIR))
     try:
-        return importlib.import_module(name)
+        with _legacy_import_scope():
+            return importlib.import_module(name)
     except Exception:  # noqa: BLE001 - any import failure means "reference not available"
         return None
 
@@ -253,9 +284,8 @@ class TestSkalitzCppParity(unittest.TestCase):
 
         # Cross-check live against Python LegacyPSCam_Sensor/skalitz when present
         if (LEGACY_SENSOR_DIR / "skalitz" / "kinematics" / "pose_filters.py").is_file():
-            if str(LEGACY_SENSOR_DIR) not in sys.path:
-                sys.path.insert(0, str(LEGACY_SENSOR_DIR))
-            from skalitz.kinematics.pose_filters import HandAnchorFilter
+            with _legacy_import_scope():
+                from skalitz.kinematics.pose_filters import HandAnchorFilter
 
             py_filter = HandAnchorFilter(hand_length=0.12)
             base = [(0.0, 0.0, 0.0, 0.95)] * 25
@@ -288,9 +318,8 @@ class TestSkalitzCppParity(unittest.TestCase):
         self.assertLess(cpp["legs_energy"], 0.01)
 
         if (LEGACY_SENSOR_DIR / "skalitz" / "kinematics" / "energy_scale.py").is_file():
-            if str(LEGACY_SENSOR_DIR) not in sys.path:
-                sys.path.insert(0, str(LEGACY_SENSOR_DIR))
-            from skalitz.kinematics.energy_scale import RootSwayFilter, adaptive_energy_scale
+            with _legacy_import_scope():
+                from skalitz.kinematics.energy_scale import RootSwayFilter, adaptive_energy_scale
 
             self.assertAlmostEqual(cpp["scale"][0], adaptive_energy_scale(0.3, 0.5), places=5)
             self.assertAlmostEqual(cpp["scale"][1], adaptive_energy_scale(1.3, 0.5), places=5)
@@ -351,9 +380,8 @@ class TestSkalitzCppParity(unittest.TestCase):
             import cv2  # noqa: F401
         except ImportError as exc:
             self.skipTest(f"numpy/cv2 unavailable for the Python stereo reference: {exc}")
-        if str(LEGACY_SENSOR_DIR) not in sys.path:
-            sys.path.insert(0, str(LEGACY_SENSOR_DIR))
-        from skalitz.vision.stereo_matcher import StereoDepthEngine, geometric_stereo_eye
+        with _legacy_import_scope():
+            from skalitz.vision.stereo_matcher import StereoDepthEngine, geometric_stereo_eye
 
         cpp = _run_cli(self.cli, "--test-stereo")
         left_band, right_band = _stereo_fixture_pair()
