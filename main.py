@@ -23,6 +23,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--version", action="store_true", help="Print version and exit")
     p.add_argument("--preview", action="store_true", help="Open directly on Camera Preview (default)")
+    p.add_argument("--body", action="store_true", help="Open directly on ONNX Body Tracking")
     p.add_argument("--driver", action="store_true", help="Open directly on Camera Driver status & repair")
     p.add_argument("--status", action="store_true", help="Print hardware, WinUSB driver, and firmware status as JSON")
     p.add_argument("--install-driver", action="store_true", help="Install or repair the WinUSB driver (UAC prompt)")
@@ -75,7 +76,12 @@ def main(argv: list[str] | None = None) -> int:
 
     from ui import launch_app
 
-    initial_page = "driver" if (args.driver and not args.preview) else "preview"
+    if args.body and not args.preview:
+        initial_page = "body"
+    elif args.driver and not args.preview:
+        initial_page = "driver"
+    else:
+        initial_page = "preview"
     return launch_app(initial_page=initial_page)
 
 

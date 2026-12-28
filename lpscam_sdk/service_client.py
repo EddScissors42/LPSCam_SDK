@@ -1,7 +1,7 @@
 """
-ctypes client for native `LPSCam.dll` (connects to `LPSCamService` multi-client broker).
-Pure UI-free SDK module — falls back cleanly to direct WinUSB `PS4CameraBackend` when
-the background `LPSCamService` is not running.
+ctypes client for native `LPSCam.dll` (API v2 — connects to `LPSCamService` multi-client broker).
+Supports zero-copy stereo video (`Global\\LPSCamVideo`) and on-demand ONNX Runtime body tracking
+& 320x240 silhouette masks (`Global\\LPSCamBody`), with automatic direct WinUSB fallback for video.
 """
 from __future__ import annotations
 
@@ -21,10 +21,17 @@ from .frame_streamer import PS4CameraBackend
 LPSCAM_OK = 0
 LPSCAM_ERR_NO_SERVICE = -2
 LPSCAM_ERR_NO_FRAME = -4
+LPSCAM_ERR_UNSUPPORTED = -6
 
 LPSCAM_MAX_WIDTH = 1280
 LPSCAM_MAX_HEIGHT = 800
 LPSCAM_MAX_EYE_YUY2_BYTES = LPSCAM_MAX_WIDTH * LPSCAM_MAX_HEIGHT * 2
+
+LPSCAM_MAX_BODIES = 4
+LPSCAM_LANDMARK_COUNT = 33
+LPSCAM_MASK_WIDTH = 320
+LPSCAM_MASK_HEIGHT = 240
+LPSCAM_MASK_BYTES = LPSCAM_MASK_WIDTH * LPSCAM_MASK_HEIGHT
 
 _EYE_TO_ENUM = {
     EYE_RIGHT: 0,
@@ -38,6 +45,19 @@ _STATE_NAMES = {
     2: "BOOTLOADER_UPLOADING",
     3: "READY",
     4: "STREAMING",
+}
+
+_PROVIDER_NAMES = {
+    0: "None",
+    1: "CPU",
+    2: "DirectML",
+    3: "Synthetic",
+}
+
+_DEPTH_SOURCE_NAMES = {
+    0: "None",
+    1: "Monocular",
+    2: "Stereo",
 }
 
 
@@ -77,6 +97,74 @@ class _LPSCamFrameMeta(ctypes.Structure):
         ("flags", ctypes.c_uint32),
         ("seq", ctypes.c_uint64),
         ("timestamp_us", ctypes.c_uint64),
+    ]
+
+
+class _LPSCamLandmark(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("x", ctypes.c_float),
+        ("y", ctypes.c_float),
+        ("z", ctypes.c_float),
+        ("visibility", ctypes.c_float),
+        ("presence", ctypes.c_float),
+    ]
+
+
+class _LPSCamWorldPoint(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("x", ctypes.c_float),
+        ("y", ctypes.c_float),
+        ("z", ctypes.c_float),
+    ]
+
+
+class _LPSCamBodySlot(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("tracked", ctypes.c_uint32),
+        ("body_id", ctypes.c_uint32),
+        ("depth_source", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("presence_score", ctypes.c_float),
+        ("center_x_m", ctypes.c_float),
+        ("center_y_m", ctypes.c_float),
+        ("depth_m", ctypes.c_float),
+        ("bbox", ctypes.c_float * 4),
+        ("energy_raw", ctypes.c_float),
+        ("energy_norm", ctypes.c_float),
+        ("landmarks", _LPSCamLandmark * LPSCAM_LANDMARK_COUNT),
+        ("world_landmarks", _LPSCamWorldPoint * LPSCAM_LANDMARK_COUNT),
+    ]
+
+
+class _LPSCamBodyFrame(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("seq", ctypes.c_uint64),
+        ("timestamp_us", ctypes.c_uint64),
+        ("source_video_seq", ctypes.c_uint64),
+        ("tracked_mask", ctypes.c_uint32),
+        ("active_body_clients", ctypes.c_uint32),
+        ("provider_id", ctypes.c_uint32),
+        ("inference_ms", ctypes.c_float),
+        ("bodies", _LPSCamBodySlot * LPSCAM_MAX_BODIES),
+    ]
+
+
+class _LPSCamMaskMeta(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("tracked_mask", ctypes.c_uint32),
+        ("provider_id", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("seq", ctypes.c_uint64),
+        ("timestamp_us", ctypes.c_uint64),
+        ("source_video_seq", ctypes.c_uint64),
     ]
 
 
@@ -169,6 +257,27 @@ def _load_lpscam_dll() -> Optional[ctypes.CDLL]:
     dll.LPSCam_SetVideoMode.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
     dll.LPSCam_SetVideoMode.restype = ctypes.c_int32
 
+    # API v2 body tracking functions (optional on v1 DLLs)
+    if hasattr(dll, "LPSCam_EnableBodyTracking"):
+        dll.LPSCam_EnableBodyTracking.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        dll.LPSCam_EnableBodyTracking.restype = ctypes.c_int32
+
+        dll.LPSCam_ReadBodyFrame.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_LPSCamBodyFrame),
+            ctypes.c_uint32,
+        ]
+        dll.LPSCam_ReadBodyFrame.restype = ctypes.c_int32
+
+        dll.LPSCam_ReadSilhouetteMask.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+            ctypes.POINTER(_LPSCamMaskMeta),
+            ctypes.c_uint32,
+        ]
+        dll.LPSCam_ReadSilhouetteMask.restype = ctypes.c_int32
+
     _DLL_CACHE = dll
     _DLL_PATH_CACHE = key
     return dll
@@ -214,8 +323,8 @@ class _ServiceUsbDevProxy:
 
 class LPSCamServiceBackend:
     """
-    Multi-client PlayStation 4 Camera backend reading zero-copy frames from
-    `LPSCamService` via `LPSCam.dll`. Matches the public API of `PS4CameraBackend`.
+    Multi-client PlayStation 4 Camera backend reading zero-copy video and optional
+    ONNX Runtime body frames from `LPSCamService` via `LPSCam.dll`.
     """
 
     via_service = True
@@ -241,7 +350,11 @@ class LPSCamServiceBackend:
         self._bgr_buf = np.empty((LPSCAM_MAX_HEIGHT, LPSCAM_MAX_WIDTH * 2, 3), dtype=np.uint8)
         self._left_yuy2 = np.empty(LPSCAM_MAX_EYE_YUY2_BYTES, dtype=np.uint8)
         self._right_yuy2 = np.empty(LPSCAM_MAX_EYE_YUY2_BYTES, dtype=np.uint8)
+        self._mask_buf = np.empty((LPSCAM_MASK_HEIGHT, LPSCAM_MASK_WIDTH), dtype=np.uint8)
         self._last_frame: Optional[np.ndarray] = None
+        self._last_body: Optional[dict] = None
+        self._last_mask: Optional[np.ndarray] = None
+        self._body_enabled = False
         self.usb_dev = _ServiceUsbDevProxy(self)
 
     def start(self) -> bool:
@@ -276,6 +389,11 @@ class LPSCamServiceBackend:
         return True
 
     def stop(self) -> None:
+        if self._body_enabled:
+            try:
+                self.enable_body_tracking(False)
+            except Exception:
+                pass
         if self._dll is not None and self._handle:
             try:
                 self._dll.LPSCam_Close(ctypes.c_void_p(self._handle))
@@ -283,6 +401,9 @@ class LPSCamServiceBackend:
                 pass
         self._handle = None
         self._last_frame = None
+        self._last_body = None
+        self._last_mask = None
+        self._body_enabled = False
 
     def set_eye(self, eye: str) -> None:
         if eye in _EYE_TO_ENUM:
@@ -355,12 +476,100 @@ class LPSCamServiceBackend:
         ry = self._right_yuy2[:n].reshape((h, w, 2))
         return cv2.cvtColor(ly, cv2.COLOR_YUV2BGR_YUY2), cv2.cvtColor(ry, cv2.COLOR_YUV2BGR_YUY2)
 
+    # =========================================================================
+    # API v2 — On-Demand ONNX Runtime Body Tracking & Silhouette Mask
+    # =========================================================================
+    def enable_body_tracking(self, enabled: bool) -> bool:
+        if self._dll is None or not self._handle or not hasattr(self._dll, "LPSCam_EnableBodyTracking"):
+            return False
+        rc = int(self._dll.LPSCam_EnableBodyTracking(ctypes.c_void_p(self._handle), 1 if enabled else 0))
+        if rc == LPSCAM_OK:
+            self._body_enabled = bool(enabled)
+            if not enabled:
+                self._last_body = None
+                self._last_mask = None
+            return True
+        return False
+
+    def read_body_frame(self, only_new: bool = False) -> Optional[dict]:
+        if self._dll is None or not self._handle or not hasattr(self._dll, "LPSCam_ReadBodyFrame"):
+            return None
+        raw = _LPSCamBodyFrame()
+        raw.struct_size = ctypes.sizeof(_LPSCamBodyFrame)
+        timeout_ms = 0 if only_new else 50
+        rc = int(self._dll.LPSCam_ReadBodyFrame(ctypes.c_void_p(self._handle), ctypes.byref(raw), timeout_ms))
+        if rc == LPSCAM_ERR_NO_FRAME:
+            return None if only_new else self._last_body
+        if rc != LPSCAM_OK:
+            return None
+
+        bodies: list[dict] = []
+        for idx in range(LPSCAM_MAX_BODIES):
+            slot = raw.bodies[idx]
+            if not slot.tracked:
+                continue
+            lm = np.ctypeslib.as_array(slot.landmarks).view(np.float32).reshape((LPSCAM_LANDMARK_COUNT, 5)).copy()
+            wl = np.ctypeslib.as_array(slot.world_landmarks).view(np.float32).reshape((LPSCAM_LANDMARK_COUNT, 3)).copy()
+            bodies.append(
+                {
+                    "slot": idx,
+                    "body_id": int(slot.body_id),
+                    "presence_score": float(slot.presence_score),
+                    "depth_source": _DEPTH_SOURCE_NAMES.get(int(slot.depth_source), "None"),
+                    "center_x_m": float(slot.center_x_m),
+                    "center_y_m": float(slot.center_y_m),
+                    "depth_m": float(slot.depth_m),
+                    "bbox": tuple(float(slot.bbox[k]) for k in range(4)),
+                    "energy_raw": float(slot.energy_raw),
+                    "energy_norm": float(slot.energy_norm),
+                    "landmarks": lm,
+                    "world_landmarks": wl,
+                }
+            )
+
+        out = {
+            "seq": int(raw.seq),
+            "timestamp_us": int(raw.timestamp_us),
+            "source_video_seq": int(raw.source_video_seq),
+            "tracked_mask": int(raw.tracked_mask),
+            "active_body_clients": int(raw.active_body_clients),
+            "provider_id": int(raw.provider_id),
+            "provider": _PROVIDER_NAMES.get(int(raw.provider_id), "None"),
+            "inference_ms": float(raw.inference_ms),
+            "bodies": bodies,
+        }
+        self._last_body = out
+        return out
+
+    def read_silhouette_mask(self, only_new: bool = False) -> Optional[np.ndarray]:
+        if self._dll is None or not self._handle or not hasattr(self._dll, "LPSCam_ReadSilhouetteMask"):
+            return None
+        meta = _LPSCamMaskMeta()
+        meta.struct_size = ctypes.sizeof(_LPSCamMaskMeta)
+        timeout_ms = 0 if only_new else 50
+        rc = int(
+            self._dll.LPSCam_ReadSilhouetteMask(
+                ctypes.c_void_p(self._handle),
+                self._mask_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                int(self._mask_buf.nbytes),
+                ctypes.byref(meta),
+                timeout_ms,
+            )
+        )
+        if rc == LPSCAM_ERR_NO_FRAME:
+            return None if only_new else self._last_mask
+        if rc != LPSCAM_OK:
+            return None
+        mask = self._mask_buf.copy()
+        self._last_mask = mask
+        return mask
+
 
 class AutoPS4CameraBackend:
     """
     Transparent camera backend that prefers `LPSCamService` via `LPSCam.dll` (enabling
-    simultaneous multi-app access) and falls back cleanly to direct WinUSB `PS4CameraBackend`
-    if the background service is not installed or running.
+    simultaneous multi-app access & on-demand body tracking) and falls back cleanly to
+    direct WinUSB `PS4CameraBackend` for video if the service is not running.
     """
 
     def __init__(
@@ -420,6 +629,21 @@ class AutoPS4CameraBackend:
             return None
         return self._active.read_stereo_frames(only_new=only_new)  # type: ignore[attr-defined]
 
+    def enable_body_tracking(self, enabled: bool) -> bool:
+        if isinstance(self._active, LPSCamServiceBackend):
+            return self._active.enable_body_tracking(enabled)
+        return False
+
+    def read_body_frame(self, only_new: bool = False) -> Optional[dict]:
+        if isinstance(self._active, LPSCamServiceBackend):
+            return self._active.read_body_frame(only_new=only_new)
+        return None
+
+    def read_silhouette_mask(self, only_new: bool = False) -> Optional[np.ndarray]:
+        if isinstance(self._active, LPSCamServiceBackend):
+            return self._active.read_silhouette_mask(only_new=only_new)
+        return None
+
     @property
     def usb_dev(self):
         return getattr(self._active, "usb_dev", None)
@@ -444,6 +668,10 @@ def create_camera_backend(**kwargs) -> AutoPS4CameraBackend:
 
 __all__ = [
     "AutoPS4CameraBackend",
+    "LPSCAM_LANDMARK_COUNT",
+    "LPSCAM_MASK_HEIGHT",
+    "LPSCAM_MASK_WIDTH",
+    "LPSCAM_MAX_BODIES",
     "LPSCamServiceBackend",
     "create_camera_backend",
     "find_lpscam_dll",

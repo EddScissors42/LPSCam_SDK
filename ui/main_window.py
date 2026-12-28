@@ -1,13 +1,13 @@
 """
 Main PlayStation-Themed Qt 6 Window for LPSCam Camera Viewer (LPSCam SDK).
 Features:
-- Opens directly on the instant auto-starting Camera Preview tab by default
-- Clean Camera Driver tab for status checks, 1-click Repair/Install, and clean Uninstall
-- Automatic background firmware staging with zero manual firmware steps
+- Tab 0: Camera Preview (instant 60 FPS video, 0% AI/ONNX)
+- Tab 1: Body Tracking (on-demand ONNX Runtime skeleton & silhouette via LPSCamService)
+- Tab 2: Camera Driver (status, 1-click Install/Repair, clean Uninstall)
+- Crisp PlayStation Light Mode with subtitle "for PlayStation©Camera"
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import threading
 import time
@@ -29,22 +29,22 @@ from PySide6.QtWidgets import (
 
 from assets import ICON_APP_ICO_PATH, ICON_ARROW_DOWN_PATH, ICON_PSCAMERA_PATH
 from lpscam_sdk import (
-    PS4CameraBackend,
     PS4DriverInstaller,
     PS4FirmwareManager,
     PS4UsbDevice,
     create_camera_backend,
-    get_app_data_dir,
     open_in_shell,
 )
 from ui.icons import (
+    generate_body_icons_pil,
     generate_driver_icons_pil,
     generate_pscam_icons_pil,
     generate_reload_icon_pil,
     generate_status_icons_pil,
     get_dropdown_arrow_url,
 )
-from ui.pages import DriverPage, PreviewPage
+from ui.pages import BodyPage, DriverPage, PreviewPage
+from ui.pages.body_page import render_body_overlay
 from ui.pages.preview_page import transform_preview_frame
 from ui.styles import build_main_stylesheet
 from ui.theme import (
@@ -55,20 +55,26 @@ from ui.theme import (
     apply_theme_palette,
     apply_windows_titlebar_theme,
     build_app_palette,
-    is_dark_mode,
     load_custom_fonts_qt,
 )
-from ui.widgets import DeviceNavCard, SlidingStackedWidget, ToggleSwitch, pil_to_qpixmap
+from ui.widgets import DeviceNavCard, SlidingStackedWidget, pil_to_qpixmap
 from version import VERSION_STRING, WINDOW_TITLE
+
+_PAGE_INDEX = {
+    "preview": 0,
+    "body": 1,
+    "driver": 2,
+}
 
 
 class LPSCamSDKWindow(QMainWindow):
-    """Primary window for LPSCam Camera Viewer (Auto-Start Camera Preview + Driver Status/Repair)."""
+    """Primary window for LPSCam Camera Viewer (Camera Preview + Body Tracking + Camera Driver)."""
 
     status_ready_signal = Signal(dict, dict)
     driver_progress_signal = Signal(int, str)
     driver_action_done_signal = Signal(str, bool, str)
     preview_start_done_signal = Signal(int, bool, str)
+    body_start_done_signal = Signal(int, bool, str)
 
     def __init__(
         self,
@@ -93,27 +99,31 @@ class LPSCamSDKWindow(QMainWindow):
         self.font_body = loaded_fonts.get("body", FONT_BODY)
 
         self._backend_factory = backend_factory
-        self._prefs = self._load_prefs()
         self._is_closing = False
         self._is_probing = False
         self._is_starting_preview = False
+        self._is_starting_body = False
+        self._body_tracking_active = False
         self._preview_generation = 0
         self._preview_failed_once = False
-        self._active_page = "preview" if initial_page != "driver" else "driver"
+        self._body_failed_once = False
+        self._active_page = initial_page if initial_page in _PAGE_INDEX else "preview"
         self._hw_status: dict = {"state": "DISCONNECTED"}
         self._drv_info: dict = {}
-        self._backend: Optional[PS4CameraBackend] = None
+        self._backend: Optional[object] = None
+        self._last_body_frame: Optional[dict] = None
+        self._last_body_mask = None
         self._fps_frames = 0
         self._fps_t0 = time.monotonic()
         self._fps_display = 0.0
 
-        apply_theme_palette(bool(self._prefs.get("dark_mode", False)))
+        apply_theme_palette(False)
         self._load_pixmaps()
         self._setup_palette()
         self._setup_style()
         self._build_ui()
         try:
-            apply_windows_titlebar_theme(int(self.winId()), is_dark_mode())
+            apply_windows_titlebar_theme(int(self.winId()), False)
         except Exception:
             pass
 
@@ -132,46 +142,21 @@ class LPSCamSDKWindow(QMainWindow):
             self.timer_probe = None
 
     # =========================================================================
-    # PREFERENCES
-    # =========================================================================
-    @staticmethod
-    def _prefs_path() -> Path:
-        return get_app_data_dir() / "ui_prefs.json"
-
-    def _load_prefs(self) -> dict:
-        try:
-            p = self._prefs_path()
-            if p.is_file():
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-        return {"dark_mode": False}
-
-    def _save_prefs(self) -> None:
-        try:
-            p = self._prefs_path()
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self._prefs, indent=2), encoding="utf-8")
-            tmp.replace(p)
-        except Exception:
-            pass
-
-    # =========================================================================
     # ASSETS & STYLING
     # =========================================================================
     def _load_pixmaps(self) -> None:
-        dark = is_dark_mode()
-        p_drv_a, p_drv_i = generate_driver_icons_pil(target_box=(38, 26), scale=4, dark_mode=dark)
-        p_cam_a, p_cam_i = generate_pscam_icons_pil(target_box=(38, 26), scale=4, dark_mode=dark)
-        p_err, p_ok, p_warn = generate_status_icons_pil(size=(38, 38), scale=4, dark_mode=dark)
-        p_rel_a, p_rel_d = generate_reload_icon_pil(size=(15, 15), scale=4, dark_mode=dark)
+        p_cam_a, p_cam_i = generate_pscam_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
+        p_body_a, p_body_i = generate_body_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
+        p_drv_a, p_drv_i = generate_driver_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
+        p_err, p_ok, p_warn = generate_status_icons_pil(size=(38, 38), scale=4, dark_mode=False)
+        p_rel_a, p_rel_d = generate_reload_icon_pil(size=(15, 15), scale=4, dark_mode=False)
 
-        self.pix_driver_act = pil_to_qpixmap(p_drv_a, dpr=4.0)
-        self.pix_driver_inact = pil_to_qpixmap(p_drv_i, dpr=4.0)
         self.pix_cam_act = pil_to_qpixmap(p_cam_a, dpr=4.0)
         self.pix_cam_inact = pil_to_qpixmap(p_cam_i, dpr=4.0)
+        self.pix_body_act = pil_to_qpixmap(p_body_a, dpr=4.0)
+        self.pix_body_inact = pil_to_qpixmap(p_body_i, dpr=4.0)
+        self.pix_driver_act = pil_to_qpixmap(p_drv_a, dpr=4.0)
+        self.pix_driver_inact = pil_to_qpixmap(p_drv_i, dpr=4.0)
         self.pix_status_err = pil_to_qpixmap(p_err, dpr=4.0)
         self.pix_status_ok = pil_to_qpixmap(p_ok, dpr=4.0)
         self.pix_status_warn = pil_to_qpixmap(p_warn, dpr=4.0)
@@ -181,16 +166,15 @@ class LPSCamSDKWindow(QMainWindow):
         self.icon_reload.addPixmap(pil_to_qpixmap(p_rel_d, dpr=4.0), QIcon.Mode.Disabled, QIcon.State.Off)
 
     def _setup_palette(self) -> None:
-        pal = build_app_palette(dark_mode=is_dark_mode())
+        pal = build_app_palette(dark_mode=False)
         self.setPalette(pal)
         app = QApplication.instance()
         if app is not None:
             app.setPalette(pal)
 
     def _setup_style(self) -> None:
-        dark = is_dark_mode()
-        arrow_url = get_dropdown_arrow_url(ICON_ARROW_DOWN_PATH, dark_mode=dark)
-        self.setStyleSheet(build_main_stylesheet(self.font_body, self.font_heading, arrow_url, dark_mode=dark))
+        arrow_url = get_dropdown_arrow_url(ICON_ARROW_DOWN_PATH, dark_mode=False)
+        self.setStyleSheet(build_main_stylesheet(self.font_body, self.font_heading, arrow_url, dark_mode=False))
 
     def _refresh_combobox_views(self) -> None:
         popup_css = (
@@ -201,7 +185,7 @@ class LPSCamSDKWindow(QMainWindow):
             cb.view().setStyleSheet(popup_css)
 
     # =========================================================================
-    # UI LAYOUT (INDEX 0 = CAMERA PREVIEW, INDEX 1 = CAMERA DRIVER)
+    # UI LAYOUT (0 = CAMERA PREVIEW, 1 = BODY TRACKING, 2 = CAMERA DRIVER)
     # =========================================================================
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -233,6 +217,14 @@ class LPSCamSDKWindow(QMainWindow):
             on_open_driver_page=lambda: self.switch_page("driver"),
         )
 
+        self.body_page = BodyPage(
+            self.stacked_view,
+            font_title=self.font_title,
+            font_heading=self.font_heading,
+            font_body=self.font_body,
+            on_retry=self._on_retry_body,
+        )
+
         self.driver_page = DriverPage(
             self.stacked_view,
             font_title=self.font_title,
@@ -246,6 +238,7 @@ class LPSCamSDKWindow(QMainWindow):
         self.driver_page.set_icons(self.pix_status_ok, self.pix_status_warn, self.pix_status_err, self.icon_reload)
 
         self.stacked_view.addWidget(self.preview_page)
+        self.stacked_view.addWidget(self.body_page)
         self.stacked_view.addWidget(self.driver_page)
         content_lay.addWidget(self.stacked_view, stretch=1)
         shell_lay.addWidget(content, stretch=1)
@@ -265,7 +258,7 @@ class LPSCamSDKWindow(QMainWindow):
         lay.addWidget(self.lbl_brand)
         lay.addSpacing(2)
 
-        self.lbl_brand_sub = QLabel("PLAYSTATION 4 CAMERA", self.sidebar_frame)
+        self.lbl_brand_sub = QLabel("for PlayStation©Camera", self.sidebar_frame)
         lay.addWidget(self.lbl_brand_sub)
         lay.addSpacing(12)
 
@@ -286,6 +279,14 @@ class LPSCamSDKWindow(QMainWindow):
         lay.addWidget(self.card_preview)
         lay.addSpacing(7)
 
+        self.card_body = DeviceNavCard(
+            "Body Tracking", "Skeleton & Silhouette", self.font_heading, self.font_body, self.sidebar_frame
+        )
+        self.card_body.set_icons(self.pix_body_act, self.pix_body_inact)
+        self.card_body.clicked.connect(lambda: self.switch_page("body"))
+        lay.addWidget(self.card_body)
+        lay.addSpacing(7)
+
         self.card_driver = DeviceNavCard(
             "Camera Driver", "Status, Repair & Removal", self.font_heading, self.font_body, self.sidebar_frame
         )
@@ -300,18 +301,6 @@ class LPSCamSDKWindow(QMainWindow):
         lay.addWidget(self.sidebar_footer_div)
         lay.addSpacing(12)
 
-        dark_row = QHBoxLayout()
-        dark_row.setContentsMargins(4, 0, 4, 0)
-        self.lbl_dark_mode = QLabel("Dark Mode", self.sidebar_frame)
-        self.chk_dark_mode = ToggleSwitch("", self.sidebar_frame)
-        self.chk_dark_mode.setChecked(is_dark_mode())
-        self.chk_dark_mode.toggled.connect(self._on_dark_mode_toggled)
-        dark_row.addWidget(self.lbl_dark_mode)
-        dark_row.addStretch()
-        dark_row.addWidget(self.chk_dark_mode)
-        lay.addLayout(dark_row)
-        lay.addSpacing(10)
-
         self.lbl_version = QLabel(VERSION_STRING, self.sidebar_frame)
         self.lbl_version.setContentsMargins(4, 0, 0, 0)
         lay.addWidget(self.lbl_version)
@@ -325,8 +314,8 @@ class LPSCamSDKWindow(QMainWindow):
             f"color: {PALETTE['ps_blue']}; background: transparent;"
         )
         self.lbl_brand_sub.setStyleSheet(
-            f"font-family: '{self.font_heading}'; font-size: 9.5px; font-weight: 600; letter-spacing: 1.0px; "
-            f"color: {PALETTE['text_dim']}; background: transparent;"
+            f"font-family: '{self.font_heading}'; font-size: 11px; font-weight: 500; "
+            f"color: {PALETTE['text_muted']}; background: transparent;"
         )
         div_css = f"background-color: {PALETTE['border_subtle']}; max-height: 1px; border: none;"
         self.sidebar_div.setStyleSheet(div_css)
@@ -334,10 +323,6 @@ class LPSCamSDKWindow(QMainWindow):
         self.lbl_nav_hdr.setStyleSheet(
             f"font-family: '{self.font_heading}'; font-size: 10px; font-weight: 600; letter-spacing: 0.8px; "
             f"color: {PALETTE['text_dim']}; background: transparent; padding-left: 6px;"
-        )
-        self.lbl_dark_mode.setStyleSheet(
-            f"font-family: '{self.font_heading}'; font-size: 11.5px; font-weight: 600; "
-            f"color: {PALETTE['text_main']}; background: transparent;"
         )
         self.lbl_version.setStyleSheet(
             f"font-family: '{self.font_body}'; font-size: 10.5px; "
@@ -349,52 +334,51 @@ class LPSCamSDKWindow(QMainWindow):
         self.driver_progress_signal.connect(self._on_driver_progress)
         self.driver_action_done_signal.connect(self._on_driver_action_done)
         self.preview_start_done_signal.connect(self._on_preview_start_done)
+        self.body_start_done_signal.connect(self._on_body_start_done)
 
     # =========================================================================
-    # NAVIGATION & THEME
+    # NAVIGATION
     # =========================================================================
     def switch_page(self, page_id: str, animate: bool = True) -> None:
-        idx = 1 if page_id == "driver" else 0
-        self._active_page = "driver" if idx == 1 else "preview"
+        target = page_id if page_id in _PAGE_INDEX else "preview"
+        idx = _PAGE_INDEX[target]
+        prev_page = self._active_page
+        self._active_page = target
+
         self.card_preview.set_active(idx == 0)
-        self.card_driver.set_active(idx == 1)
+        self.card_body.set_active(idx == 1)
+        self.card_driver.set_active(idx == 2)
         if animate:
             self.stacked_view.slide_to_index(idx)
         else:
             self.stacked_view.setCurrentIndex(idx)
 
-        if self._active_page == "preview":
+        if prev_page == "body" and target != "body":
+            self._disable_body_tracking()
+
+        if target == "preview":
             self._preview_failed_once = False
-            self._maybe_auto_start_preview()
+            if self._backend is not None:
+                # Restore selected eye in case Body Tracking locked it to right eye
+                try:
+                    self._backend.set_eye(self.preview_page.current_eye())  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            else:
+                self._maybe_auto_start_stream()
+        elif target == "body":
+            self._preview_failed_once = False
+            self._body_failed_once = False
+            if self._backend is not None:
+                try:
+                    self._backend.set_eye("right")  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+                self._maybe_enable_body_tracking()
+            else:
+                self._maybe_auto_start_stream()
         else:
             self.stop_preview()
-
-    def _on_dark_mode_toggled(self, enabled: bool) -> None:
-        self._prefs["dark_mode"] = bool(enabled)
-        self._save_prefs()
-        self.apply_theme(bool(enabled))
-
-    def apply_theme(self, dark_mode: bool) -> None:
-        apply_theme_palette(bool(dark_mode))
-        self._load_pixmaps()
-        self._setup_palette()
-        self._setup_style()
-        try:
-            apply_windows_titlebar_theme(int(self.winId()), bool(dark_mode))
-        except Exception:
-            pass
-
-        self._style_sidebar()
-        self.card_preview.set_icons(self.pix_cam_act, self.pix_cam_inact)
-        self.card_preview.refresh_theme()
-        self.card_driver.set_icons(self.pix_driver_act, self.pix_driver_inact)
-        self.card_driver.refresh_theme()
-        self.chk_dark_mode.refresh_theme()
-        self.driver_page.set_icons(self.pix_status_ok, self.pix_status_warn, self.pix_status_err, self.icon_reload)
-        self.driver_page.refresh_theme()
-        self.preview_page.refresh_theme()
-        self._refresh_combobox_views()
-        self.update()
 
     # =========================================================================
     # HARDWARE & DRIVER PROBE
@@ -433,13 +417,14 @@ class LPSCamSDKWindow(QMainWindow):
 
         if state == "DISCONNECTED":
             self._preview_failed_once = False
+            self._body_failed_once = False
             if self._backend is not None or self._is_starting_preview:
                 self.stop_preview()
-        elif self._active_page == "preview":
-            self._maybe_auto_start_preview()
+        elif self._active_page in ("preview", "body"):
+            self._maybe_auto_start_stream()
 
     # =========================================================================
-    # DRIVER MAINTENANCE (AUTOMATICALLY STAGES FIRMWARE TOO)
+    # DRIVER MAINTENANCE
     # =========================================================================
     def _on_install_repair_driver(self) -> None:
         self.stop_preview()
@@ -554,12 +539,16 @@ class LPSCamSDKWindow(QMainWindow):
             QMessageBox.warning(self, "Open Folder", f"Could not open folder:\n{target}")
 
     # =========================================================================
-    # INSTANT AUTO-STARTING EMBEDDED CAMERA PREVIEW
+    # INSTANT AUTO-STARTING STREAM & ON-DEMAND BODY TRACKING
     # =========================================================================
-    def _maybe_auto_start_preview(self) -> None:
-        if self._is_closing or self._active_page != "preview":
+    def _maybe_auto_start_stream(self) -> None:
+        if self._is_closing or self._active_page not in ("preview", "body"):
             return
-        if self._backend is not None or self._is_starting_preview or self._preview_failed_once:
+        if self._backend is not None:
+            if self._active_page == "body":
+                self._maybe_enable_body_tracking()
+            return
+        if self._is_starting_preview or self._preview_failed_once:
             return
         state = str(self._hw_status.get("state") or "DISCONNECTED")
         if state in ("READY", "BOOTLOADER_UPLOADING"):
@@ -569,6 +558,14 @@ class LPSCamSDKWindow(QMainWindow):
         self._preview_failed_once = False
         self.start_preview()
 
+    def _on_retry_body(self) -> None:
+        self._preview_failed_once = False
+        self._body_failed_once = False
+        if self._backend is None:
+            self.start_preview()
+        else:
+            self._maybe_enable_body_tracking()
+
     def start_preview(self) -> None:
         if self._is_closing or self._is_starting_preview or self._backend is not None:
             return
@@ -577,8 +574,10 @@ class LPSCamSDKWindow(QMainWindow):
         gen = self._preview_generation
 
         w, h, fps = self.preview_page.current_preset()
-        eye = self.preview_page.current_eye()
+        eye = "right" if self._active_page == "body" else self.preview_page.current_eye()
         self.preview_page.set_starting_state(f"Starting PlayStation 4 Camera ({w}×{h} @ {fps} FPS)...")
+        if self._active_page == "body":
+            self.body_page.set_starting_state("Connecting to PlayStation 4 Camera...")
 
         def _worker():
             backend = self._backend_factory(
@@ -592,7 +591,7 @@ class LPSCamSDKWindow(QMainWindow):
             ok = False
             err = ""
             try:
-                ok = bool(backend.start())
+                ok = bool(backend.start())  # type: ignore[attr-defined]
                 if not ok:
                     err = (
                         "Make sure your PlayStation 4 Camera is plugged into a USB 3.0 port and not in use by "
@@ -601,12 +600,16 @@ class LPSCamSDKWindow(QMainWindow):
             except Exception as exc:
                 err = f"Camera error: {exc}"
 
-            stale = self._is_closing or (gen != self._preview_generation) or (self._active_page != "preview")
+            stale = (
+                self._is_closing
+                or (gen != self._preview_generation)
+                or (self._active_page not in ("preview", "body"))
+            )
             if ok and not stale:
                 self._backend = backend
             else:
                 try:
-                    backend.stop()
+                    backend.stop()  # type: ignore[attr-defined]
                 except Exception:
                     pass
                 ok = False
@@ -624,32 +627,116 @@ class LPSCamSDKWindow(QMainWindow):
         if gen != self._preview_generation:
             return
         self._is_starting_preview = False
-        if self._is_closing or self._active_page != "preview":
+        if self._is_closing or self._active_page not in ("preview", "body"):
             self.stop_preview()
             return
         if not ok or self._backend is None:
             self._preview_failed_once = True
             self.preview_page.set_streaming_state(False, status_text="Unavailable", error_text=err)
+            if self._active_page == "body":
+                self.body_page.set_active_state(False, error_text=err)
             return
 
         self._fps_frames = 0
         self._fps_t0 = time.monotonic()
         self._fps_display = 0.0
+        usb_dev = getattr(self._backend, "usb_dev", None)
         self.preview_page.chk_led.blockSignals(True)
-        self.preview_page.chk_led.setChecked(bool(getattr(self._backend.usb_dev, "led_on", True)))
+        self.preview_page.chk_led.setChecked(bool(getattr(usb_dev, "led_on", True)))
         self.preview_page.chk_led.blockSignals(False)
         self.preview_page.set_streaming_state(True, status_text="Live")
         self.timer_preview.start(16)
+
+        if self._active_page == "body":
+            self._maybe_enable_body_tracking()
+
+    def _maybe_enable_body_tracking(self) -> None:
+        if (
+            self._is_closing
+            or self._active_page != "body"
+            or self._backend is None
+            or self._body_tracking_active
+            or self._is_starting_body
+            or self._body_failed_once
+        ):
+            return
+        if not hasattr(self._backend, "enable_body_tracking"):
+            self._body_failed_once = True
+            self.body_page.set_active_state(
+                False,
+                error_text="Body Tracking requires LPSCamService (install LPSCam SDK or run LPSCamService.exe).",
+            )
+            return
+
+        self._is_starting_body = True
+        gen = self._preview_generation
+        backend = self._backend
+        self.body_page.set_starting_state("Initializing ONNX Runtime (DirectML / CPU)...")
+
+        def _worker():
+            ok = False
+            err = ""
+            try:
+                ok = bool(backend.enable_body_tracking(True))  # type: ignore[attr-defined]
+                if not ok:
+                    err = (
+                        "Body Tracking requires LPSCamService with onnxruntime.dll and pose_landmark_full.onnx "
+                        "installed."
+                    )
+            except Exception as exc:
+                err = f"Body Tracking error: {exc}"
+            if not self._is_closing:
+                try:
+                    self.body_start_done_signal.emit(gen, ok, err)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(target=_worker, name="LPSCamBodyEnable", daemon=True).start()
+
+    @Slot(int, bool, str)
+    def _on_body_start_done(self, gen: int, ok: bool, err: str) -> None:
+        self._is_starting_body = False
+        if gen != self._preview_generation or self._is_closing or self._active_page != "body":
+            if ok and self._backend is not None and hasattr(self._backend, "enable_body_tracking"):
+                try:
+                    self._backend.enable_body_tracking(False)  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            return
+        if not ok:
+            self._body_failed_once = True
+            self._body_tracking_active = False
+            self.body_page.set_active_state(False, error_text=err)
+            return
+        self._body_tracking_active = True
+        self._last_body_frame = None
+        self._last_body_mask = None
+        self.body_page.set_active_state(True)
+
+    def _disable_body_tracking(self) -> None:
+        self._is_starting_body = False
+        self._last_body_frame = None
+        self._last_body_mask = None
+        was_active = self._body_tracking_active
+        self._body_tracking_active = False
+        backend = self._backend
+        if was_active and backend is not None and hasattr(backend, "enable_body_tracking"):
+            try:
+                backend.enable_body_tracking(False)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        self.body_page.set_active_state(False)
 
     def stop_preview(self) -> None:
         self._preview_generation += 1
         self.timer_preview.stop()
         self._is_starting_preview = False
+        self._disable_body_tracking()
         backend = self._backend
         self._backend = None
         if backend is not None:
             try:
-                backend.stop()
+                backend.stop()  # type: ignore[attr-defined]
             except Exception:
                 pass
         self.preview_page.set_streaming_state(False, status_text="Waiting")
@@ -661,18 +748,19 @@ class LPSCamSDKWindow(QMainWindow):
             self.start_preview()
 
     def _on_preview_eye_changed(self, eye: str) -> None:
-        if self._backend is not None:
+        if self._backend is not None and self._active_page == "preview":
             try:
-                self._backend.set_eye(eye)
+                self._backend.set_eye(eye)  # type: ignore[attr-defined]
             except Exception:
                 pass
 
     def _on_preview_led_toggled(self, enabled: bool) -> None:
         backend = self._backend
-        if backend is None:
+        usb_dev = getattr(backend, "usb_dev", None) if backend is not None else None
+        if usb_dev is None:
             return
         threading.Thread(
-            target=lambda: backend.usb_dev.set_led(bool(enabled)),
+            target=lambda: usb_dev.set_led(bool(enabled)),
             name="LPSCamLedToggle",
             daemon=True,
         ).start()
@@ -681,9 +769,10 @@ class LPSCamSDKWindow(QMainWindow):
         backend = self._backend
         if backend is None or self._is_closing:
             return
-        frame = backend.read_frame(only_new=True)
+        frame = backend.read_frame(only_new=True)  # type: ignore[attr-defined]
         if frame is None:
             return
+
         self._fps_frames += 1
         now = time.monotonic()
         dt = now - self._fps_t0
@@ -692,20 +781,42 @@ class LPSCamSDKWindow(QMainWindow):
             self._fps_frames = 0
             self._fps_t0 = now
             mode_tag = " · Service" if getattr(backend, "via_service", False) else ""
-            self.preview_page.pill_stream.set_tone(
-                "ok",
-                f"{self._fps_display:.1f} FPS · {backend.actual_width}×{backend.actual_height}{mode_tag}",
-            )
+            w_act = getattr(backend, "actual_width", frame.shape[1])
+            h_act = getattr(backend, "actual_height", frame.shape[0])
+            self.preview_page.pill_stream.set_tone("ok", f"{self._fps_display:.1f} FPS · {w_act}×{h_act}{mode_tag}")
 
-        disp = self.preview_page
-        rendered = transform_preview_frame(
-            frame,
-            mirror=disp.is_mirror_enabled(),
-            orientation_deg=disp.current_orientation_deg(),
-        )
-        eye_lbl = disp.current_eye().upper()
-        badge = f"{eye_lbl} · {rendered.shape[1]}×{rendered.shape[0]} · {self._fps_display:.1f} FPS"
-        disp.canvas.set_frame_bgr(rendered, badge_text=badge)
+        if self._active_page == "body":
+            if self._body_tracking_active and hasattr(backend, "read_body_frame"):
+                bf = backend.read_body_frame(only_new=True)  # type: ignore[attr-defined]
+                if bf is not None:
+                    self._last_body_frame = bf
+                    self.body_page.update_body_metrics(bf)
+                mk = backend.read_silhouette_mask(only_new=True)  # type: ignore[attr-defined]
+                if mk is not None:
+                    self._last_body_mask = mk
+
+            rendered = render_body_overlay(
+                frame,
+                self._last_body_frame,
+                self._last_body_mask,
+                show_skeleton=self.body_page.show_skeleton_enabled(),
+                show_silhouette=self.body_page.show_silhouette_enabled(),
+                mirror=self.body_page.is_mirror_enabled(),
+            )
+            prov = (self._last_body_frame or {}).get("provider", "ONNX")
+            ms = float((self._last_body_frame or {}).get("inference_ms", 0.0))
+            badge = f"BODY · {prov} · {ms:.1f} ms · {self._fps_display:.1f} FPS"
+            self.body_page.canvas.set_frame_bgr(rendered, badge_text=badge)
+        else:
+            disp = self.preview_page
+            rendered = transform_preview_frame(
+                frame,
+                mirror=disp.is_mirror_enabled(),
+                orientation_deg=disp.current_orientation_deg(),
+            )
+            eye_lbl = disp.current_eye().upper()
+            badge = f"{eye_lbl} · {rendered.shape[1]}×{rendered.shape[0]} · {self._fps_display:.1f} FPS"
+            disp.canvas.set_frame_bgr(rendered, badge_text=badge)
 
     def closeEvent(self, event) -> None:
         self._is_closing = True

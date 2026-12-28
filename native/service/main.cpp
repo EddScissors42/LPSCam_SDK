@@ -40,6 +40,7 @@ constexpr const char* kServiceVersion = "LPSCamService v0.2.0";
 std::atomic<bool>     g_shutdown{ false };
 HANDLE                g_stop_event = nullptr;
 bool                  g_synthetic_mode = false;
+bool                  g_force_real_onnx = false;
 bool                  g_managed_mode = false;
 bool                  g_shm_uses_global = false;
 
@@ -95,7 +96,7 @@ static uint32_t read_u32_le(const uint8_t* src) {
 }
 
 static uint32_t probe_current_device_state() {
-    if (g_synthetic_mode) {
+    if (g_synthetic_mode && !g_force_real_onnx) {
         return g_capture_active.load() ? LPSCAM_STATE_STREAMING : LPSCAM_STATE_READY;
     }
     if (g_capture_active.load()) {
@@ -453,7 +454,7 @@ static bool copy_latest_right_yuy2_from_shm(
 static void run_body_tracking_loop() {
     std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
 
-    if (g_synthetic_mode) {
+    if (g_synthetic_mode && !g_force_real_onnx) {
         g_body_init_state.store(1);
         uint32_t tick = 0;
         uint64_t last_vseq = 0;
@@ -1040,6 +1041,7 @@ static void handle_pipe_client(HANDLE h_pipe) {
                             if (!is_body_client) {
                                 is_body_client = true;
                                 ++g_body_clients;
+                                if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients;
                                 if (g_body_clients == 1u) {
                                     start_body_locked();
                                     wait_init = true;
@@ -1047,7 +1049,7 @@ static void handle_pipe_client(HANDLE h_pipe) {
                             }
                         }
                         if (wait_init) {
-                            ULONGLONG dl = GetTickCount64() + 5000u;
+                            ULONGLONG dl = GetTickCount64() + 12000u;
                             while (g_body_init_state.load() == 0 && GetTickCount64() < dl && !g_shutdown.load()) {
                                 Sleep(20);
                             }
@@ -1155,6 +1157,8 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         } else if (arg == L"--test-synthetic") {
             g_synthetic_mode = true;
+        } else if (arg == L"--test-real-onnx") {
+            g_force_real_onnx = true;
         } else if (arg == L"--managed") {
             g_managed_mode = true;
         }

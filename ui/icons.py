@@ -121,6 +121,58 @@ def generate_pscam_icons_pil(target_box=(38, 26), scale: int = 4, dark_mode: boo
     return _fallback((255, 255, 255, 255), (0, 67, 156, 255)), _fallback((*inact_rgb, 255), cutout_rgba)
 
 
+def generate_body_icons_pil(target_box=(38, 26), scale: int = 4, dark_mode: bool = False):
+    """Returns `(pil_active, pil_inactive)` supersampled skeleton/body tracking nav icon."""
+    inact_rgb = (124, 179, 255) if dark_mode else (0, 67, 156)
+    w, h = target_box[0] * scale, target_box[1] * scale
+
+    def _draw(fg):
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        cx = w // 2
+        lw = max(2, int(2.2 * scale))
+        jr = int(2.0 * scale)
+
+        # Head circle
+        hr = int(3.0 * scale)
+        hy = int(h * 0.20)
+        d.ellipse([cx - hr, hy - hr, cx + hr, hy + hr], fill=fg)
+
+        # Shoulders, torso, arms raised slightly, legs
+        sh_y = int(h * 0.42)
+        hp_y = int(h * 0.66)
+        ft_y = int(h * 0.89)
+        sh_dx = int(w * 0.14)
+        hand_dx = int(w * 0.28)
+        hand_y = int(h * 0.33)
+        hp_dx = int(w * 0.09)
+        ft_dx = int(w * 0.14)
+
+        pts = [
+            ((cx - sh_dx, sh_y), (cx + sh_dx, sh_y)),
+            ((cx, sh_y), (cx, hp_y)),
+            ((cx - sh_dx, sh_y), (cx - hand_dx, hand_y)),
+            ((cx + sh_dx, sh_y), (cx + hand_dx, hand_y)),
+            ((cx - hp_dx, hp_y), (cx - ft_dx, ft_y)),
+            ((cx + hp_dx, hp_y), (cx + ft_dx, ft_y)),
+        ]
+        for p1, p2 in pts:
+            d.line([p1, p2], fill=fg, width=lw)
+
+        for jx, jy in (
+            (cx - hand_dx, hand_y),
+            (cx + hand_dx, hand_y),
+            (cx - sh_dx, sh_y),
+            (cx + sh_dx, sh_y),
+            (cx - ft_dx, ft_y),
+            (cx + ft_dx, ft_y),
+        ):
+            d.ellipse([jx - jr, jy - jr, jx + jr, jy + jr], fill=fg)
+        return img
+
+    return _draw((255, 255, 255, 255)), _draw((*inact_rgb, 255))
+
+
 def generate_driver_icons_pil(target_box=(38, 26), scale: int = 4, dark_mode: bool = False):
     """Returns `(pil_active, pil_inactive)` for the Driver & Firmware USB nav card."""
     inact_rgb = (124, 179, 255) if dark_mode else (0, 67, 156)
@@ -253,6 +305,7 @@ def get_dropdown_arrow_url(arrow_path: Path, dark_mode: bool = False) -> str:
 
 
 __all__ = [
+    "generate_body_icons_pil",
     "generate_driver_icons_pil",
     "generate_pscam_icons_pil",
     "generate_reload_icon_pil",

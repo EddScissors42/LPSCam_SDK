@@ -49,10 +49,10 @@ public:
         std::wstring ort_path = find_ort_dll_path();
         std::wstring model_path = find_model_path();
         if (ort_path.empty() || model_path.empty()) {
+            std::fprintf(stderr, "[LPSCamBody] Missing ORT DLL or pose model.\n");
             return false;
         }
 
-        // Load onnxruntime.dll using its own directory first so sibling DirectML.dll resolves cleanly
         h_ort_ = LoadLibraryExW(
             ort_path.c_str(),
             nullptr,
@@ -62,12 +62,14 @@ public:
             h_ort_ = LoadLibraryW(ort_path.c_str());
         }
         if (!h_ort_) {
+            std::fprintf(stderr, "[LPSCamBody] LoadLibrary failed (err=%lu).\n", GetLastError());
             return false;
         }
 
         using FnGetApiBase = const OrtApiBase*(ORT_API_CALL*)(void);
         auto get_base = reinterpret_cast<FnGetApiBase>(GetProcAddress(h_ort_, "OrtGetApiBase"));
         if (!get_base) {
+            std::fprintf(stderr, "[LPSCamBody] OrtGetApiBase missing.\n");
             shutdown();
             return false;
         }
@@ -78,34 +80,35 @@ public:
             return false;
         }
 
-        // Target ORT C API v17 (compatible with ORT 1.17 through 1.30+)
         ort_ = base->GetApi(17);
         if (!ort_) {
+            std::fprintf(stderr, "[LPSCamBody] OrtGetApi(17) returned null.\n");
             shutdown();
             return false;
         }
 
-        if (!check_ok(ort_->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "LPSCamBody", &env_))) {
+        if (!check_ok(ort_->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "LPSCamBody", &env_), "CreateEnv")) {
             shutdown();
             return false;
         }
 
-        // 1. Try DirectML GPU provider first, then gracefully fall back to CPU
         if (try_create_session(model_path, true)) {
             provider_id_ = LPSCAM_PROVIDER_DIRECTML;
         } else if (try_create_session(model_path, false)) {
             provider_id_ = LPSCAM_PROVIDER_CPU;
         } else {
+            std::fprintf(stderr, "[LPSCamBody] Both DirectML and CPU sessions failed.\n");
             shutdown();
             return false;
         }
 
-        if (!check_ok(ort_->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem_info_))) {
+        if (!check_ok(ort_->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem_info_), "CreateCpuMemoryInfo")) {
             shutdown();
             return false;
         }
 
         if (!introspect_model()) {
+            std::fprintf(stderr, "[LPSCamBody] Model introspection failed (idx_landmarks=%d).\n", idx_landmarks_);
             shutdown();
             return false;
         }
@@ -184,7 +187,7 @@ public:
                 dims,
                 4,
                 ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-                &in_tensor))) {
+                &in_tensor), "CreateTensor")) {
             return false;
         }
 
@@ -201,7 +204,7 @@ public:
             output_name_ptrs_.data(),
             output_name_ptrs_.size(),
             outs.data()
-        ));
+        ), "Run");
         uint64_t t1 = monotonic_us();
         ort_->ReleaseValue(in_tensor);
         out_inference_ms = static_cast<float>(t1 - t0) / 1000.0f;
@@ -407,8 +410,11 @@ private:
         return L"";
     }
 
-    bool check_ok(OrtStatus* st) {
+    bool check_ok(OrtStatus* st, const char* ctx = nullptr) {
         if (!st) return true;
+        if (ctx && ort_ && ort_->GetErrorMessage) {
+            std::fprintf(stderr, "[LPSCamBody] %s failed: %s\n", ctx, ort_->GetErrorMessage(st));
+        }
         ort_->ReleaseStatus(st);
         return false;
     }
@@ -442,7 +448,10 @@ private:
 
         OrtSession* sess = nullptr;
         if (ep_ok) {
-            ep_ok = check_ok(ort_->CreateSession(env_, model_path.c_str(), opts, &sess));
+            ep_ok = check_ok(
+                ort_->CreateSession(env_, model_path.c_str(), opts, &sess),
+                use_dml ? "CreateSession(DirectML)" : "CreateSession(CPU)"
+            );
         }
         ort_->ReleaseSessionOptions(opts);
 
