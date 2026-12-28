@@ -54,17 +54,18 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller==6.22.3 ruff
+          pip install -r requirements.txt pyinstaller==6.22.3 ruff ziglang==0.17.1
 
-      - name: Lint & Automated Test Suite
+      - name: Build Native Runtime, Lint & Automated Test Suite
         run: |
+          python native/build_native.py
           ruff check .
-          python -m compileall -q main.py version.py assets lpscam_sdk ui packaging examples tests
+          python -m compileall -q main.py version.py assets lpscam_sdk ui native packaging examples tests
           python -m unittest discover -s tests -v
 
       - name: Build LPSCamViewer & Inno Setup Installer
         run: |
-          python packaging/build_installer.py --skip-tests
+          python packaging/build_installer.py --skip-tests --skip-native
 
       - name: Smoke Test Built Viewer & Installer Artifact
         shell: pwsh

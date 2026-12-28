@@ -1,10 +1,10 @@
 """
-Unified build orchestrator for the LPSCam SDK Windows Installer (Inno Setup 6).
+Unified build orchestrator for the LPSCam SDK Windows Installer (Native C++20 + PyInstaller + Inno Setup 6).
 
 Usage:
     py packaging/build_installer.py
     py packaging/build_installer.py --skip-tests
-    py packaging/build_installer.py --skip-iscc   # Build viewer + stage SDK + artwork only
+    py packaging/build_installer.py --skip-iscc   # Build native + viewer + stage SDK + artwork only
 """
 from __future__ import annotations
 
@@ -24,13 +24,12 @@ if str(ROOT_DIR) not in sys.path:
 from version import __version__  # noqa: E402
 
 
-def _load_art_generator():
-    art_script = Path(__file__).resolve().parent / "generate_installer_art.py"
-    spec = importlib.util.spec_from_file_location("_lpscam_installer_art", art_script)
+def _load_script_fn(script_path: Path, fn_name: str):
+    spec = importlib.util.spec_from_file_location(f"_lpscam_{script_path.stem}", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.generate_all
+    return getattr(mod, fn_name)
 
 
 def _run(cmd: list[str], *, cwd: Path = ROOT_DIR, env: dict[str, str] | None = None) -> None:
@@ -65,13 +64,15 @@ def find_iscc(explicit: str | None = None) -> Path | None:
     return None
 
 
-def stage_sdk_tree(stage_dir: Path) -> None:
-    """Builds a clean staging copy of the Python Developer SDK & examples (no __pycache__)."""
+def stage_sdk_tree(stage_dir: Path, native_dir: Path | None = None) -> None:
+    """Builds a clean staging copy of the C + Python Developer SDK & examples (no __pycache__)."""
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
 
     py_dir = stage_dir / "python"
     ex_dir = stage_dir / "examples"
+    inc_dir = stage_dir / "include"
+    lib_dir = stage_dir / "lib"
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store")
 
     shutil.copytree(ROOT_DIR / "lpscam_sdk", py_dir / "lpscam_sdk", ignore=ignore)
@@ -83,6 +84,13 @@ def stage_sdk_tree(stage_dir: Path) -> None:
     shutil.copy2(ROOT_DIR / "pyproject.toml", py_dir / "pyproject.toml")
     shutil.copy2(ROOT_DIR / "README.md", py_dir / "README.md")
     shutil.copy2(ROOT_DIR / "LICENSE", py_dir / "LICENSE")
+
+    inc_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ROOT_DIR / "native" / "include" / "lpscam.h", inc_dir / "lpscam.h")
+
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    if native_dir is not None and (native_dir / "LPSCam.lib").is_file():
+        shutil.copy2(native_dir / "LPSCam.lib", lib_dir / "LPSCam.lib")
 
     shutil.copytree(ROOT_DIR / "examples", ex_dir, ignore=ignore)
     print(f"[OK] Staged Developer SDK at {stage_dir}")
@@ -103,8 +111,9 @@ def write_sha256_sums(files: list[Path], out_path: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build LPSCam SDK Windows Installer via PyInstaller + Inno Setup.")
+    parser = argparse.ArgumentParser(description="Build LPSCam SDK Windows Installer (Native + PyInstaller + Inno Setup).")
     parser.add_argument("--skip-tests", action="store_true", help="Skip ruff & unittest pre-build checks")
+    parser.add_argument("--skip-native", action="store_true", help="Reuse existing build/native without recompiling C++")
     parser.add_argument("--skip-viewer", action="store_true", help="Reuse existing dist/LPSCamViewer without rebuilding")
     parser.add_argument("--skip-iscc", action="store_true", help="Stop before invoking Inno Setup ISCC.exe")
     parser.add_argument("--iscc", default=None, help="Explicit path to ISCC.exe")
@@ -112,22 +121,29 @@ def main(argv: list[str] | None = None) -> int:
 
     py_exe = sys.executable
 
+    art_dir = ROOT_DIR / "build" / "installer_art"
+    native_dir = ROOT_DIR / "build" / "native"
+    sdk_stage = ROOT_DIR / "build" / "sdk_stage"
+    dist_dir = ROOT_DIR / "dist"
+    viewer_dist = dist_dir / "LPSCamViewer"
+
+    if not args.skip_native:
+        print("[STEP] Compiling native C++20 runtime (LPSCamMonitor, LPSCamService, LPSCam.dll)...")
+        build_native = _load_script_fn(ROOT_DIR / "native" / "build_native.py", "build_all")
+        build_native(native_dir)
+
     if not args.skip_tests:
         env = dict(os.environ)
         env["QT_QPA_PLATFORM"] = "offscreen"
         _run([py_exe, "-m", "ruff", "check", "."], env=env)
         _run([py_exe, "-m", "unittest", "discover", "-s", "tests", "-v"], env=env)
 
-    art_dir = ROOT_DIR / "build" / "installer_art"
-    sdk_stage = ROOT_DIR / "build" / "sdk_stage"
-    dist_dir = ROOT_DIR / "dist"
-    viewer_dist = dist_dir / "LPSCamViewer"
-
     print("[STEP] Generating PlayStation Blue installer artwork...")
-    _load_art_generator()(art_dir)
+    generate_art = _load_script_fn(ROOT_DIR / "packaging" / "generate_installer_art.py", "generate_all")
+    generate_art(art_dir)
 
-    print("[STEP] Staging Developer SDK tree...")
-    stage_sdk_tree(sdk_stage)
+    print("[STEP] Staging C + Python Developer SDK tree...")
+    stage_sdk_tree(sdk_stage, native_dir=native_dir)
 
     if not args.skip_viewer:
         print("[STEP] Building slim --onedir LPSCamViewer.exe with PyInstaller...")
@@ -151,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         raise FileNotFoundError(f"Expected built viewer at {viewer_exe}")
 
     if args.skip_iscc:
-        print("[OK] --skip-iscc set; viewer, SDK staging, and artwork are ready.")
+        print("[OK] --skip-iscc set; native runtime, viewer, SDK staging, and artwork are ready.")
         return 0
 
     iscc = find_iscc(args.iscc)
@@ -169,6 +185,7 @@ def main(argv: list[str] | None = None) -> int:
         [
             str(iscc),
             f"/DMyAppVersion={__version__}",
+            f"/DNativeDir={native_dir}",
             f"/DViewerDistDir={viewer_dist}",
             f"/DSdkStageDir={sdk_stage}",
             f"/DArtDir={art_dir}",

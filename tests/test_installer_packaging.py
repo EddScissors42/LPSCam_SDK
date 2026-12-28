@@ -116,6 +116,12 @@ class TestInstallerPackaging(unittest.TestCase):
             "legacy_pscam_device.inf",
             "install_driver.ps1",
             "uninstall_driver.ps1",
+            "LPSCamMonitor.exe",
+            "LPSCamService.exe",
+            "LPSCam.dll",
+            'DestDir: "{sys}"',
+            "--install-service",
+            "--uninstall-service",
             "LPSCAM_SDK_DIR",
             "LPSCamViewer.exe",
             "--preview",
@@ -136,8 +142,10 @@ class TestInstallerPackaging(unittest.TestCase):
             self.assertTrue((stage / "python" / "lpscam_sdk" / "__init__.py").is_file())
             self.assertTrue((stage / "python" / "assets" / "driver" / OWN_INF_FILENAME).is_file())
             self.assertTrue((stage / "python" / "pyproject.toml").is_file())
+            self.assertTrue((stage / "include" / "lpscam.h").is_file())
             self.assertTrue((stage / "examples" / "check_status.py").is_file())
             self.assertTrue((stage / "examples" / "preview_opencv.py").is_file())
+            self.assertTrue((stage / "examples" / "c_preview.c").is_file())
             self.assertEqual(list(stage.rglob("__pycache__")), [])
 
             # Installed layout LPSCAM_SDK_DIR -> <InstallDir>\driver\legacy_pscam_device.inf

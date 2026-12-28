@@ -82,6 +82,7 @@ a = Analysis(
         "lpscam_sdk.firmware_manager",
         "lpscam_sdk.frame_streamer",
         "lpscam_sdk.platform_utils",
+        "lpscam_sdk.service_client",
         "lpscam_sdk.usb_device",
         "lpscam_sdk.winusb_bindings",
         "ui",
