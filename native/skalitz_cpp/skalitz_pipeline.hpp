@@ -2,12 +2,16 @@
  * Skalitz C++20 Engine — Unified Real-Time Tracking Pipeline Facade
  *
  * Runs inside LPSCamService.exe immediately after BlazePose ONNX inference (< 0.5 ms):
+ *   0. DancerIdentityGateCpp: spatial-jump + torso-appearance gate (an impostor frame is coasted over)
  *   1. StereoMatcherCpp: Dual-OV9713 sparse ZNCC triangulation directly from L+R YUY2
- *   2. HandAnchorFilterCpp: Forearm extrapolation + elbow flexion anatomical guards
- *   3. UnifiedSkeletonEstimatorCpp: 3-model IMM Kalman (still/dancing/explosive) + 2D smoother
- *   4. RootSwayFilterCpp + ArticulationEnergyMeterCpp: 8-articulation Just Sweat / scoring energy
- *   5. InertialCoastingFilterCpp: Velocity-damped dropout bridging + YUY2 torso ID signature
- *   6. SilhouetteMaskRefinerCpp: 3x3 morph close/open + anatomical fallback + temporal hysteresis
+ *   2. Root position: stereo torso depth/centre (5-sample median on depth) with a stereo-minus-mono offset that
+ *      is held 0.5 s across stereo dropouts, EMA + RootSwayFilter (One-Euro) on (center_x, center_y, depth)
+ *   3. LimbDepthFusionCpp: gated per-joint stereo bias on elbows/wrists/hands (network Z stays the measurement)
+ *   4. HandAnchorFilterCpp: hand extrapolation / length guards (index, pinky, thumb)
+ *   5. UnifiedSkeletonEstimatorCpp: 3-model IMM Kalman + torso-carried hidden limbs + hidden-arm limits + 2D smoother
+ *   6. LimbEnergyScalerCpp (identity at energy_scale 1.0) + ArticulationEnergyMeterCpp (8 articulations)
+ *   7. InertialCoastingFilterCpp: Velocity-damped dropout bridging + YUY2 torso ID signature
+ *   8. SilhouetteMaskRefinerCpp: 3x3 morph close/open + anatomical fallback + temporal hysteresis
  *
  * SPDX-License-Identifier: MIT
  */
@@ -24,6 +28,7 @@
 #include "hand_anchor.hpp"
 #include "imm_kalman.hpp"
 #include "energy_engine.hpp"
+#include "limb_depth_fusion.hpp"
 #include "person_lock.hpp"
 #include "silhouette_mask.hpp"
 
@@ -40,15 +45,33 @@ public:
         energy_meter_.reset();
         limb_scaler_.reset();
         person_lock_.reset();
+        identity_.reset();
         mask_refiner_.reset();
+        limb_depth_.reset();
         has_last_ts_ = false;
         last_ts_s_ = 0.0;
-        smooth_depth_m_ = 2.0;
-        has_smooth_depth_ = false;
+        reset_root();
     }
 
     const StereoMatcherCpp& stereo() const { return stereo_; }
     const ArticulationEnergyMeterCpp& energy_meter() const { return energy_meter_; }
+    const UnifiedSkeletonEstimatorCpp& estimator() const { return estimator_; }
+    const LimbDepthFusionCpp& limb_depth() const { return limb_depth_; }
+    const DancerIdentityGateCpp& identity() const { return identity_; }
+
+    /* Energy shaping (Python energy_scale / energy_z_scale / energy_deadzone_rad). 1, 1, 0 = untouched. */
+    void set_energy_shaping(double scale, double z_scale = 1.0, double deadzone_rad = 0.0) {
+        energy_scale_ = std::isfinite(scale) ? std::clamp(scale, 0.0, 1.0) : 1.0;
+        energy_z_scale_ = std::isfinite(z_scale) ? std::clamp(z_scale, 0.0, 1.0) : 1.0;
+        energy_deadzone_rad_ = std::isfinite(deadzone_rad) ? (std::max)(0.0, deadzone_rad) : 0.0;
+    }
+    void set_root_sway_enabled(bool on) { root_sway_enabled_ = on; if (!on) root_sway_.reset(); }
+    void set_identity_lock_enabled(bool on) { identity_enabled_ = on; if (!on) identity_.reset(); }
+
+    // Root position: stereo-minus-mono offset hold across stereo dropouts (s), then decay time constant (s)
+    static constexpr double kRootOffsetTauS  = 0.5;
+    static constexpr double kRootHoldS       = 0.5;
+    static constexpr double kRootDecayTauS   = 1.0;
 
     /*
      * Processes one BlazePose detection frame + stereo YUY2 pair in place.
@@ -66,11 +89,23 @@ public:
         bool is_synthetic_video = false
     ) {
         double dt = 1.0 / 60.0;
-        if (has_last_ts_ && timestamp_s > last_ts_s_) {
+        if (has_last_ts_ && std::isfinite(timestamp_s) && timestamp_s > last_ts_s_) {
             dt = std::clamp(timestamp_s - last_ts_s_, 0.004, 0.25);
         }
         has_last_ts_ = true;
-        last_ts_s_ = timestamp_s;
+        last_ts_s_ = std::isfinite(timestamp_s) ? timestamp_s : last_ts_s_;
+
+        // 0. Dancer identity gate (Python DancerIdentityLock.validate_candidate): an impostor / background jump is
+        //    treated as "no person this frame", so the locked dancer is coasted instead of blended into it.
+        if (slot.tracked && identity_enabled_ && !is_synthetic_video) {
+            TorsoSignatureYuv cand_sig{};
+            if (right_yuy2 && width >= 16u && height >= 16u) {
+                cand_sig = TorsoSignatureYuv::extract_from_yuy2(right_yuy2, width, height, slot);
+            }
+            if (!identity_.validate(slot, cand_sig, dt)) {
+                slot.tracked = 0u;
+            }
+        }
 
         if (!slot.tracked) {
             // Attempt inertial coasting across micro-dropouts (250ms edge / 650ms in-frame / 900ms floor)
@@ -82,7 +117,9 @@ public:
             } else {
                 estimator_.reset();
                 root_sway_.reset();
-                has_smooth_depth_ = false;
+                limb_scaler_.reset();
+                limb_depth_.reset();
+                reset_root();
                 energy_meter_.decay_no_body(dt);
                 mask_refiner_.refine(slot, mask_320x240, 1u);
             }
@@ -99,27 +136,15 @@ public:
         if (!is_synthetic_video && left_yuy2 && right_yuy2 && width >= 64u && height >= 48u) {
             st_res = stereo_.triangulate_yuy2(left_yuy2, right_yuy2, width, height, lm_xyc, timestamp_s);
         }
+        const bool stereo_ok = st_res.has_stereo_depth && std::isfinite(st_res.torso_depth_m) &&
+                               std::isfinite(st_res.center_x_m) && std::isfinite(st_res.center_y_m);
 
-        // Fuse stereo torso depth or smooth monocular fallback
-        double target_depth = static_cast<double>(slot.depth_m);
-        if (st_res.has_stereo_depth) {
-            target_depth = st_res.torso_depth_m;
-            slot.depth_source = LPSCAM_DEPTH_STEREO;
-            slot.center_x_m   = static_cast<float>(st_res.center_x_m);
-            slot.center_y_m   = static_cast<float>(st_res.center_y_m);
-        } else {
-            slot.depth_source = LPSCAM_DEPTH_MONOCULAR;
-        }
-        if (!has_smooth_depth_) {
-            smooth_depth_m_ = std::clamp(target_depth, 0.60, 5.0);
-            has_smooth_depth_ = true;
-        } else {
-            const double alpha_d = 1.0 - std::exp(-dt / (st_res.has_stereo_depth ? 0.12 : 0.25));
-            smooth_depth_m_ += alpha_d * (std::clamp(target_depth, 0.60, 5.0) - smooth_depth_m_);
-        }
-        slot.depth_m = static_cast<float>(smooth_depth_m_);
+        // 2. Root position (center_x, center_y, depth): stereo when available, else the monocular estimate plus
+        //    the held stereo-minus-mono offset, then EMA + speed-adaptive RootSwayFilter on the absolute root.
+        update_root(slot, st_res, stereo_ok, dt);
 
-        // 2. Pack 33 world landmarks (in camera-metric space anchored at stereo/mono torso center)
+        // 3. Pack 33 world landmarks (hip-centred BlazePose metric space). Stereo only corrects the arm depth
+        //    through the per-joint bias filter; torso, head and legs keep the network Z.
         std::array<Joint3D, lm::COUNT> world{};
         std::array<double, lm::COUNT> depth_sigma{};
         depth_sigma.fill(0.0);
@@ -130,26 +155,17 @@ public:
                 static_cast<double>(slot.world_landmarks[i].z)
             };
             world[i].conf = slot.landmarks[i].visibility;
-            if (st_res.has_stereo_depth && st_res.joints[i].valid) {
-                // Convert stereo absolute Z to hip-centered relative Z and feed stereo sigma into IMM
-                const double rel_z = st_res.joints[i].z_m - st_res.torso_depth_m;
-                if (std::fabs(rel_z) <= 1.2) {
-                    world[i].pos.z = rel_z;
-                    depth_sigma[i] = st_res.joints[i].sigma_z_m;
-                }
-            }
         }
+        const bool has_depth_sigma = limb_depth_.apply_blazepose_33(world, st_res, lm_xyc, width, dt, depth_sigma);
 
-        // 3. Hand Anchor & Forearm / Elbow Anatomical Guards
+        // 4. Hand Anchor (index / pinky / thumb length and fold guards)
         hand_anchor_.apply_blazepose_33(world);
 
-        // 4. Unified 3-Model IMM Kalman Estimator (still/dancing/explosive + noise + rest Z + jitter radius)
-        world = estimator_.apply_3d(world, dt, st_res.has_stereo_depth ? &depth_sigma : nullptr);
+        // 5. Unified 3-Model IMM Kalman Estimator (+ torso-carried hidden limbs, hidden-arm limits, rest Z, jitter)
+        world = estimator_.apply_3d(world, dt, has_depth_sigma ? &depth_sigma : nullptr);
 
-        // 5. Speed-adaptive Root Sway Filter
-        root_sway_.apply_rigid_shift(world, dt);
-
-        // 6. 8-Articulation Just Sweat / Camera Scoring Energy Meter
+        // 6. Energy shaping (identity at 1.0) + 8-Articulation Just Sweat / Camera Scoring Energy Meter
+        limb_scaler_.apply_blazepose_33(world, dt, energy_scale_, energy_z_scale_, energy_deadzone_rad_);
         const auto energy = energy_meter_.update_blazepose_33(world, dt);
         slot.energy_raw  = static_cast<float>(energy.mean_rad_s);
         slot.energy_norm = static_cast<float>(std::clamp(energy.energy_factor, 0.0, 1.0));
@@ -165,7 +181,7 @@ public:
                 slot.landmarks[i].presence
             };
         }
-        estimator_.smooth_normalized_2d(lm5, dt);
+        estimator_.smooth_normalized_2d(lm5, dt, width, height);
 
         // Write filtered 3D + 2D landmarks back to slot
         for (int i = 0; i < lm::COUNT; ++i) {
@@ -187,6 +203,78 @@ public:
     }
 
 private:
+    void reset_root() {
+        has_smooth_root_ = false;
+        smooth_root_ = { 0.0, 0.0, 2.0 };
+        has_root_offset_ = false;
+        root_offset_ = { 0.0, 0.0, 0.0 };
+        stereo_age_s_ = 0.0;
+        depth_hist_n_ = 0;
+        depth_hist_pos_ = 0;
+        depth_hist_.fill(0.0);
+    }
+
+    double median_stereo_depth(double z) {
+        depth_hist_[static_cast<size_t>(depth_hist_pos_)] = z;
+        depth_hist_pos_ = (depth_hist_pos_ + 1) % static_cast<int>(depth_hist_.size());
+        depth_hist_n_ = (std::min)(depth_hist_n_ + 1, static_cast<int>(depth_hist_.size()));
+        std::array<double, 5> v = depth_hist_;
+        std::sort(v.begin(), v.begin() + depth_hist_n_);
+        const int n = depth_hist_n_;
+        return (n % 2) ? v[static_cast<size_t>(n / 2)] : 0.5 * (v[static_cast<size_t>(n / 2 - 1)] + v[static_cast<size_t>(n / 2)]);
+    }
+
+    void update_root(LPSCamBodySlot& slot, const StereoFrameResult& st, bool stereo_ok, double dt) {
+        Vec3 mono{
+            static_cast<double>(slot.center_x_m),
+            static_cast<double>(slot.center_y_m),
+            static_cast<double>(slot.depth_m)
+        };
+        if (!std::isfinite(mono.x)) mono.x = 0.0;
+        if (!std::isfinite(mono.y)) mono.y = 0.0;
+        if (!std::isfinite(mono.z)) mono.z = 2.0;
+
+        Vec3 target = mono;
+        if (stereo_ok) {
+            target = { st.center_x_m, st.center_y_m, median_stereo_depth(st.torso_depth_m) };
+            const Vec3 off = target - mono;
+            if (!has_root_offset_) {
+                root_offset_ = off;
+                has_root_offset_ = true;
+            } else {
+                root_offset_ += (off - root_offset_) * (1.0 - std::exp(-dt / kRootOffsetTauS));
+            }
+            stereo_age_s_ = 0.0;
+            slot.depth_source = LPSCAM_DEPTH_STEREO;
+        } else {
+            stereo_age_s_ += dt;
+            if (stereo_age_s_ > kRootHoldS) {
+                // Stale depths must not outvote the first fresh stereo samples after a dropout.
+                depth_hist_n_ = 0;
+                depth_hist_pos_ = 0;
+            }
+            if (has_root_offset_) {
+                const double w = (stereo_age_s_ <= kRootHoldS)
+                    ? 1.0 : std::exp(-(stereo_age_s_ - kRootHoldS) / kRootDecayTauS);
+                target += root_offset_ * w;
+            }
+            slot.depth_source = LPSCAM_DEPTH_MONOCULAR;
+        }
+        target.z = std::clamp(target.z, 0.60, 5.0);
+
+        if (!has_smooth_root_) {
+            smooth_root_ = target;
+            has_smooth_root_ = true;
+        } else {
+            const double a = 1.0 - std::exp(-dt / (stereo_ok ? 0.12 : 0.25));
+            smooth_root_ += (target - smooth_root_) * a;
+        }
+        const Vec3 root = root_sway_enabled_ ? root_sway_.filter_root(smooth_root_, dt) : smooth_root_;
+        slot.center_x_m = static_cast<float>(root.x);
+        slot.center_y_m = static_cast<float>(root.y);
+        slot.depth_m    = static_cast<float>(std::clamp(root.z, 0.60, 5.0));
+    }
+
     StereoMatcherCpp            stereo_;
     HandAnchorFilterCpp         hand_anchor_;
     UnifiedSkeletonEstimatorCpp estimator_;
@@ -194,12 +282,27 @@ private:
     ArticulationEnergyMeterCpp  energy_meter_;
     LimbEnergyScalerCpp         limb_scaler_;
     InertialCoastingFilterCpp   person_lock_;
+    DancerIdentityGateCpp       identity_;
     SilhouetteMaskRefinerCpp    mask_refiner_;
+    LimbDepthFusionCpp          limb_depth_;
 
     bool   has_last_ts_ = false;
     double last_ts_s_ = 0.0;
-    bool   has_smooth_depth_ = false;
-    double smooth_depth_m_ = 2.0;
+
+    bool   identity_enabled_ = true;
+    bool   root_sway_enabled_ = true;
+    double energy_scale_ = 1.0;
+    double energy_z_scale_ = 1.0;
+    double energy_deadzone_rad_ = 0.0;
+
+    bool   has_smooth_root_ = false;
+    Vec3   smooth_root_{ 0.0, 0.0, 2.0 };
+    bool   has_root_offset_ = false;
+    Vec3   root_offset_{};
+    double stereo_age_s_ = 0.0;
+    std::array<double, 5> depth_hist_{};
+    int    depth_hist_n_ = 0;
+    int    depth_hist_pos_ = 0;
 };
 
 } // namespace skalitz

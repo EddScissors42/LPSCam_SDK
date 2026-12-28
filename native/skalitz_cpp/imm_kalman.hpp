@@ -9,6 +9,19 @@
  *   - 2-frame outlier confirmation gate (rejects 1-frame glitches, passes real hits)
  *   - Jolt absorber, Rest Arm/Leg Depth hold, and adaptive Kinect-style Jitter Radius
  *   - Dedicated lightweight One-Euro 2D landmark smoother for rock-solid visual skeleton
+ *   - Smoothed torso frame (`_update_torso_frame`): hidden limbs are carried with the torso's linear velocity
+ *     AND its rotation (`_predict`), and the post-filter body fit (`_fit_body`: `_limit_arm` on hidden arms,
+ *     `_limit_knee`, eased by `_ease_fit`)
+ *   - Non-finite landmark guard (a NaN/Inf landmark is treated as hidden; a poisoned state resets)
+ *
+ * Coordinates: the BlazePose world landmarks here are (x image-right, +Y up, +Z away from the camera), i.e. the
+ * Python Kinect frame mirrored on X. Torso-local axes are therefore built as u_back = up x right (Python:
+ * right x up in its frame), so local (right, up, back) components mean the same physical thing on both sides.
+ *
+ * Kinect v2 (Python, 20 measured joints) -> BlazePose 33 (C++) map used by the noise statistic:
+ *   SpineBase = hip midpoint, SpineMid = mid(hip mid, shoulder mid), SpineShoulder = shoulder midpoint,
+ *   Head = NOSE, Shoulder/Elbow/Wrist/Hand(=INDEX) L+R, Hip/Knee/Ankle/Foot(=FOOT_INDEX) L+R.
+ *   Pinky / thumb (HandTip / Thumb, DERIVED in Python) and heels are rebuilt from the filtered wrist / ankle.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -73,6 +86,144 @@ public:
     static constexpr double kJoltTau             = 0.030;
     static constexpr double kJoltSpeedGain       = 1.8;
 
+    static constexpr double kMinElbowCos         = -0.87;  // flexion stops near 150 deg (_limit_arm)
+    static constexpr double kFitEaseTau          = 0.15;
+    static constexpr double kFitEaseSpeed        = 0.6;
+    static constexpr double kTorsoRefDt          = 1.0 / 30.0;
+    static constexpr double kHidden2DCoastTau    = 0.1026;  // 0.15 per frame at 60 FPS, dt-invariant
+    static constexpr double kJitter2DDeadzone    = 0.0028;  // fraction of the image WIDTH (3.6 px at 1280)
+    static constexpr double kDerivedOffsetTau    = 0.04;    // pinky/thumb/heel offset smoothing
+
+    /*
+     * Smoothed orthonormal torso frame, port of `_update_torso_frame`: u_up = hip mid -> shoulder mid,
+     * u_right = left -> right shoulder orthogonalised against u_up, u_back = up x right (+Z = behind the dancer).
+     */
+    struct TorsoFrameCpp {
+        Vec3 r{ -1.0, 0.0, 0.0 };
+        Vec3 u{ 0.0, 1.0, 0.0 };
+        Vec3 b{ 0.0, 0.0, 1.0 };
+        Vec3 to_local(const Vec3& v) const { return { dot(v, r), dot(v, u), dot(v, b) }; }
+        Vec3 to_world(const Vec3& l) const { return r * l.x + u * l.y + b * l.z; }
+    };
+
+    class TorsoFrameTrackerCpp {
+    public:
+        void reset() { ready_ = false; f_ = TorsoFrameCpp{}; }
+        bool ready() const { return ready_; }
+        const TorsoFrameCpp& frame() const { return f_; }
+
+        void update(const Vec3& hip_c, const Vec3& sh_c, const Vec3& sh_l, const Vec3& sh_r,
+                    double conf_l, double conf_r, double dt_sec) {
+            Vec3 raw_up;
+            if (!unit6(sh_c - hip_c, raw_up) || (sh_c - hip_c).norm() < 0.15) raw_up = { 0.0, 1.0, 0.0 };
+            const Vec3 sh = sh_r - sh_l;
+            bool has_right = false;
+            Vec3 raw_right;
+            if (sh.norm() >= 0.16 && (std::min)(conf_l, conf_r) >= 0.45) {
+                const Vec3 proj = sh - raw_up * dot(sh, raw_up);
+                if (proj.norm() >= 0.10) has_right = unit6(proj, raw_right);
+            }
+            if (!has_right) {
+                if (ready_) return;
+                raw_right = { -1.0, 0.0, 0.0 };
+            }
+            if (!ready_) {
+                f_.u = raw_up;
+                if (!unit6(raw_right - f_.u * dot(raw_right, f_.u), f_.r)) f_.r = { -1.0, 0.0, 0.0 };
+                if (!unit6(cross(f_.u, f_.r), f_.b)) f_.b = { 0.0, 0.0, 1.0 };
+                ready_ = true;
+                return;
+            }
+            const double a = dt_alpha(0.50, dt_sec);
+            Vec3 u_up;
+            if (!unit6(f_.u + (raw_up - f_.u) * a, u_up)) u_up = f_.u;
+            const Vec3 blended_right = f_.r + (raw_right - f_.r) * a;
+            Vec3 u_right;
+            if (!unit6(blended_right - u_up * dot(blended_right, u_up), u_right)) u_right = f_.r;
+            Vec3 u_back;
+            if (!unit6(cross(u_up, u_right), u_back)) u_back = f_.b;
+            f_.r = u_right; f_.u = u_up; f_.b = u_back;
+        }
+
+    private:
+        static bool unit6(const Vec3& v, Vec3& out) {
+            const double n = v.norm();
+            if (!(n >= 1e-6)) return false;
+            out = v / n;
+            return true;
+        }
+        static double dt_alpha(double a_ref, double dt) {
+            const double a = (std::min)(0.99, (std::max)(0.0, a_ref));
+            if (std::fabs(dt - kTorsoRefDt) < 1e-6) return a;
+            return 1.0 - std::pow(1.0 - a, dt / kTorsoRefDt);
+        }
+        bool ready_ = false;
+        TorsoFrameCpp f_{};
+    };
+
+    /*
+     * Port of `_limit_arm`: shoulder back-extension, elbow flexion (<= ~150 deg) and torso volume, in torso
+     * coordinates, blended by h = max(hidden[el], hidden[wr]) (h <= 0: a clearly seen arm is left alone). `s` is the
+     * shoulder, `c` the shoulder midpoint (SpineShoulder); the hand joints move with the wrist.
+     */
+    static void limit_arm_joints(const Vec3& s, const Vec3& c, Vec3& el, Vec3& wr, Vec3* const* hand, int n_hand,
+                                 double h, const TorsoFrameCpp& tf) {
+        if (!(h > 0.0)) return;
+        Vec3 e = tf.to_local(el - s);
+        Vec3 w = tf.to_local(wr - s);
+        const double l_up = e.norm();
+        const double l_fo = (w - e).norm();
+        if (l_up < 0.05 || l_fo < 0.05) return;
+        const Vec3 e0 = e, w0 = w;
+        // Extension: about 60 deg behind the body with the arm low, almost none with the arm raised
+        const double max_back = l_up * (e.y < -0.3 * l_up ? 0.87 : 0.45);
+        if (e.z > max_back) {
+            e.z = max_back;
+            double flat = std::hypot(e.x, e.y);
+            if (flat == 0.0) flat = 1e-6;
+            const double k = std::sqrt((std::max)(0.0, l_up * l_up - max_back * max_back)) / flat;
+            e.x *= k;
+            e.y *= k;
+        }
+        Vec3 f = w - e;
+        double n = f.norm();
+        if (n == 0.0) n = 1e-6;
+        f = f / n;
+        const Vec3 u = e / l_up;
+        const double cosang = dot(f, u);
+        if (cosang < kMinElbowCos) {
+            const Vec3 side_v = f - u * cosang;
+            const double sn = side_v.norm();
+            if (sn > 1e-4) {
+                const double need = std::sqrt(1.0 - kMinElbowCos * kMinElbowCos);
+                f = u * kMinElbowCos + side_v * (need / sn);
+            }
+        }
+        w = e + f * l_fo;
+        // Torso volume: an elliptic cylinder the wrist cannot be inside of; leave by the side it is already on
+        const Vec3 sh_c = tf.to_local(s - c);
+        const double wx = w.x + sh_c.x, wy = w.y + sh_c.y, wz = w.z + sh_c.z;
+        if (-0.55 < wy && wy < 0.02) {
+            const double inside = (wx / 0.17) * (wx / 0.17) + (wz / 0.11) * (wz / 0.11);
+            if (inside < 1.0) {
+                const double edge = 0.11 * std::sqrt((std::max)(0.0, 1.0 - (wx / 0.17) * (wx / 0.17)));
+                w.z += (wz >= 0.0 ? edge : -edge) - wz;
+            }
+        }
+        const Vec3 de = tf.to_world((e - e0) * h);
+        const Vec3 dw = tf.to_world((w - w0) * h);
+        el += de;
+        wr += dw;
+        for (int k = 0; k < n_hand; ++k) *hand[k] += dw;
+    }
+
+    /* Port of `_limit_knee`: a knee may not sit more than 4 cm behind the hip-ankle line. */
+    static void limit_knee_joint(const Vec3& hip, Vec3& knee, const Vec3& ankle, const Vec3& u_back) {
+        const Vec3 mid = (hip + ankle) * 0.5;
+        const double behind = dot(knee - mid, u_back);
+        if (behind > 0.04) knee -= u_back * ((behind - 0.04) * 0.8);
+    }
+
     explicit UnifiedSkeletonEstimatorCpp(double base_alpha = 0.75)
         : base_alpha_(base_alpha) {
         reset();
@@ -96,9 +247,20 @@ public:
         has_az_ = false;
         has_lz_ = false;
         has_2d_ = false;
+        hidden_.fill(0.0);
+        torso_.reset();
+        has_torso_prev_ = false;
+        has_fit_shift_ = false;
+        has_derived_off_ = false;
     }
 
     double noise_scale() const { return noise_scale_; }
+    double z_noise_scale(int j) const { return z_noise_scale_[static_cast<size_t>(j)]; }
+    /* Per-joint hidden weight [0..1] of the last apply_3d (0 = clearly seen). */
+    const std::array<double, kJoints>& hidden() const { return hidden_; }
+    const TorsoFrameCpp& torso_frame() const { return torso_.frame(); }
+    /* Test hook: turn off the torso-rotation term of the hidden-limb carry (linear carry only, old behaviour). */
+    void set_torso_turn_carry(bool on) { torso_turn_carry_ = on; }
 
     /*
      * Runs one full 3-model IMM Kalman fusion step on the 33 metric 3D joints.
@@ -109,19 +271,40 @@ public:
         double dt_sec,
         const std::array<double, kJoints>* depth_sigma_m = nullptr
     ) {
-        dt_sec = std::clamp(dt_sec, 0.004, 0.25);
+        dt_sec = std::isfinite(dt_sec) ? std::clamp(dt_sec, 0.004, 0.25) : (1.0 / 60.0);
+
+        // Non-finite guard: a NaN/Inf landmark (raw ONNX tensors are not clamped) is replaced by the current
+        // state and treated as hidden, so it can never poison x_/pp_/mu_.
+        std::array<Joint3D, kJoints> in = joints;
+        bool any_bad = false;
+        for (int j = 0; j < kJoints; ++j) {
+            if (!finite3(in[j].pos) || !std::isfinite(in[j].conf)) { any_bad = true; break; }
+        }
+        if (any_bad) {
+            std::array<Vec3, kJoints> x_now{}, v_now{}, pp_now{}, vv_now{};
+            if (initialized_) combined(x_now, v_now, pp_now, vv_now);
+            for (int j = 0; j < kJoints; ++j) {
+                if (!finite3(in[j].pos) || !std::isfinite(in[j].conf)) {
+                    in[j].pos = (initialized_ && finite3(x_now[j])) ? x_now[j] : Vec3{};
+                    in[j].conf = 0.0f;
+                }
+            }
+        }
 
         if (!initialized_) {
-            init_state(joints);
-            return joints;
+            init_state(in);
+            return in;
         }
 
         std::array<Vec3, kJoints> z{};
         std::array<double, kJoints> conf{};
         for (int j = 0; j < kJoints; ++j) {
-            z[j] = joints[j].pos;
-            conf[j] = std::clamp(static_cast<double>(joints[j].conf), 0.0, 1.0);
+            z[j] = in[j].pos;
+            conf[j] = std::clamp(static_cast<double>(in[j].conf), 0.0, 1.0);
         }
+
+        // Torso frame from this frame's measurement (Python: _update_torso_frame before fusing)
+        update_torso(z, conf, (std::min)(0.10, dt_sec));
 
         // Arm & leg visibility evidence
         std::array<double, kJoints> trust = conf;
@@ -136,6 +319,7 @@ public:
         for (int j = 0; j < kJoints; ++j) {
             hidden[j] = std::clamp((0.50 - trust[j]) / 0.25, 0.0, 1.0);
         }
+        hidden_ = hidden;
 
         mix_models(dt_sec);
         predict(dt_sec, hidden);
@@ -144,16 +328,27 @@ public:
         std::array<Vec3, kJoints> x_comb{}, v_comb{}, pp_comb{}, vv_comb{};
         combined(x_comb, v_comb, pp_comb, vv_comb);
 
+        // A state that still went non-finite (e.g. a non-finite sigma) restarts from this measurement
+        for (int j = 0; j < kJoints; ++j) {
+            if (!finite3(x_comb[j]) || !finite3(v_comb[j])) {
+                reset();
+                init_state(in);
+                return in;
+            }
+        }
+
         std::array<Vec3, kJoints> out = absorb_jolts(x_comb, v_comb, dt_sec);
+        fit_body(out, v_comb, hidden, dt_sec);
         rest_arm_depth(out, dt_sec);
         rest_leg_depth(out, dt_sec);
         jitter_radius(out, v_comb, dt_sec);
+        rebuild_derived(out, z, conf, dt_sec);
 
         std::array<Joint3D, kJoints> res{};
         for (int j = 0; j < kJoints; ++j) {
             res[j].pos = out[j];
             const bool is_arm_hidden = (hidden[j] > 0.0 && j >= lm::LEFT_ELBOW && j <= lm::RIGHT_THUMB);
-            res[j].conf = is_arm_hidden ? (std::max)(joints[j].conf, 0.32f) : joints[j].conf;
+            res[j].conf = is_arm_hidden ? (std::max)(in[j].conf, 0.32f) : in[j].conf;
         }
         return res;
     }
@@ -164,9 +359,15 @@ public:
      */
     void smooth_normalized_2d(
         std::array<std::array<float, 5>, kJoints>& lm_xycvp,
-        double dt_sec
+        double dt_sec,
+        uint32_t image_w = 1280u,
+        uint32_t image_h = 800u
     ) {
         dt_sec = std::clamp(dt_sec, 0.004, 0.20);
+        // Deadzone measured isotropically in pixels, expressed as a fraction of the image width
+        const double y_to_x = (image_w > 0u && image_h > 0u)
+            ? static_cast<double>(image_h) / static_cast<double>(image_w) : 1.0;
+        const double coast_a = 1.0 - std::exp(-dt_sec / kHidden2DCoastTau);
         if (!has_2d_) {
             for (int j = 0; j < kJoints; ++j) {
                 prev_2d_[j] = { lm_xycvp[j][0], lm_xycvp[j][1], lm_xycvp[j][2] };
@@ -181,8 +382,8 @@ public:
             const float vis = lm_xycvp[j][3];
             const Vec3 raw{ lm_xycvp[j][0], lm_xycvp[j][1], lm_xycvp[j][2] };
             if (vis < 0.20f) {
-                // Coast gently toward last position when hidden
-                prev_2d_[j] = lerp(prev_2d_[j], raw, 0.15);
+                // Coast gently toward the raw position when hidden (dt-invariant: 0.15 per frame at 60 FPS)
+                prev_2d_[j] = lerp(prev_2d_[j], raw, coast_a);
                 lm_xycvp[j][0] = static_cast<float>(prev_2d_[j].x);
                 lm_xycvp[j][1] = static_cast<float>(prev_2d_[j].y);
                 lm_xycvp[j][2] = static_cast<float>(prev_2d_[j].z);
@@ -196,11 +397,11 @@ public:
             const double axy = cutoff_alpha(fc_xy, dt_sec);
             const double az  = cutoff_alpha(fc_z, dt_sec);
 
-            // Micro-jitter deadzone in normalized image space (~2.5 px at 1280w)
+            // Micro-jitter deadzone: step in pixels / image width, so x and y are treated alike (3.6 px at 1280w)
             const double dx = raw.x - prev_2d_[j].x;
             const double dy = raw.y - prev_2d_[j].y;
-            const double step_xy = std::hypot(dx, dy);
-            const double jit_keep = (std::min)(1.0, step_xy / 0.0028);
+            const double step_xy = std::hypot(dx, dy * y_to_x);
+            const double jit_keep = (std::min)(1.0, step_xy / kJitter2DDeadzone);
 
             prev_2d_[j].x += dx * axy * (0.25 + 0.75 * jit_keep);
             prev_2d_[j].y += dy * axy * (0.25 + 0.75 * jit_keep);
@@ -257,9 +458,47 @@ private:
         }
         was_outlier_.fill(false);
         jolt_.fill({ 0.0, 0.0, 0.0 });
+        // Python `_start` does not feed the noise window: the first third difference uses frames 2..5
         recent_.clear();
-        recent_.push_back(prev_meas_);
+        has_fit_shift_ = false;
+        has_derived_off_ = false;
+        std::array<Vec3, kJoints> z{};
+        std::array<double, kJoints> conf{};
+        for (int j = 0; j < kJoints; ++j) {
+            z[j] = joints[j].pos;
+            conf[j] = std::clamp(static_cast<double>(joints[j].conf), 0.0, 1.0);
+        }
+        update_torso(z, conf, kTorsoRefDt);
+        torso_prev_ = torso_.frame();
+        has_torso_prev_ = true;
         initialized_ = true;
+    }
+
+    static bool finite3(const Vec3& v) {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+    }
+
+    void update_torso(const std::array<Vec3, kJoints>& z, const std::array<double, kJoints>& conf, double dt) {
+        const Vec3 hip_c = (z[lm::LEFT_HIP] + z[lm::RIGHT_HIP]) * 0.5;
+        const Vec3 sh_c  = (z[lm::LEFT_SHOULDER] + z[lm::RIGHT_SHOULDER]) * 0.5;
+        torso_.update(hip_c, sh_c, z[lm::LEFT_SHOULDER], z[lm::RIGHT_SHOULDER],
+                      conf[lm::LEFT_SHOULDER], conf[lm::RIGHT_SHOULDER], dt);
+    }
+
+    /*
+     * The 20 Kinect-equivalent measured joints (Python `_MEASURED`) as BlazePose positions, for the camera
+     * noise statistic. Midpoints are linear, so their third difference is the midpoint of the third differences.
+     */
+    static void kinect_equivalent_20(const std::array<Vec3, kJoints>& t, std::array<Vec3, 20>& out) {
+        const Vec3 hip_c = (t[lm::LEFT_HIP] + t[lm::RIGHT_HIP]) * 0.5;
+        const Vec3 sh_c  = (t[lm::LEFT_SHOULDER] + t[lm::RIGHT_SHOULDER]) * 0.5;
+        out = {
+            hip_c, (hip_c + sh_c) * 0.5, sh_c, t[lm::NOSE],
+            t[lm::LEFT_SHOULDER],  t[lm::LEFT_ELBOW],  t[lm::LEFT_WRIST],  t[lm::LEFT_INDEX],
+            t[lm::RIGHT_SHOULDER], t[lm::RIGHT_ELBOW], t[lm::RIGHT_WRIST], t[lm::RIGHT_INDEX],
+            t[lm::LEFT_HIP],  t[lm::LEFT_KNEE],  t[lm::LEFT_ANKLE],  t[lm::LEFT_FOOT_INDEX],
+            t[lm::RIGHT_HIP], t[lm::RIGHT_KNEE], t[lm::RIGHT_ANKLE], t[lm::RIGHT_FOOT_INDEX]
+        };
     }
 
     void observe_noise(const std::array<Vec3, kJoints>& z, double dt) {
@@ -271,21 +510,31 @@ private:
         const auto d = recent_[3];
         recent_.pop_front();
 
-        std::vector<double> xy_mags;
-        xy_mags.reserve(kJoints * 2u);
+        std::array<Vec3, kJoints> third{};
         std::array<double, kJoints> rz{}, rxy{};
         for (int j = 0; j < kJoints; ++j) {
             const Vec3 t = d[j] - c[j] * 3.0 + b[j] * 3.0 - a[j];
+            third[j] = t;
             const double ax = std::fabs(t.x);
             const double ay = std::fabs(t.y);
             const double az = std::fabs(t.z);
-            xy_mags.push_back(ax);
-            xy_mags.push_back(ay);
             rxy[j] = 0.5 * ((std::min)(ax, kZRoughClip) + (std::min)(ay, kZRoughClip));
             rz[j]  = (std::min)(az, kZRoughClip);
         }
-        std::sort(xy_mags.begin(), xy_mags.end());
-        const double med = xy_mags[xy_mags.size() / 2u];
+        // Camera noise: true median (np.median) of |third difference| x/y over the 20 measured Kinect-equivalent
+        // joints only; face landmarks and fingers would otherwise dominate the lower half.
+        std::array<Vec3, 20> t20{};
+        kinect_equivalent_20(third, t20);
+        std::array<double, 40> xy_mags{};
+        for (size_t k = 0; k < 20u; ++k) {
+            xy_mags[2u * k]      = std::fabs(t20[k].x);
+            xy_mags[2u * k + 1u] = std::fabs(t20[k].y);
+        }
+        auto mid = xy_mags.begin() + 20;
+        std::nth_element(xy_mags.begin(), mid, xy_mags.end());
+        const double upper = *mid;
+        const double lower = *std::max_element(xy_mags.begin(), mid);
+        const double med = 0.5 * (lower + upper);
         const double rough = med * 1.4826;
         const double alpha = 1.0 - std::exp(-dt / kNoiseTau);
         if (!has_noise_rough_) {
@@ -401,15 +650,32 @@ private:
         for (int j = 0; j < kJoints; ++j) {
             for (int m = 0; m < kModels; ++m) v_now[j] += v_[m][j] * mu_[m][j];
         }
+        // Python `_predict`: v_parent + (turn @ rel - rel) / dt with turn = R_now R_prev^T (torso rotation)
+        const TorsoFrameCpp& now_f = torso_.frame();
+        const bool use_turn = torso_turn_carry_ && has_torso_prev_;
+        std::array<Vec3, kJoints> x_now{};
+        if (use_turn) {
+            for (int j = 0; j < kJoints; ++j) {
+                for (int m = 0; m < kModels; ++m) x_now[j] += x_[m][j] * mu_[m][j];
+            }
+        }
         auto carry_chain = [&](int root, std::initializer_list<int> kids) {
             for (int k : kids) {
-                if (hidden[k] > 0.0) carried[k] = v_now[root];
+                if (!(hidden[k] > 0.0)) continue;
+                carried[k] = v_now[root];
+                if (use_turn) {
+                    const Vec3 rel = x_now[k] - x_now[root];
+                    const Vec3 turned = now_f.to_world(torso_prev_.to_local(rel));
+                    carried[k] += (turned - rel) / dt;
+                }
             }
         };
         carry_chain(lm::LEFT_SHOULDER,  { lm::LEFT_ELBOW, lm::LEFT_WRIST, lm::LEFT_PINKY, lm::LEFT_INDEX, lm::LEFT_THUMB });
         carry_chain(lm::RIGHT_SHOULDER, { lm::RIGHT_ELBOW, lm::RIGHT_WRIST, lm::RIGHT_PINKY, lm::RIGHT_INDEX, lm::RIGHT_THUMB });
         carry_chain(lm::LEFT_HIP,       { lm::LEFT_KNEE, lm::LEFT_ANKLE, lm::LEFT_HEEL, lm::LEFT_FOOT_INDEX });
         carry_chain(lm::RIGHT_HIP,      { lm::RIGHT_KNEE, lm::RIGHT_ANKLE, lm::RIGHT_HEEL, lm::RIGHT_FOOT_INDEX });
+        torso_prev_ = now_f;
+        has_torso_prev_ = true;
 
         const double axis_scale[3] = { 1.0, 1.0, kAccelPsdZScale };
         for (int j = 0; j < kJoints; ++j) {
@@ -544,6 +810,64 @@ private:
             out_[j] = target[j] + jolt_[j];
         }
         return out_;
+    }
+
+    /* Python `_fit_body` (without the body-cache bone fit) followed by `_ease_fit`. */
+    void fit_body(std::array<Vec3, kJoints>& p, const std::array<Vec3, kJoints>& v,
+                  const std::array<double, kJoints>& hidden, double dt) {
+        std::array<Vec3, kJoints> fitted = p;
+        const TorsoFrameCpp& tf = torso_.frame();
+        const Vec3 c = (fitted[lm::LEFT_SHOULDER] + fitted[lm::RIGHT_SHOULDER]) * 0.5;
+        {
+            Vec3* hand[3] = { &fitted[lm::LEFT_INDEX], &fitted[lm::LEFT_PINKY], &fitted[lm::LEFT_THUMB] };
+            limit_arm_joints(fitted[lm::LEFT_SHOULDER], c, fitted[lm::LEFT_ELBOW], fitted[lm::LEFT_WRIST], hand, 3,
+                             (std::max)(hidden[lm::LEFT_ELBOW], hidden[lm::LEFT_WRIST]), tf);
+        }
+        {
+            Vec3* hand[3] = { &fitted[lm::RIGHT_INDEX], &fitted[lm::RIGHT_PINKY], &fitted[lm::RIGHT_THUMB] };
+            limit_arm_joints(fitted[lm::RIGHT_SHOULDER], c, fitted[lm::RIGHT_ELBOW], fitted[lm::RIGHT_WRIST], hand, 3,
+                             (std::max)(hidden[lm::RIGHT_ELBOW], hidden[lm::RIGHT_WRIST]), tf);
+        }
+        limit_knee_joint(fitted[lm::LEFT_HIP],  fitted[lm::LEFT_KNEE],  fitted[lm::LEFT_ANKLE],  tf.b);
+        limit_knee_joint(fitted[lm::RIGHT_HIP], fitted[lm::RIGHT_KNEE], fitted[lm::RIGHT_ANKLE], tf.b);
+
+        // Ease the fit's correction in time for still joints (fades out as the joint speeds up)
+        if (!has_fit_shift_) {
+            for (int j = 0; j < kJoints; ++j) fit_shift_[j] = fitted[j] - p[j];
+            has_fit_shift_ = true;
+            p = fitted;
+            return;
+        }
+        for (int j = 0; j < kJoints; ++j) {
+            const Vec3 shift = fitted[j] - p[j];
+            const double sp = v[j].norm() / kFitEaseSpeed;
+            const double tau = kFitEaseTau / (1.0 + sp * sp);
+            fit_shift_[j] += (shift - fit_shift_[j]) * (1.0 - std::exp(-dt / tau));
+            p[j] += fit_shift_[j];
+        }
+    }
+
+    /*
+     * Pinky / thumb (Python's derived HandTip / Thumb) and heels are rebuilt from the filtered wrist / ankle plus
+     * their measured offset, so their depth follows the held wrist / ankle instead of drifting on its own.
+     */
+    void rebuild_derived(std::array<Vec3, kJoints>& p, const std::array<Vec3, kJoints>& z,
+                         const std::array<double, kJoints>& conf, double dt) {
+        static constexpr int kChild[6]  = { lm::LEFT_PINKY, lm::LEFT_THUMB, lm::RIGHT_PINKY, lm::RIGHT_THUMB,
+                                            lm::LEFT_HEEL, lm::RIGHT_HEEL };
+        static constexpr int kParent[6] = { lm::LEFT_WRIST, lm::LEFT_WRIST, lm::RIGHT_WRIST, lm::RIGHT_WRIST,
+                                            lm::LEFT_ANKLE, lm::RIGHT_ANKLE };
+        const double a = 1.0 - std::exp(-dt / kDerivedOffsetTau);
+        for (int i = 0; i < 6; ++i) {
+            const Vec3 meas = z[kChild[i]] - z[kParent[i]];
+            if (!has_derived_off_) {
+                derived_off_[i] = meas;
+            } else if (conf[kChild[i]] >= 0.30 && conf[kParent[i]] >= 0.30) {
+                derived_off_[i] += (meas - derived_off_[i]) * a;
+            }
+            p[kChild[i]] = p[kParent[i]] + derived_off_[i];
+        }
+        has_derived_off_ = true;
     }
 
     void rest_arm_depth(std::array<Vec3, kJoints>& p, double dt) {
@@ -685,6 +1009,16 @@ private:
     bool has_2d_ = false;
     std::array<Vec3, kJoints> prev_2d_{};
     std::array<Vec3, kJoints> vel_2d_{};
+
+    std::array<double, kJoints> hidden_{};
+    TorsoFrameTrackerCpp torso_{};
+    TorsoFrameCpp torso_prev_{};
+    bool has_torso_prev_ = false;
+    bool torso_turn_carry_ = true;
+    bool has_fit_shift_ = false;
+    std::array<Vec3, kJoints> fit_shift_{};
+    bool has_derived_off_ = false;
+    std::array<Vec3, 6> derived_off_{};
 };
 
 } // namespace skalitz

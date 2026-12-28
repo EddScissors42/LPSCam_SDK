@@ -40,6 +40,8 @@ public:
     static constexpr double kDecayTauS    = 0.25;
     static constexpr double kMaxOmegaRadS = 18.0;
     static constexpr double kMinConf      = 0.25;
+    static constexpr double kMinDtS       = 0.008;  // Python MIN_DT_S: shorter frames are skipped
+    static constexpr double kMaxDtS       = 0.20;   // Python MAX_DT_S: longer gaps decay instead of measuring
 
     ArticulationEnergyMeterCpp() { reset(); }
 
@@ -112,12 +114,21 @@ public:
             return build_snapshot();
         }
 
-        dt_sec = std::clamp(dt_sec, 0.008, 0.20);
+        // Python ArticulationEnergyMeter.update: a frame outside [MIN_DT, MAX_DT] is not measured (no omega from a
+        // clamped dt): a bunched frame keeps the snapshot, a stall decays like a missing body.
+        if (!std::isfinite(dt_sec) || dt_sec < kMinDtS || dt_sec > kMaxDtS) {
+            prev_ball_valid_  = cur_ball_ok;
+            prev_ball_        = cur_ball;
+            prev_hinge_valid_ = cur_hinge_ok;
+            prev_hinge_       = cur_hinge;
+            if (std::isfinite(dt_sec) && dt_sec > kMaxDtS) return decay((std::min)(0.5, dt_sec));
+            return snap_;
+        }
         const double alpha = 1.0 - std::exp(-dt_sec / kSmoothTauS);
-        const double decay = std::exp(-dt_sec / kDecayTauS);
 
         for (int s = 0; s < 8; ++s) {
-            double inst = -1.0;
+            // A missing articulation reads 0 rad/s through the smoothing EMA (Python omega = 0)
+            double inst = 0.0;
             if ((s % 2) == 0) {
                 if (cur_ball_ok[s] && prev_ball_valid_[s]) {
                     const double ang = std::acos(std::clamp(dot(prev_ball_[s], cur_ball[s]), -1.0, 1.0));
@@ -128,12 +139,7 @@ public:
                     inst = (std::min)(kMaxOmegaRadS, std::fabs(cur_hinge[s] - prev_hinge_[s]) / dt_sec);
                 }
             }
-            if (inst >= 0.0) {
-                omega_ema_[s] += alpha * (inst - omega_ema_[s]);
-            } else {
-                omega_ema_[s] *= decay;
-                if (omega_ema_[s] < 1e-4) omega_ema_[s] = 0.0;
-            }
+            omega_ema_[s] += alpha * (inst - omega_ema_[s]);
         }
 
         prev_ball_valid_  = cur_ball_ok;
@@ -145,6 +151,11 @@ public:
 
     EnergyMeterSnapshotCpp decay_no_body(double dt_sec) {
         has_prev_ = false;
+        return decay(dt_sec);
+    }
+
+private:
+    EnergyMeterSnapshotCpp decay(double dt_sec) {
         if (dt_sec > 0.0) {
             const double d = std::exp(-dt_sec / kDecayTauS);
             for (double& w : omega_ema_) {
@@ -155,7 +166,6 @@ public:
         return build_snapshot();
     }
 
-private:
     EnergyMeterSnapshotCpp build_snapshot() {
         double sum_norm = 0.0, sum_arms = 0.0, sum_legs = 0.0, sum_w = 0.0;
         for (int i = 0; i < 8; ++i) {
@@ -231,16 +241,23 @@ public:
             { lm::LEFT_HIP,       lm::LEFT_ANKLE },
             { lm::RIGHT_HIP,      lm::RIGHT_ANKLE }
         };
+        // Python _CHAINS (Kinect 25 -> BlazePose 33): hand 7/11 = INDEX, HandTip 21/23 = PINKY, Thumb 22/24 = THUMB,
+        // foot 15/19 = FOOT_INDEX. Heels (no Kinect joint) ride with the ankle.
         struct BoneSpec { int chain; int a; int b; int carried[4]; int n_carried; };
-        static constexpr BoneSpec kBones[8] = {
+        static constexpr int kBoneCount = 12;
+        static constexpr BoneSpec kBones[kBoneCount] = {
             { 0, lm::LEFT_SHOULDER,  lm::LEFT_ELBOW, { lm::LEFT_WRIST, lm::LEFT_INDEX, lm::LEFT_PINKY, lm::LEFT_THUMB }, 4 },
             { 0, lm::LEFT_ELBOW,     lm::LEFT_WRIST, { lm::LEFT_INDEX, lm::LEFT_PINKY, lm::LEFT_THUMB, -1 }, 3 },
+            { 0, lm::LEFT_WRIST,     lm::LEFT_INDEX, { lm::LEFT_PINKY, lm::LEFT_THUMB, -1, -1 }, 2 },
             { 1, lm::RIGHT_SHOULDER, lm::RIGHT_ELBOW,{ lm::RIGHT_WRIST, lm::RIGHT_INDEX, lm::RIGHT_PINKY, lm::RIGHT_THUMB }, 4 },
             { 1, lm::RIGHT_ELBOW,    lm::RIGHT_WRIST,{ lm::RIGHT_INDEX, lm::RIGHT_PINKY, lm::RIGHT_THUMB, -1 }, 3 },
+            { 1, lm::RIGHT_WRIST,    lm::RIGHT_INDEX,{ lm::RIGHT_PINKY, lm::RIGHT_THUMB, -1, -1 }, 2 },
             { 2, lm::LEFT_HIP,       lm::LEFT_KNEE,  { lm::LEFT_ANKLE, lm::LEFT_HEEL, lm::LEFT_FOOT_INDEX, -1 }, 3 },
             { 2, lm::LEFT_KNEE,      lm::LEFT_ANKLE, { lm::LEFT_HEEL, lm::LEFT_FOOT_INDEX, -1, -1 }, 2 },
+            { 2, lm::LEFT_ANKLE,     lm::LEFT_FOOT_INDEX, { -1, -1, -1, -1 }, 0 },
             { 3, lm::RIGHT_HIP,      lm::RIGHT_KNEE, { lm::RIGHT_ANKLE, lm::RIGHT_HEEL, lm::RIGHT_FOOT_INDEX, -1 }, 3 },
-            { 3, lm::RIGHT_KNEE,     lm::RIGHT_ANKLE,{ lm::RIGHT_HEEL, lm::RIGHT_FOOT_INDEX, -1, -1 }, 2 }
+            { 3, lm::RIGHT_KNEE,     lm::RIGHT_ANKLE,{ lm::RIGHT_HEEL, lm::RIGHT_FOOT_INDEX, -1, -1 }, 2 },
+            { 3, lm::RIGHT_ANKLE,    lm::RIGHT_FOOT_INDEX, { -1, -1, -1, -1 }, 0 }
         };
 
         std::array<Vec3, 4> rel{};
@@ -257,9 +274,9 @@ public:
         prev_rel_ = rel;
         has_prev_rel_ = true;
 
-        std::array<Vec3, 8> dirs{};
-        std::array<double, 8> lens{};
-        for (int b = 0; b < 8; ++b) {
+        std::array<Vec3, kBoneCount> dirs{};
+        std::array<double, kBoneCount> lens{};
+        for (int b = 0; b < kBoneCount; ++b) {
             const Vec3 d = joints[kBones[b].b].pos - joints[kBones[b].a].pos;
             lens[b] = d.norm();
             dirs[b] = (lens[b] > 1e-6) ? (d / lens[b]) : Vec3{};
@@ -273,7 +290,7 @@ public:
         }
 
         const double alpha = 1.0 - std::exp(-(std::max)(0.0, dt_sec) / kAverageTauS);
-        for (int b = 0; b < 8; ++b) {
+        for (int b = 0; b < kBoneCount; ++b) {
             mean_dir_[b] += (dirs[b] - mean_dir_[b]) * alpha;
             Vec3 unit_m;
             mean_dir_[b] = try_unit(mean_dir_[b], unit_m, 1e-6) ? unit_m : dirs[b];
@@ -282,7 +299,7 @@ public:
         double chain_scale[4];
         for (int c = 0; c < 4; ++c) chain_scale[c] = adaptive_energy_scale(chain_speed_[c], s_xy);
 
-        for (int b = 0; b < 8; ++b) {
+        for (int b = 0; b < kBoneCount; ++b) {
             if (lens[b] <= 1e-6) continue;
             const double sc = chain_scale[kBones[b].chain];
             const Vec3 diff = dirs[b] - mean_dir_[b];
@@ -317,8 +334,8 @@ public:
 private:
     bool has_state_ = false;
     bool has_prev_rel_ = false;
-    std::array<Vec3, 8> mean_dir_{};
-    std::array<Vec3, 8> prev_dir_{};
+    std::array<Vec3, 12> mean_dir_{};
+    std::array<Vec3, 12> prev_dir_{};
     std::array<Vec3, 4> prev_rel_{};
     std::array<double, 4> chain_speed_{};
 };
@@ -354,12 +371,9 @@ public:
         return root_;
     }
 
-    void apply_rigid_shift(std::array<Joint3D, lm::COUNT>& joints, double dt_sec) {
-        const Vec3 raw_root = (joints[lm::LEFT_HIP].pos + joints[lm::RIGHT_HIP].pos) * 0.5;
-        const Vec3 smoothed = filter_root(raw_root, dt_sec);
-        const Vec3 shift = smoothed - raw_root;
-        for (auto& j : joints) j.pos += shift;
-    }
+    // Note: the root is the ABSOLUTE body position (Python joint 0 = SpineBase in camera space). The pipeline
+    // filters (center_x_m, center_y_m, depth_m) with filter_root(); the BlazePose world landmarks are hip-centred,
+    // so a rigid shift on them would only re-inject lagged hip noise.
 
 private:
     static inline double alpha(double cutoff_hz, double dt) {

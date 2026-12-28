@@ -1,8 +1,9 @@
 /*
  * Skalitz C++20 Engine — Inertial Coasting & Multi-Player Identity Lock (1P-4P)
  *
- * Direct C++20 port of `skalitz.vision.person_lock.InertialCoastingFilter` plus
- * YUY2 torso luma/chroma signature matching for anti-swap player slot assignment.
+ * Direct C++20 port of `skalitz.vision.person_lock.InertialCoastingFilter` and of the
+ * `DancerIdentityLock.validate_candidate` gate (spatial continuity + torso appearance), using a YUY2 torso
+ * luma/chroma signature in place of the Python HSV histogram.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -126,6 +127,189 @@ struct TorsoSignatureYuv {
             hist_v[i] += alpha * (obs.hist_v[i] - hist_v[i]);
         }
     }
+};
+
+/*
+ * DancerIdentityGateCpp: port of `skalitz.vision.person_lock.DancerIdentityLock.validate_candidate`.
+ *
+ * Rejects a detection that jumps across the frame AND does not look like the locked dancer (or changes scale
+ * drastically), or that jumps implausibly far in one tick. Rejected detections must be treated as "no person"
+ * (the pipeline coasts the locked dancer instead). After more than 18 consecutive rejections the lock releases
+ * and re-locks on the new candidate, as in Python.
+ *
+ * Appearance: the Python gate compares 12x8 HSV histograms with HISTCMP_CORREL against 0.35. Here the signature
+ * is the YUY2 luma/chroma histogram and the score the Bhattacharyya coefficient (TorsoSignatureYuv::similarity),
+ * whose scale differs, so the threshold is kColorThresh = 0.50 (unrelated shirts score ~0-0.3, the same shirt
+ * ~0.8-1.0). With no signature on either side the colour term is 1.0 (no evidence), exactly like Python with
+ * no frame.
+ */
+class DancerIdentityGateCpp {
+public:
+    static constexpr double kMaxJumpNorm      = 0.28;  // dancer_lock_max_jump_norm
+    static constexpr double kColorThresh      = 0.50;  // Bhattacharyya analogue of dancer_lock_color_thresh 0.35
+    static constexpr int    kReleaseStreak    = 18;
+    static constexpr float  kSignatureAlpha   = 0.05f; // cv2.addWeighted(ref, 0.95, cand, 0.05)
+
+    struct Features {
+        bool ok = false;
+        double cx = 0.5, cy = 0.5, sh_w = 0.22;
+        double bbox[4] = { 0.0, 0.0, 1.0, 1.0 };
+        bool floor = false;
+    };
+
+    DancerIdentityGateCpp() { reset(); }
+
+    void reset() {
+        locked_ = false;
+        locked_cx_ = 0.5;
+        locked_cy_ = 0.5;
+        locked_sh_w_ = 0.22;
+        ref_sig_ = TorsoSignatureYuv{};
+        rejected_streak_ = 0;
+        stable_frames_ = 0;
+        locked_in_floor_ = false;
+    }
+
+    bool locked() const { return locked_; }
+    int rejected_streak() const { return rejected_streak_; }
+    double locked_cx() const { return locked_cx_; }
+    const TorsoSignatureYuv& reference_signature() const { return ref_sig_; }
+
+    /* Port of `_extract_torso_features` (without the histogram) + `_is_floor_posture_from_lms`. */
+    static Features extract(const LPSCamBodySlot& slot) {
+        Features f{};
+        const auto& sl = slot.landmarks[lm::LEFT_SHOULDER];
+        const auto& sr = slot.landmarks[lm::RIGHT_SHOULDER];
+        const auto& hl = slot.landmarks[lm::LEFT_HIP];
+        const auto& hr = slot.landmarks[lm::RIGHT_HIP];
+        // NaN never passes a `<` rejection test, so require finite inputs explicitly: a NaN that got
+        // into the lock state would make every later distance NaN and disable the gate.
+        auto finite_lm = [](const auto& l) {
+            return std::isfinite(l.x) && std::isfinite(l.y) && std::isfinite(l.visibility);
+        };
+        if (!finite_lm(sl) || !finite_lm(sr)) return f;
+        if ((std::max)(sl.visibility, sr.visibility) < 0.18f) return f;
+        const double sh_cx = 0.5 * (static_cast<double>(sl.x) + sr.x);
+        const double sh_cy = 0.5 * (static_cast<double>(sl.y) + sr.y);
+        const double sh_w = (std::max)(0.05, std::hypot(static_cast<double>(sr.x) - sl.x, static_cast<double>(sr.y) - sl.y));
+        const bool hips_ok = finite_lm(hl) && finite_lm(hr) && (std::min)(hl.visibility, hr.visibility) >= 0.20f;
+        double hip_cx = sh_cx, hip_cy = (std::min)(0.95, sh_cy + sh_w * 1.35);
+        if (hips_ok) {
+            hip_cx = 0.5 * (static_cast<double>(hl.x) + hr.x);
+            hip_cy = 0.5 * (static_cast<double>(hl.y) + hr.y);
+        }
+        f.cx = 0.5 * (sh_cx + hip_cx);
+        f.cy = 0.5 * (sh_cy + hip_cy);
+        f.sh_w = sh_w;
+
+        double x0 = (std::min)(sh_cx, hip_cx), x1 = (std::max)(sh_cx, hip_cx);
+        double y0 = (std::min)(sh_cy, hip_cy), y1 = (std::max)(sh_cy, hip_cy);
+        static constexpr int kBoxJoints[11] = {
+            lm::NOSE, lm::LEFT_SHOULDER, lm::RIGHT_SHOULDER, lm::LEFT_ELBOW, lm::RIGHT_ELBOW, lm::LEFT_WRIST,
+            lm::RIGHT_WRIST, lm::LEFT_HIP, lm::RIGHT_HIP, lm::LEFT_ANKLE, lm::RIGHT_ANKLE
+        };
+        for (int j : kBoxJoints) {
+            const auto& l = slot.landmarks[j];
+            if (l.visibility >= 0.20f && std::isfinite(l.x) && std::isfinite(l.y)) {
+                x0 = (std::min)(x0, static_cast<double>(l.x)); x1 = (std::max)(x1, static_cast<double>(l.x));
+                y0 = (std::min)(y0, static_cast<double>(l.y)); y1 = (std::max)(y1, static_cast<double>(l.y));
+            }
+        }
+        f.bbox[0] = std::clamp(x0, 0.0, 1.0);
+        f.bbox[1] = std::clamp(y0, 0.0, 1.0);
+        f.bbox[2] = std::clamp(x1, 0.0, 1.0);
+        f.bbox[3] = std::clamp(y1, 0.0, 1.0);
+
+        const double bw = f.bbox[2] - f.bbox[0];
+        const double bh = f.bbox[3] - f.bbox[1];
+        f.floor = (f.cy >= 0.58 || bw > bh * 1.15);
+        if (!f.floor && hips_ok && f.cy >= 0.45 && std::fabs(hip_cx - sh_cx) > std::fabs(hip_cy - sh_cy) * 1.15) {
+            f.floor = true;
+        }
+        f.ok = std::isfinite(f.cx) && std::isfinite(f.cy) && std::isfinite(f.sh_w);
+        return f;
+    }
+
+    /*
+     * Returns true when the candidate belongs to the locked dancer (and updates the lock), false for an impostor /
+     * background jump. `sig` may be invalid (no image): the colour term is then neutral.
+     */
+    bool validate(const LPSCamBodySlot& slot, const TorsoSignatureYuv& sig, double dt) {
+        // Backstop: a non-finite lock state can never reject anyone again, so start over.
+        if (locked_ && !(std::isfinite(locked_cx_) && std::isfinite(locked_cy_) && std::isfinite(locked_sh_w_))) {
+            reset();
+        }
+        const Features f = extract(slot);
+        if (!f.ok) return true;
+
+        if (!locked_) {
+            locked_cx_ = f.cx;
+            locked_cy_ = f.cy;
+            locked_sh_w_ = f.sh_w;
+            ref_sig_ = sig;
+            locked_ = true;
+            rejected_streak_ = 0;
+            stable_frames_ = 1;
+            locked_in_floor_ = f.floor;
+            return true;
+        }
+
+        const double dx = std::fabs(f.cx - locked_cx_);
+        const double dy = std::fabs(f.cy - locked_cy_);
+        const double dist = std::hypot(dx, dy * 0.38);
+        double dt_scale = 1.0;
+        if (std::isfinite(dt) && dt > 0.036) dt_scale = (std::min)(1.55, dt / 0.036);
+        const double max_jump = kMaxJumpNorm * dt_scale * (1.0 + 0.06 * (std::min)(8, rejected_streak_));
+        const double scale_ratio = (std::max)(f.sh_w, 1e-3) / (std::max)(locked_sh_w_, 1e-3);
+        const double color_corr = (ref_sig_.valid && sig.valid) ? static_cast<double>(ref_sig_.similarity(sig)) : 1.0;
+
+        const bool in_floor = f.floor || locked_in_floor_;
+        bool impostor = false;
+        if (in_floor) {
+            const double floor_jump = max_jump * 1.45;
+            if (dist > floor_jump && color_corr < kColorThresh * 0.70) impostor = true;
+            else if (dist > floor_jump * 1.85) impostor = true;
+        } else if (dist > max_jump) {
+            if (color_corr < kColorThresh || scale_ratio > 2.2 || scale_ratio < 0.38) impostor = true;
+            else if (dist > max_jump * 1.85) impostor = true;
+        }
+
+        if (impostor) {
+            ++rejected_streak_;
+            if (rejected_streak_ > kReleaseStreak) {
+                reset();
+                return validate(slot, sig, dt);
+            }
+            return false;
+        }
+
+        rejected_streak_ = 0;
+        ++stable_frames_;
+        constexpr double kAlphaPos = 0.65;
+        locked_cx_ = (1.0 - kAlphaPos) * locked_cx_ + kAlphaPos * f.cx;
+        locked_cy_ = (1.0 - kAlphaPos) * locked_cy_ + kAlphaPos * f.cy;
+        if (!f.floor) locked_sh_w_ = 0.80 * locked_sh_w_ + 0.20 * f.sh_w;
+        locked_in_floor_ = f.floor;
+        if (sig.valid && !f.floor) {
+            if (!ref_sig_.valid) {
+                ref_sig_ = sig;
+            } else if (dist < kMaxJumpNorm * 0.65) {
+                // Only learn the signature when upright and steady (never from floor pixels or jumps)
+                ref_sig_.ema_update(sig, kSignatureAlpha);
+            }
+        }
+        return true;
+    }
+
+private:
+    bool   locked_ = false;
+    double locked_cx_ = 0.5;
+    double locked_cy_ = 0.5;
+    double locked_sh_w_ = 0.22;
+    TorsoSignatureYuv ref_sig_{};
+    int    rejected_streak_ = 0;
+    int    stable_frames_ = 0;
+    bool   locked_in_floor_ = false;
 };
 
 /*

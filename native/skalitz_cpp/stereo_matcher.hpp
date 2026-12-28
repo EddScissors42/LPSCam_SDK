@@ -1,14 +1,22 @@
 /*
  * Skalitz C++20 Engine — PS4 Camera Dual-OV9713 Sparse Stereo Triangulator
  *
- * Calibrated optical geometry for CUH-ZEY1 / CUH-ZEY2 (OV580 + Dual OV9713):
- *   - Effective baseline B = 0.0804 m (80.4 mm)
- *   - Nominal focal length f = 815.0 px at 1280x800 (f * B = 65.526 px*m)
+ * Nominal (unverified) optical geometry for CUH-ZEY1 / CUH-ZEY2 (OV580 + Dual OV9713):
+ *   - Baseline B = 0.0804 m (80.4 mm), nominal, not yet measured on hardware
+ *   - Focal length f = 815.0 px at 1280x800 (f * B = 65.526 px*m), nominal, not yet measured
+ *   These match the Python app (skalitz/vision/stereo_matcher.py). Both still need a static-target
+ *   calibration (fit d = f*B/Z + d0 at known distances) and must be updated together.
+ *
+ * Eye order: the PS4 Camera names its eyes from the point of view of the person facing it, so its
+ * "right" band (the BlazePose eye) is the geometric LEFT camera of the stereo pair. Measured on
+ * 2026-12-20: scene content in the "right" band sits ~26 px further right than in the "left" band.
+ * The match for a "right"-band pixel is therefore at u_left = u_right - disp, disp >= 0.
  *
  * Operates directly on native YUY2 luma bytes (zero BGR/Grayscale copy overhead):
  *   - Texture contrast gate (13x13 patch std >= 8.0, 19x19 fallback >= 6.5 on arms)
  *   - Velocity-guided narrow-band ZNCC prior (+-16 px) with full-band epipolar fallback
- *   - 2D parabolic sub-pixel disparity refinement (~0.1 px precision)
+ *   - 2D parabolic sub-pixel disparity refinement (~0.1 px precision), measured against the
+ *     integer template centre (no +-0.5 px rounding bias)
  *   - Left<->Right bidirectional consistency verification on arm joints
  *   - Dynamic vertical epipolar offset auto-calibration (vL - vR)
  *
@@ -59,12 +67,40 @@ public:
     explicit StereoMatcherCpp(double baseline_m = kPs4StereoBaselineM)
         : baseline_m_(baseline_m) {}
 
+    /*
+     * Where the primary (template) eye sits in the stereo pair. The template always comes from the
+     * `right` plane passed to triangulate_* (the BlazePose eye, PS4 "right" band).
+     *   true  (default, PS4 Camera upright): the primary is the geometric LEFT camera, so the match in
+     *         the `left` plane is at u_left = u_right - disp (C++ mirror of Python
+     *         geometric_stereo_eye("right") == "left").
+     *   false: the primary is the geometric right camera, match at u_left = u_right + disp.
+     * Changing it clears the disparity priors (they would point the wrong way).
+     */
+    void set_primary_is_geometric_left(bool value) {
+        if (value != primary_is_geometric_left_) {
+            primary_is_geometric_left_ = value;
+            for (auto& p : priors_) p.valid = false;
+        }
+    }
+    bool primary_is_geometric_left() const { return primary_is_geometric_left_; }
+
     void reset() {
         vertical_offset_px_ = 0.0;
         for (auto& p : priors_) p.valid = false;
+        narrow_hits_ = 0;
+        narrow_misses_ = 0;
     }
 
+    /*
+     * Prior-guided narrow-band diagnostics: hits = joints matched inside the narrow band, misses =
+     * joints that had a fresh prior but fell back to the full band. A wrong-side narrow band would
+     * still give correct disparities through the fallback, so these are the only way to see it.
+     */
+    uint64_t narrow_hits() const { return narrow_hits_; }
+    uint64_t narrow_misses() const { return narrow_misses_; }
+
     double baseline_m() const { return baseline_m_; }
+    /* Learned vertical epipolar offset: v in the `left` plane minus v in the `right` (primary) plane. */
     double vertical_offset_px() const { return vertical_offset_px_; }
 
     /*
@@ -102,9 +138,9 @@ public:
 
     /*
      * Triangulates key BlazePose landmarks directly from native stereo YUY2 frames.
-     * Primary eye = Right eye (matches PS4 Camera OV580 default & BlazePose input eye);
-     * in PS4 Camera stereo geometry, the right-eye image is the left camera of the pair
-     * so matched points in the Left-eye buffer sit at u_left >= u_right (disparity = u_left - u_right).
+     * Primary = PS4 "right" band (BlazePose input eye) = geometric LEFT camera of the pair; the match in
+     * the "left" band (geometric right camera) is at u_left = u_right - disp (disp >= 0),
+     * v_left = v_right + vertical_offset_px(). See primary_is_geometric_left().
      */
     StereoFrameResult triangulate_yuy2(
         const uint8_t* left_yuy2,
@@ -254,36 +290,18 @@ private:
         double best = -2.0;
         int bx = 0, by = 0;
 
-        // Coarse step-2 horizontal scan on large bands, then refine around top peak for speed
-        const int step_x = (nx > 48) ? 2 : 1;
+        // Dense scan of every candidate (same as Python cv2.matchTemplate). A step-2 coarse scan skipped
+        // odd offsets: on fine texture the ZNCC peak is ~1 px wide, so a true match at an odd offset was
+        // missed and a false peak won.
         for (int iy = 0; iy < ny; ++iy) {
             const int sy = ys0 + iy;
-            for (int ix = 0; ix < nx; ix += step_x) {
+            for (int ix = 0; ix < nx; ++ix) {
                 const double c = patch_zncc(sec_plane, stride, width, xs0 + ix, sy, half_sz, tpl_zm, tpl_norm);
                 grid[static_cast<size_t>(iy) * nx + ix] = c;
                 if (c > best) {
                     best = c;
                     bx = ix;
                     by = iy;
-                }
-            }
-        }
-
-        if (step_x == 2) {
-            const int r_lo = (std::max)(0, bx - 3);
-            const int r_hi = (std::min)(nx - 1, bx + 3);
-            for (int iy = (std::max)(0, by - 1); iy <= (std::min)(ny - 1, by + 1); ++iy) {
-                const int sy = ys0 + iy;
-                for (int ix = r_lo; ix <= r_hi; ++ix) {
-                    if (grid[static_cast<size_t>(iy) * nx + ix] < -1.5) {
-                        const double c = patch_zncc(sec_plane, stride, width, xs0 + ix, sy, half_sz, tpl_zm, tpl_norm);
-                        grid[static_cast<size_t>(iy) * nx + ix] = c;
-                        if (c > best) {
-                            best = c;
-                            bx = ix;
-                            by = iy;
-                        }
-                    }
                 }
             }
         }
@@ -365,7 +383,8 @@ private:
 
         for (int j : kTargetJoints) {
             const float conf = lm_norm_xyc[j][2];
-            if (conf < 0.30f) continue;
+            // Written so NaN confidence / coordinates are skipped (NaN fails every comparison).
+            if (!(conf >= 0.30f) || !std::isfinite(lm_norm_xyc[j][0]) || !std::isfinite(lm_norm_xyc[j][1])) continue;
 
             const double u_p_f = static_cast<double>(lm_norm_xyc[j][0]) * static_cast<double>(width);
             const double v_p_f = static_cast<double>(lm_norm_xyc[j][1]) * static_cast<double>(height);
@@ -391,39 +410,58 @@ private:
                 }
             }
 
-            // Right eye is primary -> match in Left eye at u_left = u_right + disp (disp >= 0), v_left = v_right + v_off
+            // "right" band is primary. Geometric-left primary (default) -> match in the "left" band at
+            // u_left = u_right - disp (disp >= 0); otherwise at u_left = u_right + disp. v_left = v_right + v_off.
             const int v_center = v_p + v_off_int;
             double best_ncc = -2.0, best_u = 0.0, best_v = 0.0;
             bool on_edge = false;
             bool found = false;
 
             const DispPrior& pr = priors_[j];
-            if (pr.valid && timestamp_s >= pr.ts_s && (timestamp_s - pr.ts_s) <= kNarrowPriorMaxAgeS) {
+            const bool prior_fresh =
+                pr.valid && timestamp_s >= pr.ts_s && (timestamp_s - pr.ts_s) <= kNarrowPriorMaxAgeS;
+            if (prior_fresh) {
                 const double dt_p = timestamp_s - pr.ts_s;
                 const double pred_d = pr.disp_px + std::clamp(pr.vel_px_s * dt_p, -40.0, 40.0);
                 const int d_lo = (std::max)(0, static_cast<int>(pred_d) - kNarrowSearchHalfPx);
                 const int d_hi = (std::min)(max_d, static_cast<int>(pred_d) + kNarrowSearchHalfPx + 1);
                 if (d_hi - d_lo >= 4 && d_hi - d_lo < max_d) {
+                    const int nu0 = primary_is_geometric_left_ ? (u_p - d_hi) : (u_p + d_lo);
+                    const int nu1 = primary_is_geometric_left_ ? (u_p - d_lo) : (u_p + d_hi);
                     if (search_band_zncc(
                             left_plane, stride, width, height,
-                            u_p + d_lo, u_p + d_hi, v_center - kVertTol, v_center + kVertTol,
+                            nu0, nu1, v_center - kVertTol, v_center + kVertTol,
                             half_sz, tpl_zm, p_norm, best_ncc, best_u, best_v, on_edge) &&
                         best_ncc >= kNarrowAcceptNcc && !on_edge) {
                         found = true;
                     }
                 }
+                if (found) ++narrow_hits_;
+                else ++narrow_misses_;
             }
 
             if (!found) {
+                const int fu0 = primary_is_geometric_left_ ? (u_p - max_d) : u_p;
+                const int fu1 = primary_is_geometric_left_ ? u_p : (u_p + max_d);
                 if (!search_band_zncc(
                         left_plane, stride, width, height,
-                        u_p, u_p + max_d, v_center - kVertTol, v_center + kVertTol,
+                        fu0, fu1, v_center - kVertTol, v_center + kVertTol,
                         half_sz, tpl_zm, p_norm, best_ncc, best_u, best_v, on_edge)) {
+                    continue;
+                }
+                // Band cut by the frame edge: a peak on the cut is a false lock (the true match is outside
+                // the image), so this joint gets no stereo. The disp ~ 0 end is rejected by triangulate_point.
+                const bool band_clamped = (fu0 < half_sz) || (fu1 > static_cast<int>(width) - 1 - half_sz);
+                if (on_edge && band_clamped) {
                     continue;
                 }
             }
 
-            const double disp = best_u - u_p_f;
+            // Template, reverse check and vertical residual are all centred on the integer pixel (u_p, v_p):
+            // measure against it, not against the float landmark, to avoid a +-0.5 px sawtooth bias.
+            const double u_p_d = static_cast<double>(u_p);
+            const double v_p_d = static_cast<double>(v_p);
+            const double disp = primary_is_geometric_left_ ? (u_p_d - best_u) : (best_u - u_p_d);
             if (best_ncc < 0.50) {
                 bool prior_ok = false;
                 if (is_arm && best_ncc >= 0.38 && pr.valid &&
@@ -449,7 +487,7 @@ private:
                             right_plane, stride, width, height,
                             u_p - rev_half, u_p + rev_half, v_p - 2, v_p + 2,
                             half_sz, rev_zm, r_norm, rev_ncc, rev_u, rev_v, rev_edge)) {
-                        if (rev_ncc < 0.45 || std::fabs(rev_u - u_p_f) > 3.5) {
+                        if (rev_ncc < 0.45 || std::fabs(rev_u - u_p_d) > 2.0) {
                             continue;
                         }
                     }
@@ -488,7 +526,7 @@ private:
             ++res.matched_count;
 
             if (best_ncc >= 0.65) {
-                vert_residuals.push_back(best_v - v_p_f);
+                vert_residuals.push_back(best_v - v_p_d);
             }
             if (j == lm::LEFT_SHOULDER || j == lm::RIGHT_SHOULDER ||
                 j == lm::LEFT_HIP || j == lm::RIGHT_HIP || j == lm::NOSE) {
@@ -518,8 +556,11 @@ private:
     }
 
     double baseline_m_ = kPs4StereoBaselineM;
+    bool   primary_is_geometric_left_ = true;
     double vertical_offset_px_ = 0.0;
     std::array<DispPrior, lm::COUNT> priors_{};
+    uint64_t narrow_hits_ = 0;
+    uint64_t narrow_misses_ = 0;
 };
 
 } // namespace skalitz

@@ -1,8 +1,9 @@
 /*
  * Skalitz C++20 Engine — Anatomical Hand Anchor & Arm Flexion Guard
  *
- * Direct C++20 port of `skalitz.kinematics.pose_filters.HandAnchorFilter` and
- * `UnifiedSkeletonEstimator._limit_arm` elbow/hand anatomical guards.
+ * Direct C++20 port of `skalitz.kinematics.pose_filters.HandAnchorFilter` (pre-filter hand anchoring).
+ * The elbow-flexion / shoulder / torso-volume limits (`UnifiedSkeletonEstimator._limit_arm`) run after the
+ * IMM filter, on hidden arms only, inside UnifiedSkeletonEstimatorCpp (see imm_kalman.hpp).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -19,7 +20,8 @@ namespace skalitz {
 class HandAnchorFilterCpp {
 public:
     static constexpr double kDefaultHandLengthM = 0.12;
-    static constexpr double kMinElbowCos        = -0.87; // ~150 deg max elbow flexion
+    static constexpr double kPinkyLengthM       = 0.11;  // wrist -> pinky tip nominal length
+    static constexpr double kThumbLengthM       = 0.075; // wrist -> thumb tip nominal length
 
     explicit HandAnchorFilterCpp(double hand_length_m = kDefaultHandLengthM)
         : hand_length_(hand_length_m) {}
@@ -32,9 +34,13 @@ public:
         const Joint3D& el,
         const Joint3D& wr,
         const Joint3D& hd,
-        double learned_hand_length = -1.0
+        double learned_hand_length = -1.0,
+        double nominal_length = -1.0
     ) const {
-        double eff_len = hand_length_;
+        // `nominal_length` (> 0) replaces the configured hand length for this joint only and keeps the default
+        // 0.40x/1.35x limits (= HandAnchorFilter(hand_length=nominal_length)). `learned_hand_length` is a length
+        // learned from the body and switches to the tighter learned-branch limits.
+        double eff_len = (nominal_length > 0.0) ? nominal_length : hand_length_;
         double min_len = (std::max)(0.04, eff_len * 0.40);
         double max_len = (std::max)(0.16, eff_len * 1.35);
         if (learned_hand_length >= 0.045 && learned_hand_length <= 0.16) {
@@ -100,40 +106,20 @@ public:
     }
 
     /*
-     * Applies anatomical hand anchor extrapolation & elbow-flexion guard across all
-     * 33 BlazePose metric world landmarks (index, pinky, thumb anchored to forearm).
+     * Applies the anatomical hand anchor across the 33 BlazePose metric world landmarks: the index tip is the
+     * primary hand joint, pinky and thumb use their own nominal lengths (default limits, not the learned branch).
+     * Runs before the IMM filter, like HandAnchorFilter in the Python pipeline.
      */
     void apply_blazepose_33(std::array<Joint3D, lm::COUNT>& joints) const {
-        struct ArmSpec { int sh; int el; int wr; int idx; int pinky; int thumb; };
+        struct ArmSpec { int el; int wr; int idx; int pinky; int thumb; };
         static constexpr ArmSpec kArms[2] = {
-            { lm::LEFT_SHOULDER,  lm::LEFT_ELBOW,  lm::LEFT_WRIST,  lm::LEFT_INDEX,  lm::LEFT_PINKY,  lm::LEFT_THUMB  },
-            { lm::RIGHT_SHOULDER, lm::RIGHT_ELBOW, lm::RIGHT_WRIST, lm::RIGHT_INDEX, lm::RIGHT_PINKY, lm::RIGHT_THUMB }
+            { lm::LEFT_ELBOW,  lm::LEFT_WRIST,  lm::LEFT_INDEX,  lm::LEFT_PINKY,  lm::LEFT_THUMB  },
+            { lm::RIGHT_ELBOW, lm::RIGHT_WRIST, lm::RIGHT_INDEX, lm::RIGHT_PINKY, lm::RIGHT_THUMB }
         };
-
         for (const auto& a : kArms) {
-            // Guard physically impossible >150 deg elbow hyper-flexion collapse
-            Vec3 upper = joints[a.el].pos - joints[a.sh].pos;
-            Vec3 lower = joints[a.wr].pos - joints[a.el].pos;
-            Vec3 u_up, u_lo;
-            if (try_unit(upper, u_up, 0.05) && try_unit(lower, u_lo, 0.05)) {
-                const double c = dot(u_up, u_lo);
-                if (c < kMinElbowCos) {
-                    // Gently open forearm back toward the ~150 deg anatomical limit
-                    const double lo_len = lower.norm();
-                    Vec3 perp = u_lo - u_up * c;
-                    Vec3 u_perp;
-                    if (try_unit(perp, u_perp, 1e-4)) {
-                        const double sin_lim = std::sqrt((std::max)(0.0, 1.0 - kMinElbowCos * kMinElbowCos));
-                        const Vec3 fixed_dir = u_up * kMinElbowCos + u_perp * sin_lim;
-                        joints[a.wr].pos = joints[a.el].pos + fixed_dir * lo_len;
-                    }
-                }
-            }
-
-            // Guard primary hand tip (index) + auxiliary fingers (pinky, thumb)
             joints[a.idx]   = guard_hand_triplet(joints[a.el], joints[a.wr], joints[a.idx]);
-            joints[a.pinky] = guard_hand_triplet(joints[a.el], joints[a.wr], joints[a.pinky], 0.11);
-            joints[a.thumb] = guard_hand_triplet(joints[a.el], joints[a.wr], joints[a.thumb], 0.075);
+            joints[a.pinky] = guard_hand_triplet(joints[a.el], joints[a.wr], joints[a.pinky], -1.0, kPinkyLengthM);
+            joints[a.thumb] = guard_hand_triplet(joints[a.el], joints[a.wr], joints[a.thumb], -1.0, kThumbLengthM);
         }
     }
 

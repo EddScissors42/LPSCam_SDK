@@ -8,21 +8,184 @@ and verifies exact agreement against:
 """
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import os
 from pathlib import Path
+import random
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SKALITZ_CPP_DIR = ROOT_DIR / "native" / "skalitz_cpp"
 LEGACY_SENSOR_DIR = ROOT_DIR.parent / "LegacyPSCam_Sensor"
+# Optional override of where skalitz_parity_cli.exe is built (keeps parallel runs out of build/native)
+PARITY_OUT_DIR_ENV = "LPSCAM_PARITY_OUT_DIR"
+
+
+def _parity_out_dir() -> Path:
+    override = os.environ.get(PARITY_OUT_DIR_ENV, "").strip()
+    return Path(override) if override else ROOT_DIR / "build" / "native"
+
+
+def _legacy_stereo_has_eye_order() -> bool:
+    """True when the Python reference stereo matcher maps PS4 eye labels (geometric_stereo_eye)."""
+    src = LEGACY_SENSOR_DIR / "skalitz" / "vision" / "stereo_matcher.py"
+    try:
+        return "def geometric_stereo_eye" in src.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+def _stereo_fixture_pair(width: int = 640, height: int = 400, true_disp: int = 20, v_off: int = 2):
+    """
+    numpy copy of parity_cli.cpp stereo_fixture (camera order): returns ("left" band, "right" band) mono
+    images where the "right" band is the geometric left camera (u_left = u_right - d, v_left = v_right + v_off).
+    """
+    import numpy as np
+
+    def tex(x: "np.ndarray", y: "np.ndarray") -> "np.ndarray":
+        mask = np.uint64(0xFFFFFFFF)
+        xu = x.astype(np.int64).astype(np.uint64) & mask
+        yu = y.astype(np.int64).astype(np.uint64) & mask
+        h = (xu * np.uint64(374761393) + yu * np.uint64(668265263)) & mask
+        h = ((h ^ (h >> np.uint64(13))) * np.uint64(1274126177)) & mask
+        wave = np.trunc(90.0 * np.sin(x * 0.23) * np.cos(y * 0.19)).astype(np.int64)
+        noise = ((h >> np.uint64(24)) & np.uint64(0x7F)).astype(np.int64)
+        return np.clip(110 + wave + (noise - 64), 10, 245).astype(np.uint8)
+
+    ys, xs = np.mgrid[0:height, 0:width]
+    right = tex(xs, ys)
+    sx = xs + true_disp
+    sy = ys - v_off
+    inside = (sx >= 0) & (sy >= 0) & (sx < width) & (sy < height)
+    left = np.full((height, width), 32, dtype=np.uint8)
+    left[inside] = tex(sx[inside], sy[inside])
+    return left, right
+
+
+def _run_cli_feed(exe: Path, flag: str, numbers) -> dict:
+    """Runs a `--feed-*` mode with the given numbers on stdin (repr() keeps every double exact)."""
+    text = " ".join(repr(float(v)) for v in numbers)
+    proc = subprocess.run([str(exe), flag], input=text, capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError(f"{flag} failed (rc={proc.returncode}): {proc.stderr}")
+    return json.loads(proc.stdout.strip())
+
+
+def _legacy_module(name: str):
+    """Imports a Python reference module from LegacyPSCam_Sensor, or returns None when it is not available."""
+    if not (LEGACY_SENSOR_DIR / "skalitz").is_dir():
+        return None
+    if str(LEGACY_SENSOR_DIR) not in sys.path:
+        sys.path.insert(0, str(LEGACY_SENSOR_DIR))
+    try:
+        return importlib.import_module(name)
+    except Exception:  # noqa: BLE001 - any import failure means "reference not available"
+        return None
+
+
+# Kinect v2 joint -> BlazePose landmark used by the C++ engine (None: derived midpoint / not a landmark)
+K2LM = {
+    3: 0, 4: 11, 5: 13, 6: 15, 7: 19, 8: 12, 9: 14, 10: 16, 11: 20,
+    12: 23, 13: 25, 14: 27, 15: 31, 16: 24, 17: 26, 18: 28, 19: 32,
+    21: 17, 22: 21, 23: 18, 24: 22,
+}
+
+
+def _mirror(v):
+    """C++ world landmarks (x image-right, +Y up) <-> Python Kinect frame: the same point mirrored on X."""
+    return (-v[0], v[1], v[2])
+
+
+def _kinect_from_lm33(pose33):
+    """Builds the 25-joint Kinect skeleton (Python reference input) from a 33-landmark C++ world pose."""
+    def mid(a, b):
+        return tuple(0.5 * (pose33[a][k] + pose33[b][k]) for k in range(3))
+
+    hip_c = mid(23, 24)
+    sh_c = mid(11, 12)
+    out = [None] * 25
+    for k, j in K2LM.items():
+        x, y, z = _mirror(pose33[j][:3])
+        out[k] = (x, y, z, pose33[j][3])
+    out[0] = (*_mirror(hip_c), min(pose33[23][3], pose33[24][3]))
+    out[20] = (*_mirror(sh_c), min(pose33[11][3], pose33[12][3]))
+    sm = tuple(0.5 * (hip_c[k] + sh_c[k]) for k in range(3))
+    out[1] = (*_mirror(sm), out[0][3])
+    out[2] = (*_mirror(tuple(0.7 * sh_c[k] + 0.3 * pose33[0][k] for k in range(3))), out[20][3])
+    return out
+
+
+def _base_pose33():
+    """Hip-centred C++ world pose (same as parity_cli.cpp fixture_pose::world_pose), conf 0.95."""
+    p = [[0.0, 0.62, -0.04, 0.95] for _ in range(33)]
+
+    def put(j, x, y, z):
+        p[j] = [x, y, z, 0.95]
+
+    put(0, 0.0, 0.65, -0.03)
+    put(11, 0.18, 0.50, 0.02); put(12, -0.18, 0.50, 0.02)
+    put(13, 0.25, 0.28, -0.15); put(14, -0.25, 0.28, -0.15)
+    put(15, 0.28, 0.05, -0.25); put(16, -0.28, 0.05, -0.25)
+    put(19, 0.29, -0.04, -0.28); put(20, -0.29, -0.04, -0.28)
+    put(17, 0.31, -0.02, -0.27); put(18, -0.31, -0.02, -0.27)
+    put(21, 0.26, -0.01, -0.29); put(22, -0.26, -0.01, -0.29)
+    put(23, 0.10, 0.0, 0.0); put(24, -0.10, 0.0, 0.0)
+    put(25, 0.10, -0.45, -0.06); put(26, -0.10, -0.45, -0.06)
+    put(27, 0.10, -0.88, 0.05); put(28, -0.10, -0.88, 0.05)
+    put(29, 0.10, -0.92, 0.09); put(30, -0.10, -0.92, 0.09)
+    put(31, 0.10, -0.93, -0.06); put(32, -0.10, -0.93, -0.06)
+    return p
+
+
+def _dancing_sequence(n: int, seed: int, jitter: float = 0.0):
+    """Deterministic 33-landmark dance: arms and legs swing, plus optional per-joint jitter."""
+    rng = random.Random(seed)
+    base = _base_pose33()
+    frames = []
+    for t in range(n):
+        pose = [list(j) for j in base]
+        a = 0.9 * math.sin(0.21 * t)
+        b = 0.7 * math.sin(0.17 * t + 1.0)
+        for side, sh, el, wr, hand in ((1.0, 11, 13, 15, (17, 19, 21)), (-1.0, 12, 14, 16, (18, 20, 22))):
+            ang = a if side > 0 else b
+            sx, sy, sz = pose[sh][:3]
+            ex, ey, ez = sx + side * 0.27 * math.sin(ang), sy - 0.27 * math.cos(ang), sz - 0.05 * math.sin(0.3 * t)
+            fore = ang + 0.6 * math.sin(0.13 * t + side)
+            wx, wy, wz = ex + side * 0.25 * math.sin(fore), ey - 0.25 * math.cos(fore), ez - 0.08 * math.cos(0.2 * t)
+            d = (wx - base[wr][0], wy - base[wr][1], wz - base[wr][2])
+            pose[el][:3] = [ex, ey, ez]
+            pose[wr][:3] = [wx, wy, wz]
+            for h in hand:
+                pose[h][:3] = [base[h][0] + d[0], base[h][1] + d[1], base[h][2] + d[2]]
+        for kn, ak, ft, hip, ph in ((25, 27, 31, 23, 0.0), (26, 28, 32, 24, 2.0)):
+            lift = 0.35 * max(0.0, math.sin(0.15 * t + ph))
+            hx, hy, hz = pose[hip][:3]
+            kx, ky, kz = hx, hy - 0.45 * math.cos(lift), hz - 0.45 * math.sin(lift)
+            pose[kn][:3] = [kx, ky, kz]
+            pose[ak][:3] = [kx, ky - 0.43, kz + 0.02]
+            pose[ft][:3] = [kx, ky - 0.48, kz - 0.09]
+        if jitter > 0.0:
+            for j in range(33):
+                for k in range(3):
+                    pose[j][k] += rng.uniform(-jitter, jitter) * (1.0 + 0.5 * (j % 3))
+        frames.append(pose)
+    return frames
+
+
+def _pose_numbers(pose33):
+    out = []
+    for j in pose33:
+        out.extend((j[0], j[1], j[2], j[3]))
+    return out
 
 
 def _build_parity_cli() -> Path:
-    out_dir = ROOT_DIR / "build" / "native"
+    out_dir = _parity_out_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
     exe = out_dir / "skalitz_parity_cli.exe"
     src = SKALITZ_CPP_DIR / "parity_cli.cpp"
@@ -143,8 +306,71 @@ class TestSkalitzCppParity(unittest.TestCase):
         # True disparity = 20.0 px -> Z = 1.63815 m; C++ ZNCC + parabolic fit must be within < 1 cm!
         self.assertAlmostEqual(cpp["torso_depth_m"], cpp["expected_depth_m"], delta=0.015)
         self.assertAlmostEqual(cpp["wrist_disp_px"], 20.0, delta=0.25)
+        # Camera eye order: the "right" band is the geometric left camera, so disparity is positive
+        self.assertGreater(cpp["wrist_disp_px"], 0.0)
         # Dynamic epipolar offset must move toward true +2.0 px offset
         self.assertGreater(cpp["vert_offset_px"], 0.3)
+        # Frames 2..4 have fresh disparity priors: every such joint must match inside the narrow band.
+        # A wrong-side band would silently fall back to the full band (same disparity), so check it here.
+        self.assertGreater(cpp["narrow_hits"], 0)
+        self.assertEqual(cpp["narrow_misses"], 0, msg=f"narrow band fell back to the full band: {cpp}")
+
+    def test_stereo_fractional_landmarks_have_no_rounding_bias(self):
+        cpp = _run_cli(self.cli, "--test-stereo")
+        # Landmarks between pixels (+0.37, +0.29 px): disparity is measured against the integer template
+        # centre, so it must stay at the true 20 px (the old float-landmark reference gave a 0.37 px bias).
+        self.assertTrue(cpp["frac_has_stereo"])
+        self.assertGreaterEqual(cpp["frac_matched_count"], 7)
+        self.assertTrue(cpp["frac_wrist_valid"])
+        self.assertLess(abs(cpp["frac_wrist_disp_px"] - 20.0), 0.1)
+        self.assertLess(cpp["frac_max_disp_err_px"], 0.1)
+        self.assertAlmostEqual(cpp["frac_torso_depth_m"], cpp["expected_depth_m"], delta=0.015)
+
+    def test_stereo_swapped_eye_order_is_not_triangulated(self):
+        cpp = _run_cli(self.cli, "--test-stereo-swapped")
+        # Old (swapped) geometry must not produce the true depth with the default eye order. The texture has
+        # a periodic term that can give false ZNCC peaks, so has_stereo alone is not required to be false.
+        self.assertTrue(
+            (not cpp["has_stereo"]) or abs(cpp["torso_depth_m"] - cpp["expected_depth_m"]) > 0.15,
+            msg=f"swapped pair triangulated to the true depth: {cpp}",
+        )
+        # With primary_is_geometric_left = false the same pair is the right geometry again
+        self.assertTrue(cpp["flipped_has_stereo"])
+        self.assertAlmostEqual(cpp["flipped_torso_depth_m"], cpp["expected_depth_m"], delta=0.015)
+
+    def test_stereo_cross_check_against_python_eye_order(self):
+        if not _legacy_stereo_has_eye_order():
+            self.skipTest("LegacyPSCam_Sensor stereo_matcher.py has no geometric_stereo_eye (eye-order fix not present)")
+        try:
+            import numpy as np  # noqa: F401
+            import cv2  # noqa: F401
+        except ImportError as exc:
+            self.skipTest(f"numpy/cv2 unavailable for the Python stereo reference: {exc}")
+        if str(LEGACY_SENSOR_DIR) not in sys.path:
+            sys.path.insert(0, str(LEGACY_SENSOR_DIR))
+        from skalitz.vision.stereo_matcher import StereoDepthEngine, geometric_stereo_eye
+
+        cpp = _run_cli(self.cli, "--test-stereo")
+        left_band, right_band = _stereo_fixture_pair()
+        h, w = right_band.shape
+        # Torso joints in Kinect v2 ids (Head, ShoulderLeft, ShoulderRight, HipLeft, HipRight), same pixels as the CLI
+        joints = {
+            3: (0.45 * w, 0.25 * h, 0.95),
+            4: (0.40 * w, 0.40 * h, 0.95),
+            8: (0.50 * w, 0.40 * h, 0.95),
+            12: (0.42 * w, 0.65 * h, 0.95),
+            16: (0.48 * w, 0.65 * h, 0.95),
+        }
+        eye = geometric_stereo_eye("right")
+        self.assertEqual(eye, "left")
+        # BlazePose ("right" band) is the geometric left camera -> it is rect_left for the Python engine
+        engine = StereoDepthEngine()
+        res = {}
+        for _ in range(4):
+            res = engine.triangulate_sparse_joints(right_band, left_band, joints, primary_eye=eye)
+        self.assertGreaterEqual(len(res), 3)
+        py_z = sorted(v[2] for v in res.values())[len(res) // 2]
+        self.assertAlmostEqual(py_z, cpp["torso_depth_m"], delta=0.02)
 
     def test_imm_kalman_jitter_outlier_and_fast_move(self):
         cpp = _run_cli(self.cli, "--test-imm")
@@ -154,6 +380,355 @@ class TestSkalitzCppParity(unittest.TestCase):
         self.assertLess(cpp["spike_jump"], 0.15)
         # Sustained 1.8 m/s punch must track accurately (< 0.07 m lag)
         self.assertLess(cpp["fast_final_err"], 0.07)
+
+    # ------------------------------------------------------------------------------------------------ F3: limb depth
+
+    def test_limb_depth_fusion_core_matches_python(self):
+        calibration = _legacy_module("skalitz.kinematics.calibration")
+        rng = random.Random(7)
+        frames = []
+        for t in range(60):
+            dt = (1.0 / 30.0, 1.0 / 60.0, 0.05)[t % 3]
+            ref = 2.0 + 0.05 * math.sin(0.2 * t)
+            has_ref = t not in (12, 13)
+            origin = 0.01 * math.sin(0.3 * t)
+            limbs = []
+            for i in range(4):
+                net = origin - 0.10 - 0.04 * i + 0.03 * math.sin(0.4 * t + i)
+                valid = (t + i) % 5 != 0
+                z = ref - 0.18 + 0.03 * i + 0.02 * math.sin(1.1 * t + 2 * i) + rng.uniform(-0.01, 0.01)
+                if t == 30 and i == 1:
+                    z = ref + 0.70          # inside the gates but far from both sources: down-weighted
+                if t == 35 and i == 2:
+                    z = ref - 1.20          # outside the relative gate: ignored
+                if t == 40 and i == 3:
+                    z = 5.0                 # beyond 4.5 m: ignored
+                conf = 0.55 + 0.4 * abs(math.cos(0.7 * t + i))
+                limbs.append((net, valid, z, conf))
+            frames.append((dt, ref, has_ref, origin, 0.9, limbs))
+        nums = [len(frames)]
+        for dt, ref, has_ref, origin, gain, limbs in frames:
+            nums += [dt, ref, 1.0 if has_ref else 0.0, origin, gain]
+            for net, valid, z, conf in limbs:
+                nums += [net, 1.0 if valid else 0.0, z, conf]
+        cpp = _run_cli_feed(self.cli, "--feed-limb-fusion", nums)["frames"]
+        self.assertEqual(len(cpp), len(frames))
+        # Standalone invariants: the variance never exceeds the prior, sigma only on frames with a reading
+        for t, fr in enumerate(cpp):
+            for i in range(4):
+                self.assertLessEqual(fr["var"][i], 0.12 ** 2 + 1e-12)
+                if not frames[t][2]:
+                    self.assertEqual(fr["sigma"][i], -1.0)
+        if calibration is None:
+            self.skipTest("LegacyPSCam_Sensor skalitz.kinematics.calibration not importable")
+        calib = calibration.SkeletonCalibrator()
+        joint_ids = (5, 6, 9, 10)
+        for t, (dt, ref, has_ref, origin, gain, limbs) in enumerate(frames):
+            joints = [[0.0, 0.0, 0.0, 0.9] for _ in range(25)]
+            depths = {}
+            for i, (net, valid, z, conf) in enumerate(limbs):
+                joints[joint_ids[i]][2] = net
+                if valid:
+                    depths[joint_ids[i]] = (0.0, 0.0, z, conf)
+            calib._fuse_limb_depth(joints, depths, ref if has_ref else None, origin, gain, dt)
+            for i, j in enumerate(joint_ids):
+                self.assertAlmostEqual(cpp[t]["bias"][i], calib._stereo_limb_corr[j], places=9, msg=f"bias t={t} j={j}")
+                self.assertAlmostEqual(cpp[t]["var"][i], calib._limb_bias_var[j], places=11, msg=f"var t={t} j={j}")
+                self.assertAlmostEqual(cpp[t]["sigma"][i], calib.limb_depth_sigma.get(j, -1.0), places=9, msg=f"sigma t={t} j={j}")
+
+    def test_pipeline_stereo_is_arm_only_and_root_holds_across_dropout(self):
+        cpp = _run_cli(self.cli, "--test-pipeline-stereo-arm")
+        self.assertTrue(cpp["finite"])
+        self.assertEqual(cpp["stereo_source"], cpp["stereo_const"])
+        self.assertAlmostEqual(cpp["depth_m"], cpp["expected_depth_m"], delta=0.015)
+        # The fixture is a flat textured plane: stereo puts both wrists at the torso depth (network said -0.25 m)
+        self.assertLess(abs(cpp["rw_z"]), 0.03)
+        self.assertLess(abs(cpp["lw_z"]), 0.03)
+        # The hand carries its wrist's bias (network -0.28 m + ~0.24 m)
+        self.assertLess(abs(cpp["ri_z"] - (-0.28 + 0.24)), 0.03)
+        # Left elbow had no stereo reading: it keeps the network depth (no mixed-origin forearm substitution)
+        self.assertAlmostEqual(cpp["le_z"], -0.15, delta=0.01)
+        # Head, hips and legs keep the network Z (old code replaced them with stereo z - torso median)
+        self.assertAlmostEqual(cpp["nose_z"], -0.03, delta=0.01)
+        self.assertAlmostEqual(cpp["lh_z"], 0.0, delta=0.01)
+        self.assertAlmostEqual(cpp["lk_z"], -0.06, delta=0.01)
+        self.assertAlmostEqual(cpp["rk_z"], -0.06, delta=0.01)
+        self.assertAlmostEqual(cpp["la_z"], 0.05, delta=0.01)
+        # The bias filter moves the wrist smoothly (no per-frame stereo jumps into the IMM)
+        self.assertLess(cpp["max_rw_step"], 0.05)
+        # F5: 0.2 s without stereo (monocular says 3.0 m / 0.40 / 0.30): the held stereo-minus-mono offset keeps
+        # the published root where stereo had it
+        self.assertEqual(cpp["dropout_source"], cpp["mono_const"])
+        self.assertLess(cpp["max_depth_dev"], 0.03)
+        self.assertLess(cpp["max_cx_dev"], 0.03)
+        self.assertLess(cpp["max_cy_dev"], 0.03)
+
+    # ------------------------------------------------------------------------------------------------ F9: energy dt
+
+    def test_energy_meter_dt_gating_matches_python(self):
+        energy_meter = _legacy_module("skalitz.kinematics.energy_meter")
+        seq = _dancing_sequence(48, seed=3)
+        dts = []
+        for t in range(len(seq)):
+            dt = 1.0 / 30.0
+            if t == 10:
+                dt = 0.005          # bunched frame: not measured
+            elif t == 20:
+                dt = 0.25           # stall: decays instead of a clamped-dt omega spike
+            elif t == 21:
+                dt = 0.21
+            dts.append(dt)
+        seq[30][15][3] = 0.10       # left wrist missing for one frame -> EL articulation reads 0
+        nums = [len(seq)]
+        for dt, pose in zip(dts, seq, strict=True):
+            nums += [dt] + _pose_numbers(pose)
+        cpp = _run_cli_feed(self.cli, "--feed-energy", nums)["frames"]
+        # Standalone invariants
+        self.assertEqual(cpp[10]["energy_factor"], cpp[9]["energy_factor"])
+        self.assertLess(cpp[20]["energy_factor"], cpp[19]["energy_factor"])
+        self.assertLess(cpp[21]["energy_factor"], cpp[20]["energy_factor"])
+        self.assertLess(cpp[30]["rad_s"][1], cpp[29]["rad_s"][1])
+        if energy_meter is None:
+            self.skipTest("LegacyPSCam_Sensor skalitz.kinematics.energy_meter not importable")
+        meter = energy_meter.ArticulationEnergyMeter()
+        now = 100.0
+        for t, (dt, pose) in enumerate(zip(dts, seq, strict=True)):
+            now += dt
+            snap = meter.update(_kinect_from_lm33(pose), now=now, dt=dt)
+            self.assertAlmostEqual(cpp[t]["energy_factor"], snap.energy_factor, places=8, msg=f"t={t}")
+            for k in range(8):
+                self.assertAlmostEqual(cpp[t]["rad_s"][k], snap.per_joint_rad_s[k], places=7, msg=f"t={t} k={k}")
+
+    # ------------------------------------------------------------------------------------------------ F6: scaler
+
+    def test_limb_energy_scaler_matches_python(self):
+        energy_scale = _legacy_module("skalitz.kinematics.energy_scale")
+        seq = _dancing_sequence(36, seed=5)
+        dt = 1.0 / 30.0
+        nums = [len(seq), 0.5, 0.8, 0.02]
+        for pose in seq:
+            nums += [dt] + _pose_numbers(pose)
+        cpp = _run_cli_feed(self.cli, "--feed-limb-scaler", nums)["frames"]
+        # Bone lengths are preserved, including the new wrist -> index bone
+        last_in, last_out = seq[-1], cpp[-1]
+        for a, b in ((11, 13), (13, 15), (15, 19), (23, 25), (25, 27), (27, 31)):
+            l_in = math.dist(last_in[a][:3], last_in[b][:3])
+            l_out = math.dist(last_out[a], last_out[b])
+            self.assertAlmostEqual(l_in, l_out, places=9)
+        # Identity at scale 1.0
+        ident = _run_cli_feed(self.cli, "--feed-limb-scaler", [2, 1.0, 1.0, 0.0, dt] + _pose_numbers(seq[0]) +
+                              [dt] + _pose_numbers(seq[1]))["frames"]
+        for j in range(33):
+            for k in range(3):
+                self.assertAlmostEqual(ident[1][j][k], seq[1][j][k], places=12)
+        if energy_scale is None:
+            self.skipTest("LegacyPSCam_Sensor skalitz.kinematics.energy_scale not importable")
+        scaler = energy_scale.LimbEnergyScaler()
+        for t, pose in enumerate(seq):
+            py = scaler.apply(_kinect_from_lm33(pose), dt, 0.5, z_scale=0.8, deadzone_rad=0.02)
+            for k_id, lm_id in K2LM.items():
+                want = _mirror(py[k_id][:3])
+                for k in range(3):
+                    self.assertAlmostEqual(cpp[t][lm_id][k], want[k], places=9, msg=f"t={t} kinect {k_id} -> lm {lm_id}")
+
+    # ------------------------------------------------------------------------------------------------ F11: noise
+
+    def test_estimator_noise_statistic_matches_python(self):
+        skeleton_estimator = _legacy_module("skalitz.kinematics.skeleton_estimator")
+        seq = _dancing_sequence(40, seed=11, jitter=0.006)
+        dt = 1.0 / 60.0
+        nums = [len(seq)]
+        for pose in seq:
+            nums += [dt] + _pose_numbers(pose)
+        cpp = _run_cli_feed(self.cli, "--feed-noise", nums)["frames"]
+        self.assertGreater(cpp[-1][0], 1.0)   # the 6-15 mm jitter is above NOISE_REFERENCE
+        if skeleton_estimator is None:
+            self.skipTest("LegacyPSCam_Sensor skalitz.kinematics.skeleton_estimator not importable")
+        import numpy as np
+
+        est = skeleton_estimator.UnifiedSkeletonEstimator()
+        measured = skeleton_estimator._MEASURED
+        # Python `_start` (frame 0) does not feed the noise window; neither does the C++ init frame
+        for t, pose in enumerate(seq):
+            if t > 0:
+                k25 = _kinect_from_lm33(pose)
+                z = np.array([k25[i][:3] for i in measured], dtype=np.float64)
+                est._observe_noise(z, dt)
+            self.assertAlmostEqual(cpp[t][0], est.noise_scale, places=9, msg=f"noise_scale t={t}")
+            self.assertAlmostEqual(cpp[t][1], float(est.z_noise_scale[measured.index(10)]), places=9, msg=f"z_noise t={t}")
+
+    # ------------------------------------------------------------------------------------------------ F4: arm limit
+
+    def test_hidden_arm_limit_and_torso_frame_match_python(self):
+        skeleton_estimator = _legacy_module("skalitz.kinematics.skeleton_estimator")
+        if skeleton_estimator is None:
+            self.skipTest("LegacyPSCam_Sensor skalitz.kinematics.skeleton_estimator not importable")
+        rng = random.Random(19)
+
+        def unit(v):
+            n = math.sqrt(sum(c * c for c in v))
+            return tuple(c / n for c in v)
+
+        def cross(a, b):
+            return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+        cases = []
+        for k in range(40):
+            yaw = rng.uniform(-0.8, 0.8)
+            up = unit((rng.uniform(-0.1, 0.1), 1.0, rng.uniform(-0.1, 0.1)))
+            right = unit((math.cos(yaw), 0.0, math.sin(yaw)))
+            right = unit(tuple(right[i] - sum(right[j] * up[j] for j in range(3)) * up[i] for i in range(3)))
+            back = cross(right, up)
+            s = (0.18, 1.4, 2.0)
+            c = (0.0, 1.42, 2.0)
+            el = tuple(s[i] + rng.uniform(-0.3, 0.3) for i in range(3))
+            if k % 4 == 0:     # hyper-flexed: wrist back near the shoulder
+                wr = tuple(s[i] + 0.15 * (el[i] - s[i]) + rng.uniform(-0.03, 0.03) for i in range(3))
+            elif k % 4 == 1:   # wrist inside the torso volume
+                wr = (c[0] + rng.uniform(-0.1, 0.1), c[1] - rng.uniform(0.1, 0.4), c[2] + rng.uniform(-0.05, 0.05))
+            else:
+                wr = tuple(el[i] + rng.uniform(-0.3, 0.3) for i in range(3))
+            hd = tuple(wr[i] + rng.uniform(-0.1, 0.1) for i in range(3))
+            h = (0.0, 1.0, 0.5, 0.25)[k % 4] if k % 5 else 1.0
+            cases.append((right, up, back, s, c, el, wr, hd, h))
+        nums = [len(cases)]
+        for case in cases:
+            for v in case[:8]:
+                nums += list(v)
+            nums.append(case[8])
+        cpp = _run_cli_feed(self.cli, "--feed-arm-limit", nums)["cases"]
+        est = skeleton_estimator.UnifiedSkeletonEstimator()
+        for k, (right, up, back, s, c, el, wr, hd, h) in enumerate(cases):
+            est._torso_u_right, est._torso_u_up, est._torso_u_back = right, up, back
+            p = [[0.0, 0.0, 0.0] for _ in range(25)]
+            p[2], p[4], p[5], p[6], p[7] = list(c), list(s), list(el), list(wr), list(hd)
+            hidden = [0.0] * 25
+            hidden[5] = h
+            est._limit_arm(p, 4, 5, 6, 7, "left", hidden)
+            for n, j in enumerate((5, 6, 7)):
+                for i in range(3):
+                    self.assertAlmostEqual(cpp[k][n][i], p[j][i], places=9, msg=f"case {k} joint {j}")
+
+        # Torso frame tracker: C++ (mirrored world) vs Python `_update_torso_frame` (Kinect frame)
+        seq = _dancing_sequence(30, seed=23, jitter=0.01)
+        dts = [(1.0 / 30.0, 1.0 / 60.0, 0.08)[t % 3] for t in range(len(seq))]
+        seq[12][11][3] = 0.2   # shoulder confidence too low for the right axis: the frame is kept
+        for j in (11, 12, 23, 24):
+            seq[0][j][3] = 0.95
+        nums = [len(seq)]
+        for dt, pose in zip(dts, seq, strict=True):
+            hip_c = [0.5 * (pose[23][i] + pose[24][i]) for i in range(3)]
+            sh_c = [0.5 * (pose[11][i] + pose[12][i]) for i in range(3)]
+            nums += [dt] + hip_c + sh_c + pose[11][:3] + pose[12][:3] + [pose[11][3], pose[12][3]]
+        cpp_tf = _run_cli_feed(self.cli, "--feed-torso-frame", nums)["frames"]
+        est = skeleton_estimator.UnifiedSkeletonEstimator()
+        for t, (dt, pose) in enumerate(zip(dts, seq, strict=True)):
+            est._update_torso_frame(_kinect_from_lm33(pose), dt)
+            for n, axis in enumerate((est._torso_u_right, est._torso_u_up, est._torso_u_back)):
+                want = _mirror(axis)
+                for i in range(3):
+                    self.assertAlmostEqual(cpp_tf[t][n][i], want[i], places=9, msg=f"torso frame t={t} axis {n}")
+
+    def test_arm_limit_runs_after_filter_on_hidden_arms_only(self):
+        cpp = _run_cli(self.cli, "--test-arm-limit-visibility")
+        self.assertLess(cpp["input_cos"], -0.87)
+        # A clearly seen arm is left alone (old code pushed every hyper-flexed wrist, visible or not)
+        self.assertAlmostEqual(cpp["visible_cos"], cpp["input_cos"], delta=1e-3)
+        # A hidden arm is opened to the ~150 deg limit and the hand moves with the wrist
+        self.assertGreaterEqual(cpp["hidden_cos"], -0.8705)
+        self.assertLess(cpp["hidden_hand_offset_err"], 1e-3)
+
+    # ------------------------------------------------------------------------------------------------ F7: identity
+
+    def test_identity_gate_rejects_other_shirt_and_pipeline_coasts(self):
+        cpp = _run_cli(self.cli, "--test-identity-texture")
+        self.assertLess(cpp["sim_ab"], 0.5)
+        self.assertGreater(cpp["sim_aa"], 0.95)
+        self.assertFalse(cpp["jump_b"], msg="a far jump in a different shirt must be rejected")
+        self.assertTrue(cpp["jump_a"], msg="a far jump in the same shirt is still the dancer")
+        self.assertTrue(cpp["near_b"], msg="a different shirt without a jump is accepted (Python behaviour)")
+        # Through the pipeline the impostor frame is coasted over: still tracked, still where the dancer was
+        self.assertTrue(cpp["impostor_tracked"])
+        self.assertAlmostEqual(cpp["impostor_out_x"], 0.30, delta=0.03)
+        self.assertEqual(cpp["rejected_streak"], 1)
+
+    def test_identity_gate_spatial_logic_matches_python(self):
+        person_lock = _legacy_module("skalitz.vision.person_lock")
+        frames = []
+
+        def body(cx, cy=0.4375, half_w=0.0625, dt=1.0 / 60.0, vis=0.9375):
+            frames.append((dt, [(cx + half_w, cy - 0.125, vis), (cx - half_w, cy - 0.125, vis),
+                                (cx + half_w * 0.5, cy + 0.125, vis), (cx - half_w * 0.5, cy + 0.125, vis)]))
+
+        for _ in range(5):
+            body(0.296875)
+        body(0.3125)
+        body(0.75)                      # far jump, no colour evidence -> accepted (< 1.85 x max_jump)
+        body(0.296875)
+        for _ in range(20):
+            body(0.921875)              # implausible jump: rejected until the lock releases after 18
+        body(0.296875)
+        body(0.640625, half_w=0.1875)   # jump with 3x shoulder width -> scale impostor
+        body(0.640625, half_w=0.1875, dt=0.0625)
+        body(0.296875, cy=0.6875)       # crouch onto the floor: floor armour
+        body(0.703125, cy=0.6875)
+        body(0.296875, vis=0.125)       # no visible shoulders: accepted without features
+        nums = [len(frames)]
+        for dt, pts in frames:
+            nums.append(dt)
+            for x, y, v in pts:
+                nums += [x, y, v]
+        cpp = _run_cli_feed(self.cli, "--feed-identity", nums)["accept"]
+        self.assertEqual(len(cpp), len(frames))
+        self.assertTrue(cpp[0])
+        self.assertFalse(cpp[8])
+        if person_lock is None:
+            self.skipTest("LegacyPSCam_Sensor skalitz.vision.person_lock not importable")
+        lock = person_lock.DancerIdentityLock(cfg={})
+        for t, (dt, pts) in enumerate(frames):
+            lms = [SimpleNamespace(x=0.5, y=0.5, visibility=0.0) for _ in range(33)]
+            for idx, (x, y, v) in zip((11, 12, 23, 24), pts, strict=True):
+                lms[idx] = SimpleNamespace(x=x, y=y, visibility=v)
+            self.assertEqual(cpp[t], lock.validate_candidate(None, lms, dt=dt), msg=f"frame {t}")
+
+    # ------------------------------------------------------------------------------------------------ F8, F12, F13, F10
+
+    def test_hidden_limbs_are_carried_with_torso_rotation(self):
+        cpp = _run_cli(self.cli, "--test-turn-carry")
+        # 0.4 s turn at 3 rad/s with the right arm hidden: the rotation term keeps the arm much closer
+        self.assertLess(cpp["err_turn"], 0.8 * cpp["err_linear"])
+
+    def test_estimator_survives_non_finite_landmarks(self):
+        cpp = _run_cli(self.cli, "--test-nan")
+        self.assertTrue(cpp["all_finite"])
+        self.assertTrue(cpp["first_frame_nan_finite"])
+        self.assertLess(cpp["wrist_err"], 0.05)
+        self.assertLess(cpp["knee_err"], 0.05)
+
+    def test_2d_smoother_is_dt_invariant_and_isotropic(self):
+        cpp = _run_cli(self.cli, "--test-2d-smoother")
+        # Hidden coast: the same remaining gap after 0.5 s at 30 and at 60 FPS
+        self.assertAlmostEqual(cpp["coast_left_30"], cpp["coast_left_60"], delta=1e-4)
+        # Deadzone in pixels: a 2 px step right and a 2 px step down are treated alike at 1280x800
+        self.assertGreater(cpp["moved_x_px"], 0.0)
+        self.assertAlmostEqual(cpp["moved_y_px"] / cpp["moved_x_px"], 1.0, delta=0.05)
+
+    def test_derived_hand_and_heel_follow_their_parent(self):
+        cpp = _run_cli(self.cli, "--test-derived")
+        self.assertLess(cpp["max_pinky_offset_err"], 0.006)
+        self.assertLess(cpp["max_heel_offset_err"], 0.006)
+        # 5 cm pinky with its own nominal length (0.11 m) keeps the default 0.40x limit (learned branch: 7.5 cm)
+        self.assertAlmostEqual(cpp["pinky_short"][0], 0.35, places=4)
+        pose_filters = _legacy_module("skalitz.kinematics.pose_filters")
+        if pose_filters is None:
+            self.skipTest("LegacyPSCam_Sensor skalitz.kinematics.pose_filters not importable")
+        py = pose_filters.HandAnchorFilter(hand_length=0.11)
+        base = [(0.0, 0.0, 0.0, 0.95)] * 25
+        base[6] = (0.30, 0.0, 0.0, 0.95)
+        base[7] = (0.35, 0.0, 0.0, 0.95)
+        res = py.apply(base)[7]
+        for axis in range(4):
+            self.assertAlmostEqual(cpp["pinky_short"][axis], res[axis], places=4)
 
     def test_inertial_coasting_and_silhouette_mask_refinement(self):
         cpp = _run_cli(self.cli, "--test-coasting")
