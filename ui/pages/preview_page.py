@@ -81,7 +81,6 @@ class PreviewPage(QWidget):
         on_preset_changed: Optional[Callable[[int, int, int], None]] = None,
         on_eye_changed: Optional[Callable[[str], None]] = None,
         on_led_toggled: Optional[Callable[[bool], None]] = None,
-        on_open_driver_page: Optional[Callable[[], None]] = None,
     ):
         super().__init__(parent)
         self.font_title = font_title
@@ -92,7 +91,6 @@ class PreviewPage(QWidget):
         self._on_preset_changed = on_preset_changed
         self._on_eye_changed = on_eye_changed
         self._on_led_toggled = on_led_toggled
-        self._on_open_driver_page = on_open_driver_page
 
         self._streaming = False
         self._starting = False
@@ -130,15 +128,6 @@ class PreviewPage(QWidget):
             self.btn_retry.clicked.connect(self._on_retry_preview)
         self.btn_retry.setVisible(False)
         hdr.addWidget(self.btn_retry, alignment=Qt.AlignmentFlag.AlignVCenter)
-
-        self.btn_go_driver = QPushButton("Install Driver", self)
-        self.btn_go_driver.setProperty("class", "btn_cta")
-        self.btn_go_driver.setFixedHeight(32)
-        self.btn_go_driver.setCursor(Qt.CursorShape.PointingHandCursor)
-        if self._on_open_driver_page is not None:
-            self.btn_go_driver.clicked.connect(self._on_open_driver_page)
-        self.btn_go_driver.setVisible(False)
-        hdr.addWidget(self.btn_go_driver, alignment=Qt.AlignmentFlag.AlignVCenter)
 
         self.pill_stream = StatusPill("Waiting", "neutral", self.font_heading, self)
         self._theme_widgets.append(self.pill_stream)
@@ -267,7 +256,6 @@ class PreviewPage(QWidget):
         self._error_text = ""
         self.chk_led.setEnabled(False)
         self.btn_retry.setVisible(False)
-        self.btn_go_driver.setVisible(False)
         self.pill_stream.set_tone("warn", "Connecting...")
         self.canvas.clear_frame("Opening Camera...", message)
 
@@ -279,11 +267,9 @@ class PreviewPage(QWidget):
         if self._streaming:
             self.pill_stream.set_tone("ok", status_text or "Live")
             self.btn_retry.setVisible(False)
-            self.btn_go_driver.setVisible(False)
         elif self._error_text:
             self.pill_stream.set_tone("err", status_text or "Unavailable")
             self.btn_retry.setVisible(True)
-            self.btn_go_driver.setVisible(False)
             self.canvas.clear_frame("Could Not Start Preview", self._error_text)
         else:
             self.pill_stream.set_tone("neutral", status_text or "Waiting")
@@ -294,16 +280,14 @@ class PreviewPage(QWidget):
             return
         if self._error_text:
             self.btn_retry.setVisible(True)
-            self.btn_go_driver.setVisible(False)
             return
 
         self.btn_retry.setVisible(False)
-        self.btn_go_driver.setVisible(self._hw_state == "DRIVER_MISSING")
         if self._hw_state == "DRIVER_MISSING":
             self.pill_stream.set_tone("warn", "Driver Needed")
             self.canvas.clear_frame(
-                "Driver Not Installed",
-                "Install the PlayStation 4 Camera driver first so Windows can open your camera.",
+                "Camera Driver Missing",
+                "Run LPSCam SDK Setup again to install the PlayStation 4 Camera driver.",
             )
         elif self._hw_state == "DISCONNECTED":
             self.pill_stream.set_tone("neutral", "Disconnected")

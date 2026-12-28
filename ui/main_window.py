@@ -3,17 +3,18 @@ Main PlayStation-Themed Qt 6 Window for LPSCam Camera Viewer (LPSCam SDK).
 Features:
 - Tab 0: Camera Preview (instant 60 FPS video, 0% AI/ONNX)
 - Tab 1: Body Tracking (on-demand ONNX Runtime skeleton & silhouette via LPSCamService)
-- Tab 2: Camera Driver (status, 1-click Install/Repair, clean Uninstall)
+- Settings popover ("..." next to the version label): read-only PlayStation 4 Camera driver status.
+  Driver install / repair / removal happen only in LPSCam SDK Setup (the installer).
 - Crisp PlayStation Light Mode with subtitle "for PlayStation©Camera"
 """
 from __future__ import annotations
 
-from pathlib import Path
+import queue
 import threading
 import time
 from typing import Callable, Optional
 
-from PySide6.QtCore import QTimer, Signal, Slot
+from PySide6.QtCore import QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,7 +23,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
-    QMessageBox,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -30,22 +31,21 @@ from PySide6.QtWidgets import (
 from assets import ICON_APP_ICO_PATH, ICON_ARROW_DOWN_PATH, ICON_PSCAMERA_PATH
 from lpscam_sdk import (
     PS4DriverInstaller,
-    PS4FirmwareManager,
     PS4UsbDevice,
     create_camera_backend,
-    open_in_shell,
 )
 from ui.icons import (
     generate_body_icons_pil,
-    generate_driver_icons_pil,
+    generate_more_icon_pil,
     generate_pscam_icons_pil,
     generate_reload_icon_pil,
     generate_status_icons_pil,
     get_dropdown_arrow_url,
 )
-from ui.pages import BodyPage, DriverPage, PreviewPage
+from ui.pages import BodyPage, PreviewPage
 from ui.pages.body_page import render_body_canvas
 from ui.pages.preview_page import transform_preview_frame
+from ui.settings_popover import SettingsPopover
 from ui.styles import build_main_stylesheet
 from ui.theme import (
     FONT_BODY,
@@ -63,18 +63,16 @@ from version import VERSION_STRING, WINDOW_TITLE
 _PAGE_INDEX = {
     "preview": 0,
     "body": 1,
-    "driver": 2,
 }
 
 
 class LPSCamSDKWindow(QMainWindow):
-    """Primary window for LPSCam Camera Viewer (Camera Preview + Body Tracking + Camera Driver)."""
+    """Primary window for LPSCam Camera Viewer (Camera Preview + Body Tracking components)."""
 
     status_ready_signal = Signal(dict, dict)
-    driver_progress_signal = Signal(int, str)
-    driver_action_done_signal = Signal(str, bool, str)
-    preview_start_done_signal = Signal(int, bool, str)
-    body_start_done_signal = Signal(int, bool, str)
+    # (generation, ok, error, backend): the backend object is handed to the UI thread, which owns self._backend
+    preview_start_done_signal = Signal(int, bool, str, object)
+    body_start_done_signal = Signal(int, bool, str, object)
 
     def __init__(
         self,
@@ -113,6 +111,8 @@ class LPSCamSDKWindow(QMainWindow):
         self._backend: Optional[object] = None
         self._preview_worker: Optional[threading.Thread] = None
         self._body_worker: Optional[threading.Thread] = None
+        # FIFO queue for blocking LPSCam_EnableBodyTracking pipe calls (never run on the Qt UI thread)
+        self._body_cmd_queue: "queue.Queue[Optional[Callable[[], None]]]" = queue.Queue()
         self._last_body_frame: Optional[dict] = None
         self._last_body_mask = None
         self._body_canvas_dirty = False
@@ -153,16 +153,14 @@ class LPSCamSDKWindow(QMainWindow):
     def _load_pixmaps(self) -> None:
         p_cam_a, p_cam_i = generate_pscam_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
         p_body_a, p_body_i = generate_body_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
-        p_drv_a, p_drv_i = generate_driver_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
         p_err, p_ok, p_warn = generate_status_icons_pil(size=(38, 38), scale=4, dark_mode=False)
         p_rel_a, p_rel_d = generate_reload_icon_pil(size=(15, 15), scale=4, dark_mode=False)
+        p_more_n, p_more_h = generate_more_icon_pil(size=(18, 18), scale=4, dark_mode=False)
 
         self.pix_cam_act = pil_to_qpixmap(p_cam_a, dpr=4.0)
         self.pix_cam_inact = pil_to_qpixmap(p_cam_i, dpr=4.0)
         self.pix_body_act = pil_to_qpixmap(p_body_a, dpr=4.0)
         self.pix_body_inact = pil_to_qpixmap(p_body_i, dpr=4.0)
-        self.pix_driver_act = pil_to_qpixmap(p_drv_a, dpr=4.0)
-        self.pix_driver_inact = pil_to_qpixmap(p_drv_i, dpr=4.0)
         self.pix_status_err = pil_to_qpixmap(p_err, dpr=4.0)
         self.pix_status_ok = pil_to_qpixmap(p_ok, dpr=4.0)
         self.pix_status_warn = pil_to_qpixmap(p_warn, dpr=4.0)
@@ -170,6 +168,10 @@ class LPSCamSDKWindow(QMainWindow):
         self.icon_reload = QIcon()
         self.icon_reload.addPixmap(pil_to_qpixmap(p_rel_a, dpr=4.0), QIcon.Mode.Normal, QIcon.State.Off)
         self.icon_reload.addPixmap(pil_to_qpixmap(p_rel_d, dpr=4.0), QIcon.Mode.Disabled, QIcon.State.Off)
+
+        self.icon_more = QIcon()
+        self.icon_more.addPixmap(pil_to_qpixmap(p_more_n, dpr=4.0), QIcon.Mode.Normal, QIcon.State.Off)
+        self.icon_more.addPixmap(pil_to_qpixmap(p_more_h, dpr=4.0), QIcon.Mode.Active, QIcon.State.Off)
 
     def _setup_palette(self) -> None:
         pal = build_app_palette(dark_mode=False)
@@ -191,7 +193,7 @@ class LPSCamSDKWindow(QMainWindow):
             cb.view().setStyleSheet(popup_css)
 
     # =========================================================================
-    # UI LAYOUT (0 = CAMERA PREVIEW, 1 = BODY TRACKING, 2 = CAMERA DRIVER)
+    # UI LAYOUT (0 = CAMERA PREVIEW, 1 = BODY TRACKING; driver status lives in the settings popover)
     # =========================================================================
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -220,7 +222,6 @@ class LPSCamSDKWindow(QMainWindow):
             on_preset_changed=self._on_preview_preset_changed,
             on_eye_changed=self._on_preview_eye_changed,
             on_led_toggled=self._on_preview_led_toggled,
-            on_open_driver_page=lambda: self.switch_page("driver"),
         )
 
         self.body_page = BodyPage(
@@ -232,21 +233,17 @@ class LPSCamSDKWindow(QMainWindow):
             on_display_option_changed=self._on_body_display_option_changed,
         )
 
-        self.driver_page = DriverPage(
-            self.stacked_view,
-            font_title=self.font_title,
+        # Read-only driver status popup (Qt.Popup top-level, not part of the page stack)
+        self.settings_popover = SettingsPopover(
+            self,
             font_heading=self.font_heading,
             font_body=self.font_body,
             on_refresh=lambda: self._probe_status_async(use_cache=False),
-            on_install_repair=self._on_install_repair_driver,
-            on_uninstall=self._on_uninstall_driver,
-            on_open_driver_folder=self._on_open_driver_folder,
         )
-        self.driver_page.set_icons(self.pix_status_ok, self.pix_status_warn, self.pix_status_err, self.icon_reload)
+        self.settings_popover.set_icons(self.pix_status_ok, self.pix_status_warn, self.pix_status_err, self.icon_reload)
 
         self.stacked_view.addWidget(self.preview_page)
         self.stacked_view.addWidget(self.body_page)
-        self.stacked_view.addWidget(self.driver_page)
         content_lay.addWidget(self.stacked_view, stretch=1)
         shell_lay.addWidget(content, stretch=1)
 
@@ -274,7 +271,7 @@ class LPSCamSDKWindow(QMainWindow):
         lay.addWidget(self.sidebar_div)
         lay.addSpacing(14)
 
-        self.lbl_nav_hdr = QLabel("MENU", self.sidebar_frame)
+        self.lbl_nav_hdr = QLabel("Components", self.sidebar_frame)
         lay.addWidget(self.lbl_nav_hdr)
         lay.addSpacing(8)
 
@@ -292,14 +289,6 @@ class LPSCamSDKWindow(QMainWindow):
         self.card_body.set_icons(self.pix_body_act, self.pix_body_inact)
         self.card_body.clicked.connect(lambda: self.switch_page("body"))
         lay.addWidget(self.card_body)
-        lay.addSpacing(7)
-
-        self.card_driver = DeviceNavCard(
-            "Camera Driver", "Status, Repair & Removal", self.font_heading, self.font_body, self.sidebar_frame
-        )
-        self.card_driver.set_icons(self.pix_driver_act, self.pix_driver_inact)
-        self.card_driver.clicked.connect(lambda: self.switch_page("driver"))
-        lay.addWidget(self.card_driver)
 
         lay.addStretch()
 
@@ -308,9 +297,27 @@ class LPSCamSDKWindow(QMainWindow):
         lay.addWidget(self.sidebar_footer_div)
         lay.addSpacing(12)
 
+        self.sidebar_footer_row = QHBoxLayout()
+        self.sidebar_footer_row.setContentsMargins(0, 0, 0, 0)
+        self.sidebar_footer_row.setSpacing(6)
+
         self.lbl_version = QLabel(VERSION_STRING, self.sidebar_frame)
         self.lbl_version.setContentsMargins(4, 0, 0, 0)
-        lay.addWidget(self.lbl_version)
+
+        self.btn_settings_menu = QToolButton(self.sidebar_frame)
+        self.btn_settings_menu.setObjectName("sidebarSettingsButton")
+        self.btn_settings_menu.setIcon(self.icon_more)
+        self.btn_settings_menu.setIconSize(QSize(18, 18))
+        self.btn_settings_menu.setFixedSize(28, 28)
+        self.btn_settings_menu.setAutoRaise(True)
+        self.btn_settings_menu.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_settings_menu.setToolTip("Settings")
+        self.btn_settings_menu.setAccessibleName("Settings")
+        self.btn_settings_menu.clicked.connect(self._toggle_settings_popover)
+
+        self.sidebar_footer_row.addWidget(self.lbl_version, 1, Qt.AlignmentFlag.AlignVCenter)
+        self.sidebar_footer_row.addWidget(self.btn_settings_menu, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(self.sidebar_footer_row)
 
         self._style_sidebar()
         return self.sidebar_frame
@@ -328,20 +335,35 @@ class LPSCamSDKWindow(QMainWindow):
         self.sidebar_div.setStyleSheet(div_css)
         self.sidebar_footer_div.setStyleSheet(div_css)
         self.lbl_nav_hdr.setStyleSheet(
-            f"font-family: '{self.font_heading}'; font-size: 10px; font-weight: 600; letter-spacing: 0.8px; "
+            f"font-family: '{self.font_heading}'; font-size: 10px; font-weight: 600; letter-spacing: 0.3px; "
             f"color: {PALETTE['text_dim']}; background: transparent; padding-left: 6px;"
         )
         self.lbl_version.setStyleSheet(
             f"font-family: '{self.font_body}'; font-size: 10.5px; "
             f"color: {PALETTE['text_dim']}; background: transparent;"
         )
+        self.btn_settings_menu.setStyleSheet(
+            "QToolButton#sidebarSettingsButton { background: transparent; border: none; border-radius: 8px; }"
+            f"QToolButton#sidebarSettingsButton:hover {{ background-color: {PALETTE['btn_sec_hover']}; }}"
+            f"QToolButton#sidebarSettingsButton:pressed {{ background-color: {PALETTE['btn_sec_pressed']}; }}"
+        )
 
     def _connect_signals(self) -> None:
         self.status_ready_signal.connect(self._on_status_ready)
-        self.driver_progress_signal.connect(self._on_driver_progress)
-        self.driver_action_done_signal.connect(self._on_driver_action_done)
         self.preview_start_done_signal.connect(self._on_preview_start_done)
         self.body_start_done_signal.connect(self._on_body_start_done)
+
+    # =========================================================================
+    # SETTINGS POPOVER (read-only driver status)
+    # =========================================================================
+    def _toggle_settings_popover(self) -> None:
+        if self.settings_popover.isVisible():
+            self.settings_popover.hide()
+            return
+        if time.monotonic() - self.settings_popover.last_hidden_at < 0.25:
+            return  # this click is the one that just auto-closed the popup
+        self._probe_status_async(use_cache=False)
+        self.settings_popover.show_anchored(self.btn_settings_menu)
 
     # =========================================================================
     # NAVIGATION
@@ -354,7 +376,6 @@ class LPSCamSDKWindow(QMainWindow):
 
         self.card_preview.set_active(idx == 0)
         self.card_body.set_active(idx == 1)
-        self.card_driver.set_active(idx == 2)
         if animate:
             self.stacked_view.slide_to_index(idx)
         else:
@@ -384,8 +405,6 @@ class LPSCamSDKWindow(QMainWindow):
                 self._maybe_enable_body_tracking()
             else:
                 self._maybe_auto_start_stream()
-        else:
-            self.stop_preview()
 
     # =========================================================================
     # HARDWARE & DRIVER PROBE
@@ -419,7 +438,7 @@ class LPSCamSDKWindow(QMainWindow):
         self._drv_info = dict(drv_info or {})
         state = str(self._hw_status.get("state") or "DISCONNECTED")
 
-        self.driver_page.update_status(self._hw_status, self._drv_info)
+        self.settings_popover.update_status(self._hw_status, self._drv_info)
         self.preview_page.set_hardware_state(state)
 
         if state == "DISCONNECTED":
@@ -429,121 +448,6 @@ class LPSCamSDKWindow(QMainWindow):
                 self.stop_preview()
         elif self._active_page in ("preview", "body"):
             self._maybe_auto_start_stream()
-
-    # =========================================================================
-    # DRIVER MAINTENANCE
-    # =========================================================================
-    def _on_install_repair_driver(self) -> None:
-        self.stop_preview()
-        force = bool(self._drv_info.get("installed", False))
-        self.driver_page.set_busy_driver(True, "Requesting Administrator permission (UAC)...")
-        self.driver_page.set_progress(5, "Requesting Administrator permission (UAC)...")
-
-        def _emit_prog(pct: int, step: str) -> None:
-            if not self._is_closing:
-                try:
-                    self.driver_progress_signal.emit(int(pct), str(step))
-                except RuntimeError:
-                    pass
-
-        def _worker():
-            try:
-                res = PS4DriverInstaller.install_or_repair_driver_detailed(
-                    force_reinstall=force,
-                    progress_callback=lambda p, s: _emit_prog(min(70, int(p * 0.70)), s),
-                )
-                ok = bool(res.get("ok", False))
-                msg = str(res.get("message") or "")
-                if not ok:
-                    if not self._is_closing:
-                        self.driver_action_done_signal.emit("install", False, msg or "Driver installation failed.")
-                    return
-
-                _emit_prog(75, "Preparing camera firmware...")
-                fw = PS4FirmwareManager.ensure_firmware(allow_download=True)
-                fw_note = ""
-                if fw is None:
-                    fw_note = (
-                        "\n\nNote: The WinUSB driver is installed, but camera firmware could not be downloaded "
-                        "(offline?). Connect to the internet once when opening Camera Preview."
-                    )
-                else:
-                    _emit_prog(90, "Checking connected PlayStation 4 Camera...")
-                    hw = PS4UsbDevice.probe_hardware_status()
-                    if hw.get("state") == "BOOTLOADER_UPLOADING":
-                        _emit_prog(94, "Initializing PlayStation 4 Camera...")
-                        PS4FirmwareManager.upload_to_bootloader_device(allow_download=False, wait_reenumerate_s=5.0)
-
-                _emit_prog(100, "Installation complete!")
-                final_msg = "PlayStation 4 Camera WinUSB driver and firmware are installed and ready." + fw_note
-                if not self._is_closing:
-                    self.driver_action_done_signal.emit("install", True, final_msg)
-            except Exception as exc:
-                if not self._is_closing:
-                    try:
-                        self.driver_action_done_signal.emit("install", False, f"Driver setup error: {exc}")
-                    except RuntimeError:
-                        pass
-
-        threading.Thread(target=_worker, name="LPSCamDriverSetup", daemon=True).start()
-
-    def _on_uninstall_driver(self) -> None:
-        reply = QMessageBox.question(
-            self,
-            "Uninstall PlayStation 4 Camera Driver",
-            "Remove LPSCam's PlayStation 4 Camera driver package from Windows?\n\n"
-            "Other USB devices and Windows system files will not be affected.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-
-        self.stop_preview()
-        self.driver_page.set_busy_driver(True, "Removing driver package (UAC prompt may appear)...")
-        self.driver_page.set_progress(25, "Removing driver package...")
-
-        def _worker():
-            try:
-                ok, msg = PS4DriverInstaller.uninstall_own_driver()
-            except Exception as exc:
-                ok, msg = False, f"Uninstall error: {exc}"
-            if not self._is_closing:
-                try:
-                    self.driver_action_done_signal.emit("uninstall", ok, msg)
-                except RuntimeError:
-                    pass
-
-        threading.Thread(target=_worker, name="LPSCamDriverUninstall", daemon=True).start()
-
-    @Slot(int, str)
-    def _on_driver_progress(self, pct: int, step: str) -> None:
-        if not self._is_closing:
-            self.driver_page.set_progress(pct, step)
-
-    @Slot(str, bool, str)
-    def _on_driver_action_done(self, action: str, ok: bool, msg: str) -> None:
-        if self._is_closing:
-            return
-        PS4DriverInstaller.invalidate_cache()
-        self._probe_status_async(use_cache=False)
-        self.driver_page.set_busy_driver(False)
-
-        title = "PlayStation 4 Camera Driver" if action == "install" else "Uninstall Driver"
-        if ok:
-            QMessageBox.information(self, title, msg)
-        else:
-            QMessageBox.warning(self, title, msg)
-
-    def _on_open_driver_folder(self) -> None:
-        target = str(self._drv_info.get("driver_path") or "").strip()
-        if not target or not Path(target).is_dir():
-            QMessageBox.information(
-                self, "Driver Folder Not Found", "No installed PlayStation 4 Camera driver folder was found yet."
-            )
-            return
-        if not open_in_shell(target):
-            QMessageBox.warning(self, "Open Folder", f"Could not open folder:\n{target}")
 
     # =========================================================================
     # INSTANT AUTO-STARTING STREAM & ON-DEMAND BODY TRACKING
@@ -607,38 +511,53 @@ class LPSCamSDKWindow(QMainWindow):
             except Exception as exc:
                 err = f"Camera error: {exc}"
 
+            # Early-out only: the authoritative staleness check and the self._backend assignment happen on
+            # the UI thread in _on_preview_start_done (the worker never writes self._backend).
             stale = (
                 self._is_closing
                 or (gen != self._preview_generation)
                 or (self._active_page not in ("preview", "body"))
             )
-            if ok and not stale:
-                self._backend = backend
-            else:
-                try:
-                    backend.stop()  # type: ignore[attr-defined]
-                except Exception:
-                    pass
+            handoff: Optional[object] = backend
+            if not ok or stale:
+                _stop_backend_quietly(backend)
+                handoff = None
                 ok = False
 
-            if not self._is_closing:
-                try:
-                    self.preview_start_done_signal.emit(gen, ok, err)
-                except RuntimeError:
-                    pass
+            if self._is_closing:
+                if handoff is not None:
+                    _stop_backend_quietly(handoff)
+                return
+            try:
+                self.preview_start_done_signal.emit(gen, ok, err, handoff)
+            except RuntimeError:
+                if handoff is not None:
+                    _stop_backend_quietly(handoff)
 
         th = threading.Thread(target=_worker, name="LPSCamPreviewStart", daemon=True)
         self._preview_worker = th
         th.start()
 
-    @Slot(int, bool, str)
-    def _on_preview_start_done(self, gen: int, ok: bool, err: str) -> None:
+    @Slot(int, bool, str, object)
+    def _on_preview_start_done(self, gen: int, ok: bool, err: str, backend: object = None) -> None:
         if gen != self._preview_generation:
+            # Superseded start (stop_preview / preset change ran meanwhile): release the orphan off the UI thread.
+            if backend is not None:
+                self._stop_backend_async(backend)
             return
         self._is_starting_preview = False
         if self._is_closing or self._active_page not in ("preview", "body"):
+            if backend is not None:
+                if self._is_closing:
+                    _stop_backend_quietly(backend)
+                else:
+                    self._stop_backend_async(backend)
             self.stop_preview()
             return
+        if ok and backend is not None:
+            if self._backend is not None and self._backend is not backend:
+                self._stop_backend_async(self._backend)
+            self._backend = backend
         if not ok or self._backend is None:
             self._preview_failed_once = True
             self.preview_page.set_streaming_state(False, status_text="Unavailable", error_text=err)
@@ -673,7 +592,7 @@ class LPSCamSDKWindow(QMainWindow):
             self._body_failed_once = True
             self.body_page.set_active_state(
                 False,
-                error_text="Body Tracking requires LPSCamService (install LPSCam SDK or run LPSCamService.exe).",
+                error_text="Body Tracking requires LPSCamService (run LPSCam SDK Setup to install it, or start LPSCamService.exe).",
             )
             return
 
@@ -682,7 +601,7 @@ class LPSCamSDKWindow(QMainWindow):
         backend = self._backend
         self.body_page.set_starting_state("Initializing ONNX Runtime (DirectML / CPU)...")
 
-        def _worker():
+        def _job():
             ok = False
             err = ""
             try:
@@ -696,23 +615,56 @@ class LPSCamSDKWindow(QMainWindow):
                 err = f"Body Tracking error: {exc}"
             if not self._is_closing:
                 try:
-                    self.body_start_done_signal.emit(gen, ok, err)
+                    self.body_start_done_signal.emit(gen, ok, err, backend)
                 except RuntimeError:
                     pass
 
-        th = threading.Thread(target=_worker, name="LPSCamBodyEnable", daemon=True)
-        self._body_worker = th
-        th.start()
+        self._submit_body_command(_job)
 
-    @Slot(int, bool, str)
-    def _on_body_start_done(self, gen: int, ok: bool, err: str) -> None:
+    def _submit_body_command(self, job: Callable[[], None]) -> None:
+        """Runs a blocking body-tracking pipe call on the FIFO worker (enable/disable order is preserved)."""
+        self._body_cmd_queue.put(job)
+        th = self._body_worker
+        if th is None or not th.is_alive():
+            th = threading.Thread(target=self._body_command_loop, name="LPSCamBodyControl", daemon=True)
+            self._body_worker = th
+            th.start()
+
+    def _body_command_loop(self) -> None:
+        while True:
+            job = self._body_cmd_queue.get()
+            if job is None:
+                return
+            try:
+                job()
+            except Exception:
+                pass
+
+    def _request_body_tracking_off(self, backend: object) -> None:
+        def _job():
+            try:
+                backend.enable_body_tracking(False)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+        self._submit_body_command(_job)
+
+    @staticmethod
+    def _stop_backend_async(backend: object) -> None:
+        threading.Thread(
+            target=_stop_backend_quietly, args=(backend,), name="LPSCamBackendStop", daemon=True
+        ).start()
+
+    @Slot(int, bool, str, object)
+    def _on_body_start_done(self, gen: int, ok: bool, err: str, backend: object = None) -> None:
+        if gen != self._preview_generation:
+            # Stale job: stop_preview already stopped that backend (LPSCam_Close releases its body
+            # refcount), and a newer enable may be in flight, so leave _is_starting_body alone.
+            return
         self._is_starting_body = False
-        if gen != self._preview_generation or self._is_closing or self._active_page != "body":
-            if ok and not self._is_closing and self._backend is not None and hasattr(self._backend, "enable_body_tracking"):
-                try:
-                    self._backend.enable_body_tracking(False)  # type: ignore[attr-defined]
-                except Exception:
-                    pass
+        if self._is_closing or self._active_page != "body":
+            if ok and not self._is_closing and backend is not None and backend is self._backend:
+                self._request_body_tracking_off(backend)
             return
         if not ok:
             self._body_failed_once = True
@@ -754,7 +706,7 @@ class LPSCamSDKWindow(QMainWindow):
         badge = f"{engine} · {prov} · {ms:.1f} ms · {self._body_fps_display:.1f} FPS{d_tag}"
         self.body_page.canvas.set_frame_bgr(rendered, badge_text=badge)
 
-    def _disable_body_tracking(self, *, closing: bool = False) -> None:
+    def _disable_body_tracking(self, *, closing: bool = False, notify_backend: bool = True) -> None:
         self._is_starting_body = False
         self._last_body_frame = None
         self._last_body_mask = None
@@ -762,11 +714,14 @@ class LPSCamSDKWindow(QMainWindow):
         was_active = self._body_tracking_active
         self._body_tracking_active = False
         backend = self._backend
-        if not closing and was_active and backend is not None and hasattr(backend, "enable_body_tracking"):
-            try:
-                backend.enable_body_tracking(False)  # type: ignore[attr-defined]
-            except Exception:
-                pass
+        if (
+            notify_backend
+            and not closing
+            and was_active
+            and backend is not None
+            and hasattr(backend, "enable_body_tracking")
+        ):
+            self._request_body_tracking_off(backend)
         if not closing:
             self.body_page.set_active_state(False)
 
@@ -774,7 +729,9 @@ class LPSCamSDKWindow(QMainWindow):
         self._preview_generation += 1
         self.timer_preview.stop()
         self._is_starting_preview = False
-        self._disable_body_tracking(closing=closing)
+        # backend.stop() (LPSCam_Close) already releases the service-side body refcount, so no extra
+        # ENABLE_BODY(0) pipe call is queued here.
+        self._disable_body_tracking(closing=closing, notify_backend=False)
         backend = self._backend
         self._backend = None
         if backend is not None:
@@ -872,11 +829,16 @@ class LPSCamSDKWindow(QMainWindow):
             self.timer_probe.stop()
         self.timer_preview.stop()
         try:
+            self.settings_popover.hide()
+        except Exception:
+            pass
+        try:
             self.stacked_view.stop_animation()
         except Exception:
             pass
         # Cancels any in-flight overlapped pipe I/O in LPSCam.dll (<1ms) before closing
         self.stop_preview(closing=True)
+        self._body_cmd_queue.put(None)
         for th in (self._body_worker, self._preview_worker):
             if th is not None and th.is_alive():
                 try:
@@ -884,6 +846,13 @@ class LPSCamSDKWindow(QMainWindow):
                 except Exception:
                     pass
         event.accept()
+
+
+def _stop_backend_quietly(backend: object) -> None:
+    try:
+        backend.stop()  # type: ignore[attr-defined]
+    except Exception:
+        pass
 
 
 __all__ = ["LPSCamSDKWindow"]

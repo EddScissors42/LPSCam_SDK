@@ -93,7 +93,7 @@ a = Analysis(
         "ui.widgets",
         "ui.pages",
         "ui.pages.body_page",
-        "ui.pages.driver_page",
+        "ui.settings_popover",
         "ui.pages.preview_page",
         "assets",
         "version",

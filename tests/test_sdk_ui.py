@@ -1,15 +1,18 @@
 """
 Offscreen Qt 6 smoke & behavioral tests for LPSCam Camera Viewer UI:
-- 3-tab sidebar: Camera Preview (default, index 0), Body Tracking (index 1), Camera Driver (index 2)
+- "Components" sidebar with 2 tabs: Camera Preview (default, index 0) and Body Tracking (index 1)
 - Brand subtitle "for PlayStation©Camera" and no Dark Mode toggle in sidebar
 - Instant auto-starting PreviewPage (0% AI/ONNX) and dedicated on-demand BodyPage
-- Simplified DriverPage (no manual firmware actions, plain-language status)
+- "..." settings button on the version row opening a read-only PS4 Camera driver status popover
+  (no install / repair / uninstall in the UI: that is only done by LPSCam SDK Setup)
 """
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import sys
+import threading
 import tempfile
 import time
 import unittest
@@ -151,65 +154,96 @@ class TestLPSCamSDKUI(unittest.TestCase):
         from ui import LPSCamSDKWindow
 
         kwargs.setdefault("auto_poll", False)
+        # Never reach the real PS4 Camera / LPSCamService from UI tests
+        kwargs.setdefault("backend_factory", lambda **kw: _FakePS4Backend(**kw))
         with mock.patch.dict(os.environ, {"LPSCAM_SDK_DATA_DIR": data_dir}):
             return LPSCamSDKWindow(**kwargs)
 
-    def test_sidebar_branding_tabs_and_simplified_driver_page(self):
+    def test_sidebar_components_header_and_settings_popover(self):
+        from PySide6.QtWidgets import QPushButton, QToolButton
+
         with tempfile.TemporaryDirectory() as td:
-            win = self._build_window(td)
+            # Fake backend: READY states below auto-start the preview, which must never open the real camera
+            win = self._build_window(td, backend_factory=lambda **kw: _FakePS4Backend(**kw))
             try:
-                # 3 tabs: Camera Preview (0), Body Tracking (1), Camera Driver (2)
-                self.assertEqual(win.stacked_view.count(), 3)
+                # 2 components: Camera Preview (0), Body Tracking (1); no Camera Driver page
+                self.assertEqual(win.stacked_view.count(), 2)
                 self.assertEqual(win.stacked_view.currentIndex(), 0)
                 self.assertEqual(win._active_page, "preview")
+                self.assertEqual(win.lbl_nav_hdr.text(), "Components")
+                self.assertFalse(hasattr(win, "card_driver"))
+                self.assertFalse(hasattr(win, "driver_page"))
 
                 # Subtitle & Dark Mode toggle removed
                 self.assertEqual(win.lbl_brand_sub.text(), "for PlayStation©Camera")
                 self.assertFalse(hasattr(win, "chk_dark_mode"))
                 self.assertFalse(hasattr(win, "setup_wizard"))
 
-                # Simplified DriverPage
-                self.assertFalse(hasattr(win.driver_page, "firmware_card"))
-                self.assertFalse(hasattr(win.driver_page, "btn_download_firmware"))
-                self.assertFalse(hasattr(win.driver_page, "btn_upload_firmware"))
-                self.assertFalse(hasattr(win.driver_page, "btn_open_wizard"))
+                # "..." settings button shares the row with the version label
+                self.assertGreaterEqual(win.sidebar_footer_row.indexOf(win.lbl_version), 0)
+                self.assertGreaterEqual(win.sidebar_footer_row.indexOf(win.btn_settings_menu), 0)
+                self.assertFalse(win.btn_settings_menu.icon().isNull())
+                self.assertEqual(win.btn_settings_menu.toolTip(), "Settings")
 
-                # Switch to Driver tab (index 2) and test all 4 hardware/driver states
-                win.switch_page("driver", animate=False)
-                self.assertEqual(win.stacked_view.currentIndex(), 2)
+                pop = win.settings_popover
                 states = [
                     (
                         {"state": "DISCONNECTED", "connected": False, "firmware_cached": False},
                         {"installed": False, "is_own": False, "firmware_present": False},
-                        True,
+                        "Driver: Not Installed",
+                        "Camera: Disconnected",
                     ),
                     (
                         {"state": "DRIVER_MISSING", "connected": True, "firmware_cached": False},
                         {"installed": False, "is_own": False, "firmware_present": False},
-                        True,
+                        "Driver: Not Installed",
+                        "Camera: Needs Driver",
                     ),
                     (
                         {"state": "BOOTLOADER_UPLOADING", "connected": True, "firmware_cached": True},
                         {"installed": True, "is_own": True, "firmware_present": True, "driver_path": td},
-                        False,
+                        "Driver: Ready",
+                        "Camera: Connected",
                     ),
                     (
                         {"state": "READY", "connected": True, "firmware_cached": True},
-                        {"installed": True, "is_own": True, "firmware_present": True, "driver_path": td},
-                        False,
+                        {"installed": True, "is_own": True, "firmware_present": False, "status_label": "Installed"},
+                        "Driver: Ready (Firmware Pending)",
+                        "Camera: Connected",
                     ),
                 ]
-                for hw, drv, expect_quick_btn in states:
+                for hw, drv, drv_text, hw_text in states:
                     win._on_status_ready(hw, drv)
-                    self.assertEqual(not win.driver_page.btn_quick_install.isHidden(), expect_quick_btn)
+                    self.assertEqual(pop.pill_driver.text(), drv_text)
+                    self.assertEqual(pop.pill_hardware.text(), hw_text)
+                    if hw["state"] == "DRIVER_MISSING":
+                        self.assertIn("LPSCam SDK Setup", pop.lbl_hw_subtitle.text())
 
-                self.assertTrue(win.driver_page.btn_quick_install.isHidden())
-                self.assertTrue(win.driver_page.btn_uninstall_driver.isEnabled())
-                self.assertEqual(win.driver_page.btn_repair_driver.text(), "Repair")
+                # Read-only: no install / repair / uninstall controls anywhere in the UI
+                for attr in ("btn_uninstall_driver", "btn_repair_driver", "btn_quick_install", "progress_box"):
+                    self.assertFalse(hasattr(pop, attr), attr)
+                forbidden = re.compile(r"install|repair|uninstall", re.IGNORECASE)
+                buttons = (
+                    win.findChildren(QPushButton)
+                    + win.findChildren(QToolButton)
+                    + pop.findChildren(QPushButton)
+                    + pop.findChildren(QToolButton)
+                )
+                for btn in buttons:
+                    self.assertIsNone(forbidden.search(btn.text()), btn.text())
+
+                # Clicking "..." opens the popover without leaving (or stopping) the current page
+                with mock.patch.object(win, "_probe_status_async") as probe:
+                    win.btn_settings_menu.click()
+                    probe.assert_called_with(use_cache=False)
+                self.assertTrue(_pump_events_until(lambda: pop.isVisible()))
+                self.assertEqual(win._active_page, "preview")
+                win._toggle_settings_popover()
+                self.assertFalse(pop.isVisible())
             finally:
                 win.close()
 
-            # Explicit initial_page="body" and "driver"
+            # Explicit initial_page="body"; the removed "driver" id falls back to Camera Preview
             win_body = self._build_window(td, initial_page="body")
             try:
                 self.assertEqual(win_body.stacked_view.currentIndex(), 1)
@@ -219,10 +253,34 @@ class TestLPSCamSDKUI(unittest.TestCase):
 
             win_drv = self._build_window(td, initial_page="driver")
             try:
-                self.assertEqual(win_drv.stacked_view.currentIndex(), 2)
-                self.assertEqual(win_drv._active_page, "driver")
+                self.assertEqual(win_drv.stacked_view.currentIndex(), 0)
+                self.assertEqual(win_drv._active_page, "preview")
             finally:
                 win_drv.close()
+
+    def test_ui_has_no_driver_install_calls(self):
+        ui_dir = ROOT_DIR / "ui"
+        self.assertFalse((ui_dir / "pages" / "driver_page.py").exists())
+        banned = ("install_or_repair_driver", "uninstall_own_driver", "PS4FirmwareManager.ensure_firmware")
+        for path in ui_dir.rglob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            for token in banned:
+                self.assertNotIn(token, text, f"{path.relative_to(ROOT_DIR)} references {token}")
+
+    def test_more_icon_draws_three_dots(self):
+        from ui.icons import generate_more_icon_pil
+
+        normal, hover = generate_more_icon_pil(size=(18, 18), scale=4, dark_mode=False)
+        for img in (normal, hover):
+            self.assertEqual(img.mode, "RGBA")
+            self.assertEqual(img.size, (72, 72))
+            alpha = np.array(img)[:, :, 3]
+            cy = 36
+            for fx in (0.22, 0.50, 0.78):
+                self.assertGreater(int(alpha[cy, int(72 * fx)]), 0)
+            for gap_x in (int(72 * 0.36), int(72 * 0.64)):
+                self.assertEqual(int(alpha[cy, gap_x]), 0)
+        self.assertNotEqual(normal.getpixel((36, 36)), hover.getpixel((36, 36)))
 
     def test_preview_and_dedicated_body_tracking_tab_lifecycle(self):
         from ui.pages.body_page import render_body_overlay
@@ -299,14 +357,22 @@ class TestLPSCamSDKUI(unittest.TestCase):
                 # Corner background pixel must remain dark studio navy, NOT bright red from RGB
                 self.assertLess(int(over[2, 2, 2]), 40)
 
-                # Leave Body Tracking back to Camera Preview -> disables body tracking immediately (keeps video)
+                # Leave Body Tracking back to Camera Preview -> disables body tracking (off the UI thread), keeps video
                 win.switch_page("preview", animate=False)
                 self.assertFalse(win._body_tracking_active)
-                self.assertFalse(fake.body_enabled)
+                self.assertTrue(_pump_events_until(lambda: not fake.body_enabled))
+                self.assertEqual(fake.body_calls[-1], False)
                 self.assertIsNotNone(win._backend)
 
-                # Switch to Camera Driver -> stops video and releases backend
-                win.switch_page("driver", animate=False)
+                # Opening the settings popover keeps the live preview running
+                win.btn_settings_menu.click()
+                self.assertTrue(_pump_events_until(lambda: win.settings_popover.isVisible()))
+                self.assertIs(win._backend, fake)
+                self.assertTrue(win.timer_preview.isActive())
+                win.settings_popover.hide()
+
+                # stop_preview releases the backend
+                win.stop_preview()
                 self.assertTrue(fake.stopped)
                 self.assertIsNone(win._backend)
                 self.assertFalse(win.timer_preview.isActive())
@@ -343,7 +409,7 @@ class TestLPSCamSDKUI(unittest.TestCase):
             _APP.processEvents()
             self.assertTrue(win._is_closing)
 
-    def test_preview_error_and_driver_missing_navigation(self):
+    def test_preview_error_and_driver_missing_message(self):
         with tempfile.TemporaryDirectory() as td:
             win = self._build_window(td, backend_factory=lambda **kw: _FakePS4Backend(should_succeed=False, **kw))
             try:
@@ -362,10 +428,89 @@ class TestLPSCamSDKUI(unittest.TestCase):
                     {"installed": False, "is_own": False, "firmware_present": False},
                 )
                 win.preview_page.set_streaming_state(False, status_text="Waiting")
-                self.assertFalse(win.preview_page.btn_go_driver.isHidden())
-                win.preview_page.btn_go_driver.click()
-                self.assertEqual(win._active_page, "driver")
+                self.assertFalse(hasattr(win.preview_page, "btn_go_driver"))
+                self.assertEqual(win.preview_page.pill_stream.text(), "Driver Needed")
+                self.assertIn("Setup", win.preview_page.canvas._placeholder_sub)
+                self.assertEqual(win._active_page, "preview")
             finally:
+                win.close()
+
+    def test_stop_during_preview_start_does_not_orphan_backend(self):
+        """F8: the worker must not publish self._backend; a superseded start is released on the UI thread."""
+        gate = threading.Event()
+        created: list[_FakePS4Backend] = []
+
+        class _SlowStartBackend(_FakePS4Backend):
+            def start(self) -> bool:
+                self.started = True
+                gate.wait(timeout=2.0)
+                return True
+
+        def _factory(**kw):
+            inst = (_SlowStartBackend if not created else _FakePS4Backend)(**kw)
+            created.append(inst)
+            return inst
+
+        with tempfile.TemporaryDirectory() as td:
+            win = self._build_window(td, backend_factory=_factory)
+            try:
+                win._hw_status = {"state": "READY"}
+                win.start_preview()
+                self.assertTrue(_pump_events_until(lambda: bool(created) and created[0].started))
+                # UI thread stops while the worker is still inside backend.start()
+                win.stop_preview()
+                gate.set()
+                self.assertTrue(_pump_events_until(lambda: created[0].stopped), "Orphaned backend was never stopped")
+                self.assertIsNone(win._backend)
+
+                # A fresh start is not blocked by a leaked backend
+                win.start_preview()
+                self.assertTrue(_pump_events_until(lambda: win._backend is not None and win.timer_preview.isActive()))
+                self.assertIs(win._backend, created[-1])
+                self.assertIsNot(win._backend, created[0])
+            finally:
+                gate.set()
+                win.close()
+
+    def test_body_tracking_disable_does_not_block_ui_thread(self):
+        """F9: ENABLE_BODY(0) is a blocking pipe call and must run off the Qt UI thread."""
+        gate = threading.Event()
+        disable_entered = threading.Event()
+
+        class _SlowDisableBackend(_FakePS4Backend):
+            def enable_body_tracking(self, enabled: bool) -> bool:
+                if not enabled:
+                    disable_entered.set()
+                    gate.wait(timeout=3.0)
+                return super().enable_body_tracking(enabled)
+
+        backends: list[_FakePS4Backend] = []
+
+        def _factory(**kw):
+            inst = _SlowDisableBackend(**kw)
+            backends.append(inst)
+            return inst
+
+        with tempfile.TemporaryDirectory() as td:
+            win = self._build_window(td, initial_page="body", backend_factory=_factory)
+            try:
+                win._on_status_ready(
+                    {"state": "READY", "connected": True, "firmware_cached": True},
+                    {"installed": True, "is_own": True, "firmware_present": True},
+                )
+                self.assertTrue(_pump_events_until(lambda: win._body_tracking_active, timeout_s=3.0))
+
+                t0 = time.monotonic()
+                win.switch_page("preview", animate=False)
+                elapsed = time.monotonic() - t0
+                self.assertLess(elapsed, 1.0, "switch_page blocked on enable_body_tracking(False)")
+                self.assertFalse(win._body_tracking_active)
+                self.assertTrue(disable_entered.wait(timeout=2.0))
+                gate.set()
+                self.assertTrue(_pump_events_until(lambda: not backends[0].body_enabled))
+                self.assertEqual(backends[0].body_calls, [True, False])
+            finally:
+                gate.set()
                 win.close()
 
 

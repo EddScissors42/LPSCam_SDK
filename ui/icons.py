@@ -11,7 +11,7 @@ import tempfile
 import numpy as np
 from PIL import Image, ImageDraw
 
-from assets import ICON_PSCAMERA_PATH, ICON_RELOAD_PATH, ICON_USB_PATH
+from assets import ICON_PSCAMERA_PATH, ICON_RELOAD_PATH
 
 
 def render_svg_icon_pil(svg_path: Path, size=(18, 18), color_hex: str = "#0052B4", scale: int = 4):
@@ -173,29 +173,23 @@ def generate_body_icons_pil(target_box=(38, 26), scale: int = 4, dark_mode: bool
     return _draw((255, 255, 255, 255)), _draw((*inact_rgb, 255))
 
 
-def generate_driver_icons_pil(target_box=(38, 26), scale: int = 4, dark_mode: bool = False):
-    """Returns `(pil_active, pil_inactive)` for the Driver & Firmware USB nav card."""
-    inact_rgb = (124, 179, 255) if dark_mode else (0, 67, 156)
-    act = _recolor_icon_png(ICON_USB_PATH, target_box=target_box, color=(255, 255, 255), scale=scale, fit_ratio=0.88)
-    inact = _recolor_icon_png(ICON_USB_PATH, target_box=target_box, color=inact_rgb, scale=scale, fit_ratio=0.88)
-    if act is not None and inact is not None:
-        return act, inact
+def generate_more_icon_pil(size=(18, 18), scale: int = 4, dark_mode: bool = False):
+    """Returns `(pil_normal, pil_hover)` horizontal three-dots ("more") icons for the settings button."""
+    w, h = size[0] * scale, size[1] * scale
+    normal_rgb = (176, 186, 206) if dark_mode else (110, 110, 115)
+    hover_rgb = (26, 115, 232) if dark_mode else (0, 82, 180)
+    r = 1.6 * scale
+    cy = h / 2.0
 
-    w, h = target_box[0] * scale, target_box[1] * scale
-
-    def _fallback(fg):
+    def _draw(rgb):
         img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
-        lw = max(2, int(2.2 * scale))
-        d.line([(int(w * 0.18), h // 2), (int(w * 0.80), h // 2)], fill=fg, width=lw)
-        d.ellipse([int(w * 0.14), h // 2 - 4 * scale, int(w * 0.14) + 8 * scale, h // 2 + 4 * scale], fill=fg)
-        d.polygon(
-            [(int(w * 0.86), h // 2), (int(w * 0.74), h // 2 - 4 * scale), (int(w * 0.74), h // 2 + 4 * scale)],
-            fill=fg,
-        )
+        for fx in (0.22, 0.50, 0.78):
+            cx = w * fx
+            d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(*rgb, 255))
         return img
 
-    return _fallback((255, 255, 255, 255)), _fallback((*inact_rgb, 255))
+    return _draw(normal_rgb), _draw(hover_rgb)
 
 
 def generate_status_icons_pil(size=(38, 38), scale: int = 4, dark_mode: bool = False):
@@ -306,7 +300,7 @@ def get_dropdown_arrow_url(arrow_path: Path, dark_mode: bool = False) -> str:
 
 __all__ = [
     "generate_body_icons_pil",
-    "generate_driver_icons_pil",
+    "generate_more_icon_pil",
     "generate_pscam_icons_pil",
     "generate_reload_icon_pil",
     "generate_status_icons_pil",
