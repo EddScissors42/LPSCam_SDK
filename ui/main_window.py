@@ -596,7 +596,7 @@ class LPSCamSDKWindow(QMainWindow):
                 if not ok:
                     err = (
                         "Make sure your PlayStation 4 Camera is plugged into a USB 3.0 port and not in use by "
-                        "another app (such as Legacy Lab)."
+                        "another application."
                     )
             except Exception as exc:
                 err = f"Camera error: {exc}"

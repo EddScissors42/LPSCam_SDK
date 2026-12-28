@@ -181,7 +181,7 @@ class DriverPage(QWidget):
 
         hdr_drv = CardSectionHeader(
             "PlayStation 4 Camera Driver",
-            "Driver and firmware are configured automatically for Windows and Legacy Lab",
+            "Driver and camera firmware are configured automatically for Windows",
             font_heading=self.font_heading,
             font_body=self.font_body,
             parent=self.driver_card,

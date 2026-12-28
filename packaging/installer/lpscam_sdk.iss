@@ -1,10 +1,10 @@
 ; ============================================================================
 ; LPSCam SDK — Official Windows Installer (Inno Setup 6)
-; Kinect-for-Windows-SDK-style modular setup:
-;   - PlayStation 4 Camera WinUSB Driver, OV580 Firmware & Native Runtime
-;     (LPSCamMonitor Windows Service + LPSCamService + System32\LPSCam.dll)
-;   - LPSCam Camera Viewer (Optional fast-launch Qt 6 live preview app)
-;   - Developer SDK (Optional C headers/lib, Python lpscam_sdk, examples & LPSCAM_SDK_DIR)
+; Direct all-in-one setup (English only, no component selection page):
+;   - PlayStation 4 Camera WinUSB Driver & OV580 Firmware
+;   - LPSCamMonitor Windows Service + LPSCamService + System32\LPSCam.dll
+;   - LPSCam Camera Viewer (fast-launch Qt 6 live 60 FPS preview app)
+;   - Developer SDK (C lpscam.h / LPSCam.lib, Python lpscam_sdk & examples)
 ; ============================================================================
 
 #ifndef MyAppVersion
@@ -44,6 +44,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 DisableProgramGroupPage=auto
+ShowLanguageDialog=no
 LicenseFile=..\..\LICENSE
 OutputDir={#OutputDir}
 OutputBaseFilename=LPSCamSDK-Setup-v{#MyAppVersion}
@@ -67,61 +68,48 @@ MinVersion=10.0
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
-
-[Types]
-Name: "standard"; Description: "Standard Installation (Driver, Runtime Service & Camera Viewer)"
-Name: "driveronly"; Description: "Driver & Runtime Only (Minimal — For Games like Legacy Lab)"
-Name: "full"; Description: "Complete Installation (Driver, Runtime Service, Camera Viewer & Developer SDK)"
-Name: "custom"; Description: "Custom Installation"; Flags: iscustom
-
-[Components]
-Name: "driver"; Description: "PlayStation 4 Camera WinUSB Driver, Firmware & Runtime (LPSCamMonitor + LPSCamService + LPSCam.dll)"; Types: standard driveronly full custom; Flags: fixed
-Name: "viewer"; Description: "LPSCam Camera Viewer (Live 60 FPS Preview & Driver Status)"; Types: standard full
-Name: "sdk"; Description: "Developer SDK (C lpscam.h / LPSCam.lib, Python lpscam_sdk & Examples)"; Types: full
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a Desktop shortcut for LPSCam Camera Viewer"; GroupDescription: "Shortcuts:"; Components: viewer; Flags: unchecked
-Name: "sdk_env"; Description: "Set LPSCAM_SDK_DIR system environment variable"; GroupDescription: "Developer Environment:"; Components: sdk
+Name: "desktopicon"; Description: "Create a Desktop shortcut for LPSCam Camera Viewer"; GroupDescription: "Additional Shortcuts:"; Flags: unchecked
 
 [Files]
 ; Core Driver & Firmware Scripts
-Source: "..\..\assets\driver\legacy_pscam_device.inf"; DestDir: "{app}\driver"; Components: driver; Flags: ignoreversion
-Source: "install_driver.ps1"; DestDir: "{app}\driver"; Components: driver; Flags: ignoreversion
-Source: "uninstall_driver.ps1"; DestDir: "{app}\driver"; Components: driver; Flags: ignoreversion
-Source: "..\..\assets\icons\app_icon.ico"; DestDir: "{app}\driver"; Components: driver; Flags: ignoreversion
-Source: "..\..\LICENSE"; DestDir: "{app}"; Components: driver; Flags: ignoreversion
+Source: "..\..\assets\driver\legacy_pscam_device.inf"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "install_driver.ps1"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "uninstall_driver.ps1"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "..\..\assets\icons\app_icon.ico"; DestDir: "{app}\driver"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Native Runtime Service (LPSCamMonitor + LPSCamService) & Client DLL (Runtime\ + System32\)
-Source: "{#NativeDir}\LPSCamMonitor.exe"; DestDir: "{app}\Runtime"; Components: driver; Flags: ignoreversion
-Source: "{#NativeDir}\LPSCamService.exe"; DestDir: "{app}\Runtime"; Components: driver; Flags: ignoreversion
-Source: "{#NativeDir}\LPSCam.dll"; DestDir: "{app}\Runtime"; Components: driver; Flags: ignoreversion
-Source: "{#NativeDir}\LPSCam.dll"; DestDir: "{sys}"; Components: driver; Flags: replacesameversion restartreplace
+Source: "{#NativeDir}\LPSCamMonitor.exe"; DestDir: "{app}\Runtime"; Flags: ignoreversion
+Source: "{#NativeDir}\LPSCamService.exe"; DestDir: "{app}\Runtime"; Flags: ignoreversion
+Source: "{#NativeDir}\LPSCam.dll"; DestDir: "{app}\Runtime"; Flags: ignoreversion
+Source: "{#NativeDir}\LPSCam.dll"; DestDir: "{sys}"; Flags: replacesameversion restartreplace
 
-; Optional Component: LPSCam Camera Viewer (--onedir fast-launch build)
-Source: "{#ViewerDistDir}\*"; DestDir: "{app}\Viewer"; Components: viewer; Flags: ignoreversion recursesubdirs createallsubdirs
+; LPSCam Camera Viewer (--onedir fast-launch build)
+Source: "{#ViewerDistDir}\*"; DestDir: "{app}\Viewer"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-; Optional Component: Developer SDK (C headers/lib + Python lpscam_sdk + Examples)
-Source: "{#SdkStageDir}\*"; DestDir: "{app}\SDK"; Components: sdk; Flags: ignoreversion recursesubdirs createallsubdirs
+; Developer SDK (C headers/lib + Python lpscam_sdk + Examples)
+Source: "{#SdkStageDir}\*"; DestDir: "{app}\SDK"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\LPSCam Camera Viewer"; Filename: "{app}\Viewer\{#MyViewerExe}"; WorkingDir: "{app}\Viewer"; Components: viewer
-Name: "{group}\LPSCam SDK Folder"; Filename: "{app}\SDK"; Components: sdk
+Name: "{group}\LPSCam Camera Viewer"; Filename: "{app}\Viewer\{#MyViewerExe}"; WorkingDir: "{app}\Viewer"
+Name: "{group}\LPSCam SDK Folder"; Filename: "{app}\SDK"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\LPSCam Camera Viewer"; Filename: "{app}\Viewer\{#MyViewerExe}"; WorkingDir: "{app}\Viewer"; Components: viewer; Tasks: desktopicon
+Name: "{autodesktop}\LPSCam Camera Viewer"; Filename: "{app}\Viewer\{#MyViewerExe}"; WorkingDir: "{app}\Viewer"; Tasks: desktopicon
 
 [Registry]
-Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: string; ValueName: "LPSCAM_SDK_DIR"; ValueData: "{app}"; Components: sdk; Tasks: sdk_env; Flags: preservestringtype uninsdeletevalue
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: string; ValueName: "LPSCAM_SDK_DIR"; ValueData: "{app}"; Flags: preservestringtype uninsdeletevalue
 
 [Run]
 ; 1. Install WinUSB driver and stage verified OV580 firmware inside the installer's elevated context
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\driver\install_driver.ps1"" -InfPath ""{app}\driver\legacy_pscam_device.inf"""; StatusMsg: "Installing PlayStation 4 Camera WinUSB driver and verifying firmware..."; Components: driver; Flags: runhidden waituntilterminated
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\driver\install_driver.ps1"" -InfPath ""{app}\driver\legacy_pscam_device.inf"""; StatusMsg: "Installing PlayStation 4 Camera WinUSB driver and verifying firmware..."; Flags: runhidden waituntilterminated
 
 ; 2. Register and start LPSCamMonitor Windows Service (supervises LPSCamService when camera is connected)
-Filename: "{app}\Runtime\LPSCamMonitor.exe"; Parameters: "--install-service"; StatusMsg: "Starting LPSCam background monitor service..."; Components: driver; Flags: runhidden waituntilterminated
+Filename: "{app}\Runtime\LPSCamMonitor.exe"; Parameters: "--install-service"; StatusMsg: "Starting LPSCam background monitor service..."; Flags: runhidden waituntilterminated
 
 ; 3. Optional post-install launch of LPSCam Camera Viewer directly on live Camera Preview (non-elevated user token)
-Filename: "{app}\Viewer\{#MyViewerExe}"; Parameters: "--preview"; Description: "Open LPSCam Camera Preview now"; Components: viewer; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\Viewer\{#MyViewerExe}"; Parameters: "--preview"; Description: "Open LPSCam Camera Preview now"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 var
@@ -154,8 +142,7 @@ begin
   begin
     ShouldRemoveDriverOnUninstall := (
       MsgBox(
-        'Do you also want to remove the PlayStation 4 Camera WinUSB driver from Windows?' + #13#10 + #13#10 +
-        'Choose Yes for a complete cleanup, or No if you still want games like Legacy Lab to use your camera.',
+        'Do you also want to remove the PlayStation 4 Camera WinUSB driver from Windows?',
         mbConfirmation,
         MB_YESNO or MB_DEFBUTTON1
       ) = IDYES

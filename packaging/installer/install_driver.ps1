@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
     Installs the PlayStation 4 Camera WinUSB driver (legacy_pscam_device.inf) and
-    stages the SHA-256 verified OV580 firmware.bin for Legacy Lab & LPSCam SDK.
+    stages the SHA-256 verified OV580 firmware.bin for LPSCam SDK.
 .DESCRIPTION
     Designed to run elevated inside the LPSCam SDK Inno Setup Windows Installer
     (no Python or Qt runtime required, so "Driver Only" installs work standalone).

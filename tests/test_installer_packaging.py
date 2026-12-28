@@ -105,14 +105,14 @@ class TestInstallerPackaging(unittest.TestCase):
         self.assertTrue(iss_path.is_file())
         text = iss_path.read_text(encoding="utf-8")
 
+        # Direct all-in-one English-only installer: no component selection & no language dialog
+        self.assertNotIn("[Types]", text)
+        self.assertNotIn("[Components]", text)
+        self.assertNotIn("brazilianportuguese", text.lower())
+
         for required in (
-            'Name: "standard"',
-            'Name: "driveronly"',
-            'Name: "full"',
-            'Name: "custom"',
-            'Name: "driver"',
-            'Name: "viewer"',
-            'Name: "sdk"',
+            "ShowLanguageDialog=no",
+            'Name: "english"',
             "legacy_pscam_device.inf",
             "install_driver.ps1",
             "uninstall_driver.ps1",
@@ -130,6 +130,14 @@ class TestInstallerPackaging(unittest.TestCase):
             "WizardStyle=modern",
         ):
             self.assertIn(required, text, f"Missing expected entry in lpscam_sdk.iss: {required}")
+
+        # Zero references to external games (e.g. Legacy Lab) in UI or installer files
+        for folder in (ROOT_DIR / "ui", ROOT_DIR / "packaging" / "installer"):
+            for path in folder.rglob("*"):
+                if path.is_file() and path.suffix.lower() in (".py", ".iss", ".ps1"):
+                    content = path.read_text(encoding="utf-8", errors="ignore").lower()
+                    self.assertNotIn("legacy lab", content, f"Unexpected 'Legacy Lab' mention in {path}")
+                    self.assertNotIn("legacylab", content, f"Unexpected 'LegacyLab' mention in {path}")
 
     def test_sdk_staging_and_env_inf_resolution(self):
         from lpscam_sdk.driver_installer import OWN_INF_FILENAME, PS4DriverInstaller
