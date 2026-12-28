@@ -1,8 +1,8 @@
 /*
- * LPSCam.dll — Native C Client Library for LPSCamService
+ * LPSCam.dll — Native C Client Library for LPSCamService (API v2)
  *
- * Connects to \\.\pipe\LPSCamControl and maps Global\LPSCamVideo (read-only) with
- * lock-free seqlock verification and built-in YUY2->BGR24 conversion (zero external DLLs).
+ * Connects to \\.\pipe\LPSCamControl and maps Global\LPSCamVideo ('LPV1') and
+ * Global\LPSCamBody ('LPB1') read-only with lock-free atomic acquire seqlock verification.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -22,12 +22,24 @@
 using namespace lpscam;
 
 struct LPSCamClientOpaque {
-    HANDLE                   h_pipe   = INVALID_HANDLE_VALUE;
-    HANDLE                   h_map    = nullptr;
-    const uint8_t*           shm_base = nullptr;
-    const LPSCamVideoHeader* hdr      = nullptr;
-    HANDLE                   h_ev     = nullptr;
-    uint64_t                 last_seq = 0;
+    HANDLE                   h_pipe          = INVALID_HANDLE_VALUE;
+    bool                     shm_uses_global = false;
+
+    // Video SHM ('LPV1')
+    HANDLE                   h_map           = nullptr;
+    const uint8_t*           shm_base        = nullptr;
+    const LPSCamVideoHeader* hdr             = nullptr;
+    HANDLE                   h_ev            = nullptr;
+    uint64_t                 last_seq        = 0;
+
+    // Body SHM ('LPB1')
+    HANDLE                   h_body_map      = nullptr;
+    const uint8_t*           body_base       = nullptr;
+    const LPSCamBodyHeader*  body_hdr        = nullptr;
+    HANDLE                   h_body_ev       = nullptr;
+    uint64_t                 last_body_seq   = 0;
+    uint64_t                 last_mask_seq   = 0;
+
     std::vector<uint8_t>     scratch_left;
     std::vector<uint8_t>     scratch_right;
 };
@@ -41,7 +53,6 @@ static inline uint8_t clamp_u8(int v) {
 }
 
 static void yuy2_to_bgr24_plane(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h, uint32_t dst_stride) {
-    // BT.601 studio-swing integer conversion matching OpenCV COLOR_YUV2BGR_YUY2
     const uint32_t src_row_bytes = w * 2u;
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t* s = src + static_cast<size_t>(y) * src_row_bytes;
@@ -140,6 +151,38 @@ static bool open_video_shm(LPSCamClientOpaque* c, bool prefer_global, const IpcN
     return false;
 }
 
+static bool ensure_body_shm_open(LPSCamClientOpaque* c) {
+    if (c->body_hdr) return true;
+    IpcNames names = resolve_ipc_names();
+    auto try_open = [&](const std::wstring& map_name, const std::wstring& ev_name) -> bool {
+        HANDLE hm = OpenFileMappingW(FILE_MAP_READ, FALSE, map_name.c_str());
+        if (!hm) return false;
+        const uint8_t* view = reinterpret_cast<const uint8_t*>(
+            MapViewOfFile(hm, FILE_MAP_READ, 0, 0, LPSCAM_BODY_SHM_BYTES)
+        );
+        if (!view) {
+            CloseHandle(hm);
+            return false;
+        }
+        const auto* hdr = reinterpret_cast<const LPSCamBodyHeader*>(view);
+        if (hdr->magic != LPSCAM_BODY_MAGIC || hdr->version != LPSCAM_BODY_VERSION) {
+            UnmapViewOfFile(view);
+            CloseHandle(hm);
+            return false;
+        }
+        c->h_body_map = hm;
+        c->body_base  = view;
+        c->body_hdr   = hdr;
+        c->h_body_ev  = OpenEventW(SYNCHRONIZE, FALSE, ev_name.c_str());
+        return true;
+    };
+
+    if (c->shm_uses_global && try_open(names.shm_body_global, names.ev_body_global)) return true;
+    if (try_open(names.shm_body_local, names.ev_body_local)) return true;
+    if (!c->shm_uses_global && try_open(names.shm_body_global, names.ev_body_global)) return true;
+    return false;
+}
+
 static LPSCamStatus read_seqlock_yuy2_internal(
     LPSCamClientOpaque* c,
     uint8_t* left_dst,
@@ -153,7 +196,6 @@ static LPSCamStatus read_seqlock_yuy2_internal(
 
     const ULONGLONG deadline = GetTickCount64() + timeout_ms;
     while (true) {
-        // Pure read-only 64-bit atomic acquire load (safe on PAGE_READONLY FILE_MAP_READ views)
         uint64_t seq1 = __atomic_load_n(&c->hdr->seq, __ATOMIC_ACQUIRE);
 
         if (seq1 != 0u && (seq1 & 1u) == 0u && seq1 != c->last_seq) {
@@ -191,7 +233,7 @@ static LPSCamStatus read_seqlock_yuy2_internal(
                 }
                 return LPSCAM_OK;
             }
-            continue; // Writer updated mid-copy; retry immediately
+            continue;
         }
 
         const ULONGLONG now = GetTickCount64();
@@ -291,7 +333,8 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_Open(
 
     auto* client = new LPSCamClientOpaque();
     client->h_pipe = h_pipe;
-    if (!open_video_shm(client, resp.shm_uses_global != 0u, names)) {
+    client->shm_uses_global = (resp.shm_uses_global != 0u);
+    if (!open_video_shm(client, client->shm_uses_global, names)) {
         CloseHandle(h_pipe);
         delete client;
         return LPSCAM_ERR_INTERNAL;
@@ -303,6 +346,10 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_Open(
 
 LPSCAM_API void LPSCAM_CALL LPSCam_Close(LPSCamHandle handle) {
     if (!handle) return;
+    if (handle->h_body_ev) CloseHandle(handle->h_body_ev);
+    if (handle->body_base) UnmapViewOfFile(handle->body_base);
+    if (handle->h_body_map) CloseHandle(handle->h_body_map);
+
     if (handle->h_ev) CloseHandle(handle->h_ev);
     if (handle->shm_base) UnmapViewOfFile(handle->shm_base);
     if (handle->h_map) CloseHandle(handle->h_map);
@@ -367,8 +414,8 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadColorBgr(
     } else if (eye == LPSCAM_EYE_LEFT) {
         yuy2_to_bgr24_plane(handle->scratch_left.data(), dst_bgr, meta.width, meta.height, out_stride);
     } else {
-        yuy2_to_bgr24_plane(handle->scratch_left.data(),  dst_bgr,                      meta.width, meta.height, out_stride);
-        yuy2_to_bgr24_plane(handle->scratch_right.data(), dst_bgr + (meta.width * 3u),  meta.width, meta.height, out_stride);
+        yuy2_to_bgr24_plane(handle->scratch_left.data(),  dst_bgr,                     meta.width, meta.height, out_stride);
+        yuy2_to_bgr24_plane(handle->scratch_right.data(), dst_bgr + (meta.width * 3u), meta.width, meta.height, out_stride);
     }
 
     if (out_meta && out_meta->struct_size >= sizeof(LPSCamFrameMeta)) {
@@ -410,6 +457,126 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_SetVideoMode(
     LPSCamPipeResponse resp{};
     if (!pipe_transact(handle->h_pipe, req, resp)) return LPSCAM_ERR_NO_SERVICE;
     return static_cast<LPSCamStatus>(resp.status);
+}
+
+LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_EnableBodyTracking(LPSCamHandle handle, uint32_t enabled) {
+    if (!handle || handle->h_pipe == INVALID_HANDLE_VALUE) return LPSCAM_ERR_INVALID_ARG;
+
+    LPSCamPipeRequest req{};
+    req.magic   = LPSCAM_PIPE_MAGIC;
+    req.version = LPSCAM_PIPE_VERSION;
+    req.command = LPSCAM_CMD_ENABLE_BODY;
+    req.arg0    = enabled ? 1u : 0u;
+    req.pid     = GetCurrentProcessId();
+
+    LPSCamPipeResponse resp{};
+    if (!pipe_transact(handle->h_pipe, req, resp)) return LPSCAM_ERR_NO_SERVICE;
+    if (resp.status != LPSCAM_OK) return static_cast<LPSCamStatus>(resp.status);
+
+    if (enabled) {
+        if (!ensure_body_shm_open(handle)) return LPSCAM_ERR_INTERNAL;
+    }
+    return LPSCAM_OK;
+}
+
+LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadBodyFrame(
+    LPSCamHandle handle,
+    LPSCamBodyFrame* out_body,
+    uint32_t timeout_ms
+) {
+    if (!handle || !out_body || out_body->struct_size < sizeof(LPSCamBodyFrame)) {
+        return LPSCAM_ERR_INVALID_ARG;
+    }
+    if (!ensure_body_shm_open(handle)) return LPSCAM_ERR_NO_FRAME;
+
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    while (true) {
+        uint64_t seq1 = __atomic_load_n(&handle->body_hdr->seq, __ATOMIC_ACQUIRE);
+
+        if (seq1 != 0u && (seq1 & 1u) == 0u && seq1 != handle->last_body_seq) {
+            LPSCamBodyHeader snap = *handle->body_hdr;
+            if (snap.provider_id == LPSCAM_PROVIDER_NONE) {
+                return LPSCAM_ERR_NO_FRAME;
+            }
+            const uint32_t sz = out_body->struct_size;
+            out_body->struct_size         = sz;
+            out_body->flags               = snap.flags;
+            out_body->seq                 = seq1;
+            out_body->timestamp_us        = snap.timestamp_us;
+            out_body->source_video_seq    = snap.source_video_seq;
+            out_body->tracked_mask        = snap.tracked_mask;
+            out_body->active_body_clients = snap.active_body_clients;
+            out_body->provider_id         = snap.provider_id;
+            out_body->inference_ms        = snap.inference_ms;
+            std::memcpy(out_body->bodies, handle->body_base + LPSCAM_BODY_SLOTS_OFFSET, LPSCAM_BODY_SLOTS_BYTES);
+
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            uint64_t seq2 = __atomic_load_n(&handle->body_hdr->seq, __ATOMIC_ACQUIRE);
+            if (seq1 == seq2) {
+                handle->last_body_seq = seq2;
+                return LPSCAM_OK;
+            }
+            continue;
+        }
+
+        const ULONGLONG now = GetTickCount64();
+        if (timeout_ms == 0u || now >= deadline) {
+            return LPSCAM_ERR_NO_FRAME;
+        }
+        const DWORD rem = static_cast<DWORD>((std::min)(static_cast<ULONGLONG>(2u), deadline - now));
+        Sleep(rem > 0u ? rem : 1u);
+    }
+}
+
+LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadSilhouetteMask(
+    LPSCamHandle handle,
+    uint8_t* dst_mask,
+    uint32_t dst_bytes,
+    LPSCamMaskMeta* out_meta,
+    uint32_t timeout_ms
+) {
+    if (!handle || !dst_mask || dst_bytes < LPSCAM_MASK_BYTES) {
+        return LPSCAM_ERR_INVALID_ARG;
+    }
+    if (!ensure_body_shm_open(handle)) return LPSCAM_ERR_NO_FRAME;
+
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    while (true) {
+        uint64_t seq1 = __atomic_load_n(&handle->body_hdr->seq, __ATOMIC_ACQUIRE);
+
+        if (seq1 != 0u && (seq1 & 1u) == 0u && seq1 != handle->last_mask_seq) {
+            LPSCamBodyHeader snap = *handle->body_hdr;
+            if (snap.provider_id == LPSCAM_PROVIDER_NONE) {
+                return LPSCAM_ERR_NO_FRAME;
+            }
+            std::memcpy(dst_mask, handle->body_base + LPSCAM_BODY_MASK_OFFSET, LPSCAM_MASK_BYTES);
+
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            uint64_t seq2 = __atomic_load_n(&handle->body_hdr->seq, __ATOMIC_ACQUIRE);
+            if (seq1 == seq2) {
+                handle->last_mask_seq = seq2;
+                if (out_meta && out_meta->struct_size >= sizeof(LPSCamMaskMeta)) {
+                    out_meta->width            = snap.mask_width;
+                    out_meta->height           = snap.mask_height;
+                    out_meta->tracked_mask     = snap.tracked_mask;
+                    out_meta->provider_id      = snap.provider_id;
+                    out_meta->flags            = snap.flags;
+                    out_meta->seq              = seq2;
+                    out_meta->timestamp_us     = snap.timestamp_us;
+                    out_meta->source_video_seq = snap.source_video_seq;
+                }
+                return LPSCAM_OK;
+            }
+            continue;
+        }
+
+        const ULONGLONG now = GetTickCount64();
+        if (timeout_ms == 0u || now >= deadline) {
+            return LPSCAM_ERR_NO_FRAME;
+        }
+        const DWORD rem = static_cast<DWORD>((std::min)(static_cast<ULONGLONG>(2u), deadline - now));
+        Sleep(rem > 0u ? rem : 1u);
+    }
 }
 
 } // extern "C"

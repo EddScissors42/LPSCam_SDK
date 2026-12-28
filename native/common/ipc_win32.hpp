@@ -25,6 +25,10 @@ struct IpcNames {
     std::wstring shm_video_local;
     std::wstring ev_video_global;
     std::wstring ev_video_local;
+    std::wstring shm_body_global;
+    std::wstring shm_body_local;
+    std::wstring ev_body_global;
+    std::wstring ev_body_local;
     std::wstring ev_stop_global;
     std::wstring ev_stop_local;
     bool custom_namespace = false;
@@ -58,6 +62,10 @@ inline IpcNames resolve_ipc_names() {
     names.shm_video_local  = L"Local\\LPSCamVideo" + suf;
     names.ev_video_global  = L"Global\\LPSCamVideoReady" + suf;
     names.ev_video_local   = L"Local\\LPSCamVideoReady" + suf;
+    names.shm_body_global  = L"Global\\LPSCamBody" + suf;
+    names.shm_body_local   = L"Local\\LPSCamBody" + suf;
+    names.ev_body_global   = L"Global\\LPSCamBodyReady" + suf;
+    names.ev_body_local    = L"Local\\LPSCamBodyReady" + suf;
     names.ev_stop_global   = L"Global\\LPSCamServiceStop" + suf;
     names.ev_stop_local    = L"Local\\LPSCamServiceStop" + suf;
     return names;

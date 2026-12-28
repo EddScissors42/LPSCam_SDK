@@ -34,6 +34,9 @@ REQUIRED_DLL_EXPORTS = (
     "LPSCam_ReadColorBgr",
     "LPSCam_SetLed",
     "LPSCam_SetVideoMode",
+    "LPSCam_EnableBodyTracking",
+    "LPSCam_ReadBodyFrame",
+    "LPSCam_ReadSilhouetteMask",
 )
 
 
@@ -113,6 +116,7 @@ def build_all(out_dir: Path) -> dict[str, Path]:
         "-static-libstdc++",
         f"-I{NATIVE_DIR / 'include'}",
         f"-I{NATIVE_DIR / 'common'}",
+        "-isystem", str(NATIVE_DIR / "third_party" / "onnxruntime"),
     ]
 
     # 1. LPSCamService.exe

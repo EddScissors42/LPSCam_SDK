@@ -8,3 +8,6 @@ EXPORTS
     LPSCam_ReadColorBgr
     LPSCam_SetLed
     LPSCam_SetVideoMode
+    LPSCam_EnableBodyTracking
+    LPSCam_ReadBodyFrame
+    LPSCam_ReadSilhouetteMask

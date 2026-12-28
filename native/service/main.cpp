@@ -1,12 +1,13 @@
 /*
- * LPSCamService.exe — Native PlayStation 4 Camera Multi-Client Frame Broker (C++20)
+ * LPSCamService.exe — Native PlayStation 4 Camera Multi-Client Frame & Body Broker (C++20)
  *
- * Responsibilities (Milestone 1):
+ * Responsibilities:
  *   - Hosts \\.\pipe\LPSCamControl (refcounted multi-client control channel)
  *   - Publishes zero-copy stereo L+R YUY2 frames to Global\LPSCamVideo ('LPV1', seqlock)
- *   - Opens OV580 WinUSB 8-URB isochronous capture ONLY while active_clients > 0
- *   - Immediately turns off front LED & releases USB handle when last client disconnects/crashes
- *   - Supports --managed (supervised by LPSCamMonitor), --console, --test-synthetic, --version
+ *   - Publishes on-demand ONNX Runtime body tracking & 320x240 silhouette to Global\LPSCamBody ('LPB1')
+ *   - Opens OV580 WinUSB 8-URB capture ONLY while active_clients > 0
+ *   - Loads onnxruntime.dll + pose_landmark_full.onnx ONLY while body_clients > 0 (unloads on 0)
+ *   - Immediately releases USB & ONNX resources when last client disconnects or crashes
  *
  * SPDX-License-Identifier: MIT
  */
@@ -28,12 +29,13 @@
 #include "../include/lpscam_ipc.h"
 #include "../common/ipc_win32.hpp"
 #include "../common/winusb_ov580.hpp"
+#include "onnx_backend.hpp"
 
 using namespace lpscam;
 
 namespace {
 
-constexpr const char* kServiceVersion = "LPSCamService v0.1.0";
+constexpr const char* kServiceVersion = "LPSCamService v0.2.0";
 
 std::atomic<bool>     g_shutdown{ false };
 HANDLE                g_stop_event = nullptr;
@@ -42,13 +44,22 @@ bool                  g_managed_mode = false;
 bool                  g_shm_uses_global = false;
 
 IpcNames              g_names;
+
+// Video SHM ('LPV1')
 HANDLE                g_h_map = nullptr;
 uint8_t*              g_shm_base = nullptr;
 LPSCamVideoHeader*    g_hdr = nullptr;
 HANDLE                g_ev_video_ready = nullptr;
 
+// Body SHM ('LPB1')
+HANDLE                g_h_body_map = nullptr;
+uint8_t*              g_body_base = nullptr;
+LPSCamBodyHeader*     g_body_hdr = nullptr;
+HANDLE                g_ev_body_ready = nullptr;
+
 std::mutex            g_state_mtx;
 uint32_t              g_active_clients = 0;
+uint32_t              g_body_clients = 0;
 uint32_t              g_req_w = 1280;
 uint32_t              g_req_h = 800;
 uint32_t              g_req_fps = 60;
@@ -59,6 +70,10 @@ std::atomic<bool>     g_capture_stop{ false };
 std::atomic<bool>     g_capture_active{ false };
 std::atomic<uint32_t> g_device_state{ LPSCAM_STATE_READY };
 std::thread           g_capture_thread;
+
+std::atomic<bool>     g_body_stop{ false };
+std::atomic<int>      g_body_init_state{ 0 }; // 0=idle, 1=ready, -1=unavailable
+std::thread           g_body_thread;
 
 static void write_u16_le(uint8_t* dst, uint16_t v) {
     dst[0] = static_cast<uint8_t>(v & 0xFFu);
@@ -112,6 +127,26 @@ static void publish_metadata_only(uint32_t state, uint32_t clients, bool led) {
     g_hdr->flags = flags;
 }
 
+static void reset_body_shm_idle() {
+    if (!g_body_hdr) return;
+    ResetEvent(g_ev_body_ready);
+    uint64_t next_seq = g_body_hdr->seq + 1u;
+    if ((next_seq & 1u) == 0u) ++next_seq;
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_body_hdr->seq), static_cast<LONG64>(next_seq));
+    MemoryBarrier();
+
+    std::memset(g_body_base + LPSCAM_BODY_SLOTS_OFFSET, 0, LPSCAM_BODY_SLOTS_BYTES + LPSCAM_MASK_BYTES);
+    g_body_hdr->tracked_mask        = 0u;
+    g_body_hdr->active_body_clients = 0u;
+    g_body_hdr->provider_id         = LPSCAM_PROVIDER_NONE;
+    g_body_hdr->inference_ms        = 0.0f;
+    g_body_hdr->flags               = 0u;
+    g_body_hdr->timestamp_us        = monotonic_us();
+
+    MemoryBarrier();
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_body_hdr->seq), static_cast<LONG64>(next_seq + 1u));
+}
+
 static bool init_shared_memory() {
     SecurityAttributesGuard sa_shm(SDDL_SHM_READONLY);
     SecurityAttributesGuard sa_ev(SDDL_EVENT_WAITONLY);
@@ -125,6 +160,11 @@ static bool init_shared_memory() {
         if (g_h_map) {
             g_shm_uses_global = true;
             g_ev_video_ready = CreateEventW(sa_ev.get(), TRUE, FALSE, g_names.ev_video_global.c_str());
+            g_h_body_map = CreateFileMappingW(
+                INVALID_HANDLE_VALUE, sa_shm.get(), PAGE_READWRITE, 0,
+                LPSCAM_BODY_SHM_BYTES, g_names.shm_body_global.c_str()
+            );
+            g_ev_body_ready = CreateEventW(sa_ev.get(), TRUE, FALSE, g_names.ev_body_global.c_str());
         }
     }
     if (!g_h_map) {
@@ -135,21 +175,23 @@ static bool init_shared_memory() {
         );
         if (!g_h_map) return false;
         g_ev_video_ready = CreateEventW(nullptr, TRUE, FALSE, g_names.ev_video_local.c_str());
+        g_h_body_map = CreateFileMappingW(
+            INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+            LPSCAM_BODY_SHM_BYTES, g_names.shm_body_local.c_str()
+        );
+        g_ev_body_ready = CreateEventW(nullptr, TRUE, FALSE, g_names.ev_body_local.c_str());
     }
-    if (!g_ev_video_ready) {
-        CloseHandle(g_h_map);
-        g_h_map = nullptr;
+    if (!g_ev_video_ready || !g_h_body_map || !g_ev_body_ready) {
         return false;
     }
 
     g_shm_base = reinterpret_cast<uint8_t*>(
         MapViewOfFile(g_h_map, FILE_MAP_ALL_ACCESS, 0, 0, LPSCAM_VIDEO_SHM_BYTES)
     );
-    if (!g_shm_base) {
-        CloseHandle(g_ev_video_ready);
-        CloseHandle(g_h_map);
-        g_ev_video_ready = nullptr;
-        g_h_map = nullptr;
+    g_body_base = reinterpret_cast<uint8_t*>(
+        MapViewOfFile(g_h_body_map, FILE_MAP_ALL_ACCESS, 0, 0, LPSCAM_BODY_SHM_BYTES)
+    );
+    if (!g_shm_base || !g_body_base) {
         return false;
     }
 
@@ -169,30 +211,39 @@ static bool init_shared_memory() {
     g_hdr->active_clients = 0;
     g_hdr->left_offset    = LPSCAM_VIDEO_LEFT_OFFSET;
     g_hdr->right_offset   = LPSCAM_VIDEO_RIGHT_OFFSET;
+
+    std::memset(g_body_base, 0, LPSCAM_BODY_SHM_BYTES);
+    g_body_hdr = reinterpret_cast<LPSCamBodyHeader*>(g_body_base);
+    g_body_hdr->magic               = LPSCAM_BODY_MAGIC;
+    g_body_hdr->version             = LPSCAM_BODY_VERSION;
+    g_body_hdr->header_size         = LPSCAM_BODY_HEADER_SIZE;
+    g_body_hdr->flags               = 0u;
+    g_body_hdr->seq                 = 0u;
+    g_body_hdr->timestamp_us        = monotonic_us();
+    g_body_hdr->source_video_seq    = 0u;
+    g_body_hdr->tracked_mask        = 0u;
+    g_body_hdr->active_body_clients = 0u;
+    g_body_hdr->provider_id         = LPSCAM_PROVIDER_NONE;
+    g_body_hdr->inference_ms        = 0.0f;
+    g_body_hdr->mask_width          = LPSCAM_MASK_WIDTH;
+    g_body_hdr->mask_height         = LPSCAM_MASK_HEIGHT;
     return true;
 }
 
 static void cleanup_shared_memory() {
-    if (g_shm_base) {
-        UnmapViewOfFile(g_shm_base);
-        g_shm_base = nullptr;
-        g_hdr = nullptr;
-    }
-    if (g_ev_video_ready) {
-        CloseHandle(g_ev_video_ready);
-        g_ev_video_ready = nullptr;
-    }
-    if (g_h_map) {
-        CloseHandle(g_h_map);
-        g_h_map = nullptr;
-    }
+    if (g_body_base)     { UnmapViewOfFile(g_body_base); g_body_base = nullptr; g_body_hdr = nullptr; }
+    if (g_ev_body_ready) { CloseHandle(g_ev_body_ready); g_ev_body_ready = nullptr; }
+    if (g_h_body_map)    { CloseHandle(g_h_body_map);    g_h_body_map = nullptr; }
+
+    if (g_shm_base)       { UnmapViewOfFile(g_shm_base);  g_shm_base = nullptr; g_hdr = nullptr; }
+    if (g_ev_video_ready) { CloseHandle(g_ev_video_ready); g_ev_video_ready = nullptr; }
+    if (g_h_map)          { CloseHandle(g_h_map);         g_h_map = nullptr; }
 }
 
 // ============================================================================
 // Synthetic Stereo YUY2 Generator (CI & Multi-Client Tests Without USB)
 // ============================================================================
 static void fill_synthetic_yuy2_eye(uint8_t* dst, uint32_t w, uint32_t h, uint32_t frame_idx, bool is_right) {
-    // Distinct deterministic YUY2 patterns for Left (cool blue/cyan) and Right (warm green/amber)
     const uint8_t base_u = is_right ? 90u : 175u;
     const uint8_t base_v = is_right ? 160u : 95u;
     const uint32_t bar_x = ((frame_idx * 16u) % (w > 64u ? (w - 64u) : 1u)) & ~1u;
@@ -232,7 +283,7 @@ static void run_synthetic_capture_loop() {
 
         ResetEvent(g_ev_video_ready);
         uint64_t next_seq = g_hdr->seq + 1u;
-        if ((next_seq & 1u) == 0u) ++next_seq; // odd = writing
+        if ((next_seq & 1u) == 0u) ++next_seq;
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_hdr->seq), static_cast<LONG64>(next_seq));
         MemoryBarrier();
 
@@ -260,6 +311,216 @@ static void run_synthetic_capture_loop() {
     g_capture_active.store(false);
     g_device_state.store(LPSCAM_STATE_READY);
     publish_metadata_only(LPSCAM_STATE_READY, 0, false);
+}
+
+// ============================================================================
+// On-Demand Body Tracking Thread (Global\LPSCamBody 'LPB1')
+// ============================================================================
+static void publish_body_to_shm(
+    const LPSCamBodySlot& slot0,
+    const uint8_t* mask_320x240,
+    uint64_t source_video_seq,
+    uint32_t provider_id,
+    float inference_ms,
+    bool is_synthetic
+) {
+    uint32_t body_clients = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mtx);
+        body_clients = g_body_clients;
+    }
+
+    ResetEvent(g_ev_body_ready);
+    uint64_t next_seq = g_body_hdr->seq + 1u;
+    if ((next_seq & 1u) == 0u) ++next_seq;
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_body_hdr->seq), static_cast<LONG64>(next_seq));
+    MemoryBarrier();
+
+    auto* slots = reinterpret_cast<LPSCamBodySlot*>(g_body_base + LPSCAM_BODY_SLOTS_OFFSET);
+    std::memset(slots, 0, LPSCAM_BODY_SLOTS_BYTES);
+    slots[0] = slot0;
+
+    uint8_t* mask_dst = g_body_base + LPSCAM_BODY_MASK_OFFSET;
+    if (mask_320x240) {
+        std::memcpy(mask_dst, mask_320x240, LPSCAM_MASK_BYTES);
+    } else {
+        std::memset(mask_dst, 0, LPSCAM_MASK_BYTES);
+    }
+
+    g_body_hdr->timestamp_us        = monotonic_us();
+    g_body_hdr->source_video_seq    = source_video_seq;
+    g_body_hdr->tracked_mask        = slot0.tracked ? 1u : 0u;
+    g_body_hdr->active_body_clients = body_clients;
+    g_body_hdr->provider_id         = provider_id;
+    g_body_hdr->inference_ms        = inference_ms;
+    g_body_hdr->mask_width          = LPSCAM_MASK_WIDTH;
+    g_body_hdr->mask_height         = LPSCAM_MASK_HEIGHT;
+    uint32_t flags = mask_320x240 ? LPSCAM_BODY_FLAG_MASK_VALID : 0u;
+    if (is_synthetic) flags |= LPSCAM_BODY_FLAG_SYNTHETIC;
+    g_body_hdr->flags = flags;
+
+    MemoryBarrier();
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_body_hdr->seq), static_cast<LONG64>(next_seq + 1u));
+    SetEvent(g_ev_body_ready);
+}
+
+static void fill_synthetic_body(uint32_t tick, LPSCamBodySlot& slot, uint8_t* mask_320x240) {
+    std::memset(&slot, 0, sizeof(slot));
+    slot.tracked        = 1u;
+    slot.body_id        = 1u;
+    slot.depth_source   = LPSCAM_DEPTH_MONOCULAR;
+    slot.presence_score = 0.96f;
+    slot.center_x_m     = 0.0f;
+    slot.center_y_m     = 0.05f;
+    slot.depth_m        = 2.10f;
+    slot.bbox[0]        = 0.30f;
+    slot.bbox[1]        = 0.14f;
+    slot.bbox[2]        = 0.70f;
+    slot.bbox[3]        = 0.92f;
+
+    const float wave = 0.06f * std::sin(static_cast<float>(tick) * 0.25f);
+    slot.energy_raw  = std::fabs(wave) * 10.0f;
+    slot.energy_norm = std::clamp(slot.energy_raw, 0.0f, 1.0f);
+
+    auto set_lm = [&](uint32_t idx, float x, float y, float z) {
+        slot.landmarks[idx] = { x, y, z, 0.95f, 0.95f };
+        slot.world_landmarks[idx] = { (x - 0.5f) * 1.6f, (0.55f - y) * 1.6f, z };
+    };
+
+    // Head (0..10)
+    for (uint32_t i = 0; i <= 10; ++i) set_lm(i, 0.50f, 0.20f, -0.05f);
+    // Shoulders & Arms (11..22)
+    set_lm(11, 0.42f, 0.34f, 0.0f);
+    set_lm(12, 0.58f, 0.34f, 0.0f);
+    set_lm(13, 0.35f, 0.46f + wave * 0.5f, -0.04f);
+    set_lm(14, 0.65f, 0.46f - wave * 0.5f, -0.04f);
+    set_lm(15, 0.31f, 0.56f + wave, -0.08f);
+    set_lm(16, 0.69f, 0.56f - wave, -0.08f);
+    for (uint32_t i = 17; i <= 22; i += 2) set_lm(i, 0.30f, 0.58f + wave, -0.09f);
+    for (uint32_t i = 18; i <= 22; i += 2) set_lm(i, 0.70f, 0.58f - wave, -0.09f);
+    // Hips & Legs (23..32)
+    set_lm(23, 0.45f, 0.56f, 0.0f);
+    set_lm(24, 0.55f, 0.56f, 0.0f);
+    set_lm(25, 0.44f, 0.74f, 0.02f);
+    set_lm(26, 0.56f, 0.74f, 0.02f);
+    set_lm(27, 0.44f, 0.90f, 0.04f);
+    set_lm(28, 0.56f, 0.90f, 0.04f);
+    set_lm(29, 0.43f, 0.92f, 0.05f);
+    set_lm(30, 0.57f, 0.92f, 0.05f);
+    set_lm(31, 0.42f, 0.92f, 0.02f);
+    set_lm(32, 0.58f, 0.92f, 0.02f);
+
+    // Oval person silhouette mask in 320x240
+    std::memset(mask_320x240, 0, LPSCAM_MASK_BYTES);
+    for (uint32_t y = 32; y < 224; ++y) {
+        float dy = (static_cast<float>(y) - 128.0f) / 92.0f;
+        uint8_t* row = mask_320x240 + static_cast<size_t>(y) * LPSCAM_MASK_WIDTH;
+        for (uint32_t x = 96; x < 224; ++x) {
+            float dx = (static_cast<float>(x) - 160.0f) / 56.0f;
+            if (dx * dx + dy * dy <= 1.0f) row[x] = 1u;
+        }
+    }
+}
+
+static bool copy_latest_right_yuy2_from_shm(
+    uint64_t& last_video_seq,
+    std::vector<uint8_t>& dst,
+    uint32_t& out_w,
+    uint32_t& out_h
+) {
+    if (!g_hdr) return false;
+    uint64_t seq1 = __atomic_load_n(&g_hdr->seq, __ATOMIC_ACQUIRE);
+    if (seq1 == 0u || (seq1 & 1u) != 0u || seq1 == last_video_seq) return false;
+
+    LPSCamVideoHeader snap = *g_hdr;
+    if (snap.width == 0u || snap.height == 0u || snap.width > LPSCAM_MAX_WIDTH || snap.height > LPSCAM_MAX_HEIGHT) {
+        return false;
+    }
+    const uint32_t bytes = snap.width * snap.height * 2u;
+    if (dst.size() < bytes) dst.resize(bytes);
+    std::memcpy(dst.data(), g_shm_base + snap.right_offset, bytes);
+
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    uint64_t seq2 = __atomic_load_n(&g_hdr->seq, __ATOMIC_ACQUIRE);
+    if (seq1 != seq2) return false;
+
+    last_video_seq = seq2;
+    out_w = snap.width;
+    out_h = snap.height;
+    return true;
+}
+
+static void run_body_tracking_loop() {
+    std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
+
+    if (g_synthetic_mode) {
+        g_body_init_state.store(1);
+        uint32_t tick = 0;
+        uint64_t last_vseq = 0;
+        while (!g_body_stop.load() && !g_shutdown.load()) {
+            uint64_t cur_vseq = g_hdr ? __atomic_load_n(&g_hdr->seq, __ATOMIC_ACQUIRE) : 0u;
+            if (cur_vseq > 0u && (cur_vseq & 1u) == 0u && cur_vseq != last_vseq) {
+                last_vseq = cur_vseq;
+                LPSCamBodySlot slot{};
+                fill_synthetic_body(++tick, slot, mask_buf.data());
+                publish_body_to_shm(slot, mask_buf.data(), cur_vseq, LPSCAM_PROVIDER_SYNTHETIC, 1.5f, true);
+            } else {
+                Sleep(8);
+            }
+        }
+        reset_body_shm_idle();
+        g_body_init_state.store(0);
+        return;
+    }
+
+    // Real ONNX Runtime backend (RAII unloads session & DLL cleanly on thread exit)
+    OnnxPoseBackend backend;
+    if (!backend.initialize()) {
+        g_body_init_state.store(-1);
+        reset_body_shm_idle();
+        return;
+    }
+    g_body_init_state.store(1);
+
+    std::vector<uint8_t> yuy2_copy;
+    uint64_t last_vseq = 0;
+    uint32_t w = 0, h = 0;
+
+    while (!g_body_stop.load() && !g_shutdown.load()) {
+        if (!copy_latest_right_yuy2_from_shm(last_vseq, yuy2_copy, w, h)) {
+            Sleep(4);
+            continue;
+        }
+        LPSCamBodySlot slot{};
+        float infer_ms = 0.0f;
+        if (backend.infer_yuy2(yuy2_copy.data(), w, h, slot, mask_buf.data(), infer_ms)) {
+            publish_body_to_shm(slot, mask_buf.data(), last_vseq, backend.provider_id(), infer_ms, false);
+        }
+    }
+
+    reset_body_shm_idle();
+    g_body_init_state.store(0);
+}
+
+static void start_body_locked() {
+    if (g_body_thread.joinable()) return;
+    g_body_stop.store(false);
+    g_body_init_state.store(0);
+    g_body_thread = std::thread(run_body_tracking_loop);
+}
+
+static void stop_body_unlocked() {
+    g_body_stop.store(true);
+    std::thread to_join;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mtx);
+        if (g_body_thread.joinable()) {
+            to_join = std::move(g_body_thread);
+        }
+    }
+    if (to_join.joinable()) {
+        to_join.join();
+    }
 }
 
 // ============================================================================
@@ -319,8 +580,8 @@ struct Ov580Session {
         if (!h_vs || !api.ControlTransfer) return false;
 
         uint8_t probe[26] = {};
-        write_u16_le(probe + 0, 0x0001u); // bmHint: keep interval
-        probe[2] = 1u;                    // bFormatIndex = YUY2
+        write_u16_le(probe + 0, 0x0001u);
+        probe[2] = 1u;
         probe[3] = g.frame_index;
         write_u32_le(probe + 4, g.interval_100ns);
         write_u32_le(probe + 18, g.frame_bytes());
@@ -407,7 +668,6 @@ struct Ov580Session {
 
         IspGeometry g = find_isp_geometry(w, h, fps);
         if (!bring_up_isp(g)) {
-            // Fallback to 640x400@60 if 1280x800 fails on USB bandwidth
             if (!bring_up_isp(find_isp_geometry(640, 400, 60))) {
                 close();
                 return false;
@@ -426,18 +686,9 @@ struct Ov580Session {
         if (h_vc) {
             set_led(false);
         }
-        if (h_vs) {
-            api.Free(h_vs);
-            h_vs = nullptr;
-        }
-        if (h_vc) {
-            api.Free(h_vc);
-            h_vc = nullptr;
-        }
-        if (h_file != INVALID_HANDLE_VALUE) {
-            CloseHandle(h_file);
-            h_file = INVALID_HANDLE_VALUE;
-        }
+        if (h_vs) { api.Free(h_vs); h_vs = nullptr; }
+        if (h_vc) { api.Free(h_vc); h_vc = nullptr; }
+        if (h_file != INVALID_HANDLE_VALUE) { CloseHandle(h_file); h_file = INVALID_HANDLE_VALUE; }
     }
 };
 
@@ -601,7 +852,6 @@ static void run_real_ov580_capture_loop() {
                 }
             }
 
-            // Re-submit URB immediately to maintain smooth 8-URB ring
             ResetEvent(evs[cur_urb]);
             BOOL ok_resub = api.ReadIsochPipeAsap(
                 isoch_handles[cur_urb], 0u, xfer_bytes, TRUE,
@@ -613,7 +863,6 @@ static void run_real_ov580_capture_loop() {
             cur_urb = (cur_urb + 1u) % ISO_NUM_TRANSFERS;
         }
 
-        // Clean abort & unregister before freeing session
         if (api.AbortPipe) api.AbortPipe(sess.h_vs, ISO_ENDPOINT_IN);
         for (uint32_t i = 0; i < ISO_NUM_TRANSFERS; ++i) {
             if (evs[i]) WaitForSingleObject(evs[i], 200);
@@ -658,7 +907,7 @@ static void stop_capture_unlocked() {
 }
 
 // ============================================================================
-// Named Pipe Client Handler (Refcount & Crash Auto-Release)
+// Named Pipe Client Handler (Refcount & Crash Auto-Release for Video + Body)
 // ============================================================================
 static bool pipe_read_overlapped(HANDLE h_pipe, void* buf, DWORD len) {
     OVERLAPPED ovl{};
@@ -714,11 +963,12 @@ static bool pipe_write_overlapped(HANDLE h_pipe, const void* buf, DWORD len) {
 
 static void handle_pipe_client(HANDLE h_pipe) {
     bool is_video_client = false;
+    bool is_body_client  = false;
 
     while (!g_shutdown.load()) {
         LPSCamPipeRequest req{};
         if (!pipe_read_overlapped(h_pipe, &req, sizeof(req))) {
-            break; // Client closed or crashed
+            break;
         }
 
         LPSCamPipeResponse resp{};
@@ -750,7 +1000,6 @@ static void handle_pipe_client(HANDLE h_pipe) {
                         }
                     }
                     if (need_wait_ready) {
-                        // Brief wait so device_state reflects live capture or NO_DEVICE quickly
                         ULONGLONG dl = GetTickCount64() + 1200u;
                         while (!g_capture_active.load() && GetTickCount64() < dl && !g_shutdown.load()) {
                             Sleep(25);
@@ -783,7 +1032,55 @@ static void handle_pipe_client(HANDLE h_pipe) {
                     break;
                 }
                 case LPSCAM_CMD_ENABLE_BODY: {
-                    resp.status = LPSCAM_ERR_UNSUPPORTED;
+                    bool want = (req.arg0 != 0u);
+                    if (want) {
+                        bool wait_init = false;
+                        {
+                            std::lock_guard<std::mutex> lk(g_state_mtx);
+                            if (!is_body_client) {
+                                is_body_client = true;
+                                ++g_body_clients;
+                                if (g_body_clients == 1u) {
+                                    start_body_locked();
+                                    wait_init = true;
+                                }
+                            }
+                        }
+                        if (wait_init) {
+                            ULONGLONG dl = GetTickCount64() + 5000u;
+                            while (g_body_init_state.load() == 0 && GetTickCount64() < dl && !g_shutdown.load()) {
+                                Sleep(20);
+                            }
+                        }
+                        if (g_body_init_state.load() != 1) {
+                            bool stop_it = false;
+                            {
+                                std::lock_guard<std::mutex> lk(g_state_mtx);
+                                if (is_body_client) {
+                                    is_body_client = false;
+                                    if (g_body_clients > 0u) --g_body_clients;
+                                    stop_it = (g_body_clients == 0u);
+                                }
+                            }
+                            if (stop_it) stop_body_unlocked();
+                            resp.status = LPSCAM_ERR_UNSUPPORTED;
+                        } else {
+                            resp.status = LPSCAM_OK;
+                        }
+                    } else {
+                        bool stop_it = false;
+                        {
+                            std::lock_guard<std::mutex> lk(g_state_mtx);
+                            if (is_body_client) {
+                                is_body_client = false;
+                                if (g_body_clients > 0u) --g_body_clients;
+                                if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients;
+                                stop_it = (g_body_clients == 0u);
+                            }
+                        }
+                        if (stop_it) stop_body_unlocked();
+                        resp.status = LPSCAM_OK;
+                    }
                     break;
                 }
                 default:
@@ -810,6 +1107,19 @@ static void handle_pipe_client(HANDLE h_pipe) {
 
     DisconnectNamedPipe(h_pipe);
     CloseHandle(h_pipe);
+
+    if (is_body_client) {
+        bool should_stop_body = false;
+        {
+            std::lock_guard<std::mutex> lk(g_state_mtx);
+            if (g_body_clients > 0u) --g_body_clients;
+            if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients;
+            should_stop_body = (g_body_clients == 0u);
+        }
+        if (should_stop_body) {
+            stop_body_unlocked();
+        }
+    }
 
     if (is_video_client) {
         bool should_stop_capture = false;
@@ -869,6 +1179,7 @@ int wmain(int argc, wchar_t** argv) {
 
     if (!init_shared_memory()) {
         std::fprintf(stderr, "[LPSCamService] Failed to initialize shared memory (err=%lu)\n", GetLastError());
+        cleanup_shared_memory();
         CloseHandle(g_stop_event);
         return 2;
     }
@@ -919,6 +1230,7 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
 
+    stop_body_unlocked();
     stop_capture_unlocked();
     cleanup_shared_memory();
     CloseHandle(g_stop_event);

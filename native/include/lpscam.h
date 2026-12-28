@@ -4,6 +4,9 @@
  * Official native runtime interface for the PlayStation 4 Camera on Windows
  * (CUH-ZEY1 / CUH-ZEY2 — OV580 + Dual OV9713). Zero Kinect20.dll emulation.
  *
+ * API v1: Stereo YUY2 / BGR24 video capture, LED & mode control
+ * API v2: On-demand ONNX Runtime Body Tracking (33 landmarks + 320x240 silhouette)
+ *
  * SPDX-License-Identifier: MIT
  */
 #ifndef LPSCAM_H
@@ -27,11 +30,17 @@ extern "C" {
   #define LPSCAM_CALL
 #endif
 
-#define LPSCAM_API_VERSION 1u
+#define LPSCAM_API_VERSION 2u
 
-#define LPSCAM_MAX_WIDTH   1280u
-#define LPSCAM_MAX_HEIGHT  800u
+#define LPSCAM_MAX_WIDTH          1280u
+#define LPSCAM_MAX_HEIGHT         800u
 #define LPSCAM_MAX_EYE_YUY2_BYTES (LPSCAM_MAX_WIDTH * LPSCAM_MAX_HEIGHT * 2u)
+
+#define LPSCAM_MAX_BODIES         4u
+#define LPSCAM_LANDMARK_COUNT     33u
+#define LPSCAM_MASK_WIDTH         320u
+#define LPSCAM_MASK_HEIGHT        240u
+#define LPSCAM_MASK_BYTES         (LPSCAM_MASK_WIDTH * LPSCAM_MASK_HEIGHT)
 
 typedef struct LPSCamClientOpaque* LPSCamHandle;
 
@@ -59,6 +68,19 @@ typedef enum LPSCamEye {
     LPSCAM_EYE_LEFT     = 1,
     LPSCAM_EYE_BOTH_SBS = 2
 } LPSCamEye;
+
+typedef enum LPSCamBodyProvider {
+    LPSCAM_PROVIDER_NONE      = 0,
+    LPSCAM_PROVIDER_CPU       = 1,
+    LPSCAM_PROVIDER_DIRECTML  = 2,
+    LPSCAM_PROVIDER_SYNTHETIC = 3
+} LPSCamBodyProvider;
+
+typedef enum LPSCamDepthSource {
+    LPSCAM_DEPTH_NONE      = 0,
+    LPSCAM_DEPTH_MONOCULAR = 1,
+    LPSCAM_DEPTH_STEREO    = 2
+} LPSCamDepthSource;
 
 typedef struct LPSCamOpenConfig {
     uint32_t struct_size; /* Must be sizeof(LPSCamOpenConfig) */
@@ -93,7 +115,66 @@ typedef struct LPSCamFrameMeta {
     uint64_t timestamp_us; /* Monotonic timestamp (us)        */
 } LPSCamFrameMeta;
 
-/* Returns LPSCAM_API_VERSION (1). */
+#pragma pack(push, 1)
+
+typedef struct LPSCamLandmark {
+    float x;          /* Normalized image X [0.0..1.0] in source camera eye */
+    float y;          /* Normalized image Y [0.0..1.0] in source camera eye */
+    float z;          /* Relative depth (negative = closer to camera)       */
+    float visibility; /* [0.0..1.0]                                         */
+    float presence;   /* [0.0..1.0]                                         */
+} LPSCamLandmark;     /* 20 bytes */
+
+typedef struct LPSCamWorldPoint {
+    float x; /* Metric world X (meters, hip-centered) */
+    float y; /* Metric world Y (meters, +Y up)        */
+    float z; /* Metric world Z (meters, +Z away)      */
+} LPSCamWorldPoint; /* 12 bytes */
+
+typedef struct LPSCamBodySlot {
+    uint32_t         tracked;         /* 1 if slot holds a tracked body   */
+    uint32_t         body_id;         /* Stable ID across frames          */
+    uint32_t         depth_source;    /* LPSCamDepthSource                */
+    uint32_t         reserved0;
+    float            presence_score;  /* Overall pose confidence [0..1]   */
+    float            center_x_m;      /* Estimated horizontal pos (m)     */
+    float            center_y_m;      /* Estimated vertical pos (m)       */
+    float            depth_m;         /* Estimated distance to camera (m) */
+    float            bbox[4];         /* [x_min, y_min, x_max, y_max]     */
+    float            energy_raw;      /* Raw per-frame body motion energy */
+    float            energy_norm;     /* Normalized motion energy [0..1]  */
+    LPSCamLandmark   landmarks[LPSCAM_LANDMARK_COUNT];
+    LPSCamWorldPoint world_landmarks[LPSCAM_LANDMARK_COUNT];
+} LPSCamBodySlot; /* 1112 bytes */
+
+#pragma pack(pop)
+
+typedef struct LPSCamBodyFrame {
+    uint32_t       struct_size;         /* Must be sizeof(LPSCamBodyFrame)  */
+    uint32_t       flags;               /* Body frame flags                 */
+    uint64_t       seq;                 /* Monotonic body sequence number   */
+    uint64_t       timestamp_us;        /* Monotonic timestamp (us)         */
+    uint64_t       source_video_seq;    /* Source video frame seq           */
+    uint32_t       tracked_mask;        /* Bitmask (bits 0..3 for slots)    */
+    uint32_t       active_body_clients; /* Active body tracking clients     */
+    uint32_t       provider_id;         /* LPSCamBodyProvider               */
+    float          inference_ms;        /* Last ONNX inference time (ms)    */
+    LPSCamBodySlot bodies[LPSCAM_MAX_BODIES];
+} LPSCamBodyFrame;
+
+typedef struct LPSCamMaskMeta {
+    uint32_t struct_size;      /* Must be sizeof(LPSCamMaskMeta)     */
+    uint32_t width;            /* 320                                */
+    uint32_t height;           /* 240                                */
+    uint32_t tracked_mask;     /* Bitmask of players in mask         */
+    uint32_t provider_id;      /* LPSCamBodyProvider                 */
+    uint32_t flags;            /* Body frame flags                   */
+    uint64_t seq;              /* Monotonic body sequence number     */
+    uint64_t timestamp_us;     /* Monotonic timestamp (us)           */
+    uint64_t source_video_seq; /* Source video frame seq             */
+} LPSCamMaskMeta;
+
+/* Returns LPSCAM_API_VERSION (2). */
 LPSCAM_API uint32_t LPSCAM_CALL LPSCam_GetApiVersion(void);
 
 /* Queries LPSCamService & camera status without starting a USB stream. */
@@ -105,7 +186,7 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_Open(
     const LPSCamOpenConfig* cfg /* May be NULL for defaults (1280x800 @ 60 FPS) */
 );
 
-/* Closes a client session (releases USB stream automatically when last client closes). */
+/* Closes a client session (releases USB stream & ONNX body tracking when last client closes). */
 LPSCAM_API void LPSCAM_CALL LPSCam_Close(LPSCamHandle handle);
 
 /*
@@ -145,6 +226,28 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_SetVideoMode(
     uint32_t width,
     uint32_t height,
     uint32_t fps
+);
+
+/* Enables (1) or disables (0) on-demand ONNX Runtime body tracking for this client session. */
+LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_EnableBodyTracking(
+    LPSCamHandle handle,
+    uint32_t enabled
+);
+
+/* Copies the latest body tracking snapshot (up to 4 bodies x 33 landmarks) from Global\LPSCamBody. */
+LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadBodyFrame(
+    LPSCamHandle handle,
+    LPSCamBodyFrame* out_body,
+    uint32_t timeout_ms
+);
+
+/* Copies the latest 320x240 indexed silhouette mask (0=bg, 1..4=player slot) from Global\LPSCamBody. */
+LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadSilhouetteMask(
+    LPSCamHandle handle,
+    uint8_t* dst_mask,
+    uint32_t dst_bytes,
+    LPSCamMaskMeta* out_meta,
+    uint32_t timeout_ms
 );
 
 #ifdef __cplusplus

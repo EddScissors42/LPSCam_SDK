@@ -3,6 +3,7 @@
  *
  * Defines:
  *   - Global\LPSCamVideo ('LPV1') seqlock shared memory layout
+ *   - Global\LPSCamBody  ('LPB1') seqlock shared memory layout (Milestone 2)
  *   - \\.\pipe\LPSCamControl request/response wire structures
  *
  * SPDX-License-Identifier: MIT
@@ -17,6 +18,9 @@
 extern "C" {
 #endif
 
+/* ============================================================================
+ * Video Shared Memory ('LPV1')
+ * ============================================================================ */
 #define LPSCAM_VIDEO_MAGIC       0x3156504Cu /* 'LPV1' */
 #define LPSCAM_VIDEO_VERSION     1u
 #define LPSCAM_VIDEO_HEADER_SIZE 64u
@@ -28,6 +32,24 @@ extern "C" {
 #define LPSCAM_VIDEO_RIGHT_OFFSET (LPSCAM_VIDEO_HEADER_SIZE + LPSCAM_MAX_EYE_YUY2_BYTES)
 #define LPSCAM_VIDEO_SHM_BYTES    (LPSCAM_VIDEO_HEADER_SIZE + (2u * LPSCAM_MAX_EYE_YUY2_BYTES))
 
+/* ============================================================================
+ * Body Tracking Shared Memory ('LPB1')
+ * ============================================================================ */
+#define LPSCAM_BODY_MAGIC        0x3142504Cu /* 'LPB1' */
+#define LPSCAM_BODY_VERSION      1u
+#define LPSCAM_BODY_HEADER_SIZE  64u
+
+#define LPSCAM_BODY_FLAG_SYNTHETIC  0x00000001u
+#define LPSCAM_BODY_FLAG_MASK_VALID 0x00000002u
+
+#define LPSCAM_BODY_SLOTS_OFFSET LPSCAM_BODY_HEADER_SIZE
+#define LPSCAM_BODY_SLOTS_BYTES  (LPSCAM_MAX_BODIES * sizeof(LPSCamBodySlot))
+#define LPSCAM_BODY_MASK_OFFSET  (LPSCAM_BODY_SLOTS_OFFSET + LPSCAM_BODY_SLOTS_BYTES)
+#define LPSCAM_BODY_SHM_BYTES    (LPSCAM_BODY_MASK_OFFSET + LPSCAM_MASK_BYTES)
+
+/* ============================================================================
+ * Named Pipe Control Channel ('LPC1')
+ * ============================================================================ */
 #define LPSCAM_PIPE_MAGIC   0x3143504Cu /* 'LPC1' */
 #define LPSCAM_PIPE_VERSION 1u
 
@@ -36,7 +58,7 @@ typedef enum LPSCamPipeCommand {
     LPSCAM_CMD_GET_STATUS  = 2,
     LPSCAM_CMD_SET_LED     = 3,
     LPSCAM_CMD_SET_MODE    = 4,
-    LPSCAM_CMD_ENABLE_BODY = 5 /* Reserved for Milestone 2 */
+    LPSCAM_CMD_ENABLE_BODY = 5
 } LPSCamPipeCommand;
 
 #pragma pack(push, 1)
@@ -57,6 +79,22 @@ typedef struct LPSCamVideoHeader {
     uint32_t left_offset;    /* LPSCAM_VIDEO_LEFT_OFFSET (64)             */
     uint32_t right_offset;   /* LPSCAM_VIDEO_RIGHT_OFFSET (64 + 2048000)  */
 } LPSCamVideoHeader;
+
+typedef struct LPSCamBodyHeader {
+    uint32_t magic;               /* LPSCAM_BODY_MAGIC ('LPB1')           */
+    uint32_t version;             /* LPSCAM_BODY_VERSION (1)              */
+    uint32_t header_size;         /* 64                                   */
+    uint32_t flags;               /* LPSCAM_BODY_FLAG_*                   */
+    uint64_t seq;                 /* Seqlock: odd=writing, even=stable    */
+    uint64_t timestamp_us;        /* Monotonic microseconds (QPC)         */
+    uint64_t source_video_seq;    /* Source LPSCamVideoHeader.seq         */
+    uint32_t tracked_mask;        /* Bitmask (bits 0..3 for slots 0..3)   */
+    uint32_t active_body_clients; /* Clients with body tracking enabled   */
+    uint32_t provider_id;         /* LPSCamBodyProvider                   */
+    float    inference_ms;        /* Last inference latency in ms         */
+    uint32_t mask_width;          /* 320                                  */
+    uint32_t mask_height;         /* 240                                  */
+} LPSCamBodyHeader;
 
 typedef struct LPSCamPipeRequest {
     uint32_t magic;   /* LPSCAM_PIPE_MAGIC */
@@ -86,9 +124,14 @@ typedef struct LPSCamPipeResponse {
 #pragma pack(pop)
 
 #ifdef __cplusplus
-static_assert(sizeof(LPSCamVideoHeader) == LPSCAM_VIDEO_HEADER_SIZE, "LPSCamVideoHeader must be 64 bytes");
-static_assert(sizeof(LPSCamPipeRequest) == 32, "LPSCamPipeRequest must be 32 bytes");
-static_assert(sizeof(LPSCamPipeResponse) == 48, "LPSCamPipeResponse must be 48 bytes");
+static_assert(sizeof(LPSCamLandmark)     == 20,  "LPSCamLandmark must be 20 bytes");
+static_assert(sizeof(LPSCamWorldPoint)   == 12,  "LPSCamWorldPoint must be 12 bytes");
+static_assert(sizeof(LPSCamBodySlot)     == 1112,"LPSCamBodySlot must be 1112 bytes");
+static_assert(sizeof(LPSCamVideoHeader)  == LPSCAM_VIDEO_HEADER_SIZE, "LPSCamVideoHeader must be 64 bytes");
+static_assert(sizeof(LPSCamBodyHeader)   == LPSCAM_BODY_HEADER_SIZE,  "LPSCamBodyHeader must be 64 bytes");
+static_assert(LPSCAM_BODY_SHM_BYTES      == 81312, "LPSCamBody SHM must be 81312 bytes");
+static_assert(sizeof(LPSCamPipeRequest)  == 32,  "LPSCamPipeRequest must be 32 bytes");
+static_assert(sizeof(LPSCamPipeResponse) == 48,  "LPSCamPipeResponse must be 48 bytes");
 #endif
 
 #ifdef __cplusplus
