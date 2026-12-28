@@ -91,6 +91,7 @@ jobs:
             Write-Error "LPSCamViewer.exe --version timed out"
             exit 1
           }
+          $p.WaitForExit()
           $verOut = (Get-Content $outFile -Raw -ErrorAction SilentlyContinue).Trim()
           Remove-Item $outFile -Force -ErrorAction SilentlyContinue
           if ($p.ExitCode -ne 0 -or -not $verOut.Contains("LPSCam SDK")) {

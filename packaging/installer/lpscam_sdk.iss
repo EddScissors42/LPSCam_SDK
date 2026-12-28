@@ -50,14 +50,14 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 WizardStyle=modern
-WizardResizable=no
 WizardImageStretch=yes
 WizardImageFile={#ArtDir}\wizard_sidebar_100.bmp,{#ArtDir}\wizard_sidebar_150.bmp,{#ArtDir}\wizard_sidebar_200.bmp
 WizardSmallImageFile={#ArtDir}\wizard_small_100.bmp,{#ArtDir}\wizard_small_150.bmp,{#ArtDir}\wizard_small_200.bmp
 ChangesEnvironment=yes
 CloseApplications=yes
 RestartApplications=no
-Compression=lzma2/ultra64
+Compression=lzma2/max
+LZMANumBlockThreads=4
 SolidCompression=yes
 MinVersion=10.0
 
