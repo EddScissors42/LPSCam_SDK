@@ -1,7 +1,10 @@
 """
 Dedicated On-Demand ONNX Runtime Body Tracking Page for LPSCam Camera Viewer (Qt 6).
 Automatically activates `LPSCam_EnableBodyTracking(True)` when entered and disables it
-immediately when leaving the tab so AI/GPU usage is 0% outside this page.
+immediately when leaving the tab so AI/GPU/CPU AI usage is 0% outside this page.
+
+Renders a clean privacy-friendly studio view with ONLY the player's silhouette and
+33-landmark skeleton (no raw RGB camera image behind it).
 """
 from __future__ import annotations
 
@@ -62,9 +65,162 @@ BODY_SKELETON_BONES: tuple[tuple[int, int], ...] = (
     (0, 12),
 )
 
+# Per-slot PlayStation silhouette & skeleton colors in BGR (ready for 1P-4P)
+_SLOT_COLORS_BGR: dict[int, tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = {
+    # slot_id (1-based): (silhouette_fill_bgr, contour_bgr, bone_bgr)
+    1: ((185, 96, 18), (255, 206, 86), (255, 224, 102)),
+    2: ((46, 120, 230), (96, 188, 255), (120, 210, 255)),
+    3: ((95, 185, 58), (150, 245, 115), (175, 255, 145)),
+    4: ((190, 78, 205), (245, 150, 255), (255, 180, 255)),
+}
+
+_STUDIO_BG_CACHE: dict[tuple[int, int], np.ndarray] = {}
+
+
+def _get_studio_backdrop(width: int, height: int) -> np.ndarray:
+    """Builds and caches a sleek dark PlayStation sensor backdrop (no RGB video)."""
+    key = (int(width), int(height))
+    cached = _STUDIO_BG_CACHE.get(key)
+    if cached is not None:
+        return cached.copy()
+
+    w, h = key
+    # Smooth midnight navy vertical gradient
+    ys = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
+    bg = np.empty((h, w, 3), dtype=np.uint8)
+    bg[:, :, 0] = np.clip(24.0 + ys * 22.0, 0, 255).astype(np.uint8)  # B
+    bg[:, :, 1] = np.clip(16.0 + ys * 12.0, 0, 255).astype(np.uint8)  # G
+    bg[:, :, 2] = np.clip(11.0 + ys * 8.0, 0, 255).astype(np.uint8)   # R
+
+    # Subtle radial spotlight behind center player zone
+    xs = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+    yn = (ys - 0.50) * 1.45
+    glow = np.exp(-(xs * xs * 1.8 + yn * yn * 1.8))
+    bg[:, :, 0] = np.clip(bg[:, :, 0].astype(np.float32) + glow * 26.0, 0, 255).astype(np.uint8)
+    bg[:, :, 1] = np.clip(bg[:, :, 1].astype(np.float32) + glow * 13.0, 0, 255).astype(np.uint8)
+    bg[:, :, 2] = np.clip(bg[:, :, 2].astype(np.float32) + glow * 4.0, 0, 255).astype(np.uint8)
+
+    # Subtle studio floor grid lines for depth perception
+    horizon_y = int(h * 0.78)
+    cv2.line(bg, (0, horizon_y), (w, horizon_y), (58, 40, 28), 1, cv2.LINE_AA)
+    for frac in (0.83, 0.89, 0.96):
+        gy = int(h * frac)
+        cv2.line(bg, (0, gy), (w, gy), (48, 33, 23), 1, cv2.LINE_AA)
+    cx = w // 2
+    for offset in (-3, -2, -1, 0, 1, 2, 3):
+        top_x = cx + offset * (w // 12)
+        bot_x = cx + offset * (w // 4)
+        cv2.line(bg, (top_x, horizon_y), (bot_x, h), (46, 31, 22), 1, cv2.LINE_AA)
+
+    if len(_STUDIO_BG_CACHE) >= 6:
+        _STUDIO_BG_CACHE.clear()
+    _STUDIO_BG_CACHE[key] = bg
+    return bg.copy()
+
+
+def render_body_canvas(
+    body_frame: Optional[dict],
+    mask: Optional[np.ndarray] = None,
+    *,
+    width: int = 640,
+    height: int = 400,
+    show_skeleton: bool = True,
+    show_silhouette: bool = True,
+    mirror: bool = True,
+) -> np.ndarray:
+    """
+    Renders a pure silhouette + 33-landmark skeleton studio frame (NO RGB camera image).
+    Draws in raw unmirrored coordinates first and applies horizontal mirror at the end
+    so mask and skeleton stay 100% pixel-aligned.
+    """
+    w = max(64, int(width))
+    h = max(64, int(height))
+    vis = _get_studio_backdrop(w, h)
+
+    # 1. Anti-aliased player silhouette(s)
+    if show_silhouette and mask is not None and mask.size > 0 and np.any(mask > 0):
+        unique_ids = [int(v) for v in np.unique(mask) if v > 0]
+        for slot_id in unique_ids:
+            fill_bgr, contour_bgr, _ = _SLOT_COLORS_BGR.get(slot_id, _SLOT_COLORS_BGR[1])
+            bin_small = (mask == slot_id).astype(np.uint8) * 255
+            smooth = cv2.resize(bin_small, (w, h), interpolation=cv2.INTER_LINEAR)
+            smooth = cv2.GaussianBlur(smooth, (5, 5), 0)
+            fg = smooth >= 120
+            if not np.any(fg):
+                continue
+
+            # Luminous body fill blended over dark studio backdrop
+            alpha = (smooth.astype(np.float32) / 255.0) * 0.72
+            alpha = np.where(fg, alpha, 0.0)[:, :, None]
+            fill_layer = np.empty_like(vis)
+            fill_layer[:, :] = fill_bgr
+            vis = np.clip(
+                vis.astype(np.float32) * (1.0 - alpha) + fill_layer.astype(np.float32) * alpha,
+                0,
+                255,
+            ).astype(np.uint8)
+
+            # Crisp neon silhouette outline
+            contours, _ = cv2.findContours(fg.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if contours:
+                cv2.drawContours(vis, contours, -1, contour_bgr, 2, cv2.LINE_AA)
+
+    # 2. High-contrast 33-landmark skeleton
+    bodies = (body_frame or {}).get("bodies") or ()
+    if show_skeleton and bodies:
+        for body in bodies:
+            lm = body.get("landmarks")
+            if lm is None or lm.shape[0] < 33:
+                continue
+            slot_id = int(body.get("body_id") or (int(body.get("slot", 0)) + 1))
+            fill_bgr, contour_bgr, bone_bgr = _SLOT_COLORS_BGR.get(slot_id, _SLOT_COLORS_BGR[1])
+
+            # Soft outer glow + crisp inner skeleton bones
+            for a, b in BODY_SKELETON_BONES:
+                if lm[a, 3] > 0.35 and lm[b, 3] > 0.35:
+                    p1 = (int(lm[a, 0] * w), int(lm[a, 1] * h))
+                    p2 = (int(lm[b, 0] * w), int(lm[b, 1] * h))
+                    cv2.line(vis, p1, p2, fill_bgr, 6, cv2.LINE_AA)
+                    cv2.line(vis, p1, p2, bone_bgr, 2, cv2.LINE_AA)
+
+            # Clean head ring anchored on nose (0), scaled by shoulder width
+            if lm[0, 3] > 0.35:
+                hx, hy = int(lm[0, 0] * w), int(lm[0, 1] * h)
+                head_r = 16
+                if lm[11, 3] > 0.35 and lm[12, 3] > 0.35:
+                    sh_dist = float(np.hypot((lm[11, 0] - lm[12, 0]) * w, (lm[11, 1] - lm[12, 1]) * h))
+                    head_r = int(max(10, min(28, sh_dist * 0.26)))
+                cv2.circle(vis, (hx, hy), head_r, fill_bgr, 4, cv2.LINE_AA)
+                cv2.circle(vis, (hx, hy), head_r, contour_bgr, 2, cv2.LINE_AA)
+
+            # Layered joint circles (skip tiny face sub-points 1..10 for a clean Kinect-style look)
+            for idx in range(33):
+                if 1 <= idx <= 10:
+                    continue
+                if lm[idx, 3] > 0.35:
+                    px, py = int(lm[idx, 0] * w), int(lm[idx, 1] * h)
+                    cv2.circle(vis, (px, py), 6, (18, 26, 44), -1, cv2.LINE_AA)
+                    cv2.circle(vis, (px, py), 4, contour_bgr, -1, cv2.LINE_AA)
+                    cv2.circle(vis, (px, py), 2, (255, 255, 255), -1, cv2.LINE_AA)
+
+    if mirror:
+        vis = cv2.flip(vis, 1)
+
+    # Subtle prompt when tracking is active but nobody is in frame yet
+    if not bodies and (mask is None or not np.any(mask > 0)):
+        msg = "Step in front of your PlayStation 4 Camera"
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        scale = max(0.48, min(0.70, w / 1100.0))
+        (tw, th), _ = cv2.getTextSize(msg, font, scale, 1)
+        tx = max(16, (w - tw) // 2)
+        ty = int(h * 0.50) + th // 2
+        cv2.putText(vis, msg, (tx, ty), font, scale, (168, 148, 128), 1, cv2.LINE_AA)
+
+    return vis
+
 
 def render_body_overlay(
-    frame_bgr: np.ndarray,
+    frame_bgr: Optional[np.ndarray],
     body_frame: Optional[dict],
     mask: Optional[np.ndarray] = None,
     *,
@@ -73,47 +229,27 @@ def render_body_overlay(
     mirror: bool = True,
 ) -> np.ndarray:
     """
-    Draws the 320x240 silhouette mask and 33-landmark skeleton onto a BGR camera frame.
-    Draws in raw unmirrored coordinates first and applies horizontal mirror at the end
-    so mask and skeleton stay 100% aligned.
+    Backward-compatible helper that renders ONLY silhouette + skeleton onto a clean
+    dark studio canvas matching `frame_bgr`'s dimensions (or 640x400 if None).
+    Never copies raw RGB camera pixels.
     """
-    vis = frame_bgr.copy()
-    h, w = vis.shape[:2]
-
-    if show_silhouette and mask is not None and mask.size > 0 and np.any(mask > 0):
-        m_up = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
-        fg = m_up > 0
-        # PlayStation Blue translucent silhouette tint + crisp neon contour
-        tint = np.zeros_like(vis)
-        tint[fg] = (230, 125, 20)  # BGR PlayStation Blue glow
-        vis = cv2.addWeighted(vis, 0.78, tint, 0.22, 0)
-        contours, _ = cv2.findContours((fg.astype(np.uint8) * 255), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if contours:
-            cv2.drawContours(vis, contours, -1, (255, 210, 80), 2, cv2.LINE_AA)
-
-    if show_skeleton and body_frame is not None:
-        for body in body_frame.get("bodies", ()):
-            lm = body.get("landmarks")
-            if lm is None or lm.shape[0] < 33:
-                continue
-            for a, b in BODY_SKELETON_BONES:
-                if lm[a, 3] > 0.35 and lm[b, 3] > 0.35:
-                    p1 = (int(lm[a, 0] * w), int(lm[a, 1] * h))
-                    p2 = (int(lm[b, 0] * w), int(lm[b, 1] * h))
-                    cv2.line(vis, p1, p2, (255, 215, 65), 3, cv2.LINE_AA)
-            for idx in range(33):
-                if lm[idx, 3] > 0.35:
-                    px, py = int(lm[idx, 0] * w), int(lm[idx, 1] * h)
-                    cv2.circle(vis, (px, py), 5, (0, 82, 180), -1, cv2.LINE_AA)
-                    cv2.circle(vis, (px, py), 3, (255, 255, 255), -1, cv2.LINE_AA)
-
-    if mirror:
-        vis = cv2.flip(vis, 1)
-    return vis
+    if frame_bgr is not None and frame_bgr.ndim >= 2:
+        h, w = int(frame_bgr.shape[0]), int(frame_bgr.shape[1])
+    else:
+        w, h = 640, 400
+    return render_body_canvas(
+        body_frame,
+        mask,
+        width=w,
+        height=h,
+        show_skeleton=show_skeleton,
+        show_silhouette=show_silhouette,
+        mirror=mirror,
+    )
 
 
 class BodyPage(QWidget):
-    """Page 1: Dedicated On-Demand ONNX Runtime Body Tracking & Silhouette View."""
+    """Page 1: Dedicated On-Demand ONNX Runtime Body Tracking (Silhouette & Skeleton Only)."""
 
     def __init__(
         self,
@@ -123,12 +259,14 @@ class BodyPage(QWidget):
         font_heading: str = "Segoe UI",
         font_body: str = "Segoe UI",
         on_retry: Optional[Callable[[], None]] = None,
+        on_display_option_changed: Optional[Callable[[], None]] = None,
     ):
         super().__init__(parent)
         self.font_title = font_title
         self.font_heading = font_heading
         self.font_body = font_body
         self._on_retry = on_retry
+        self._on_display_option_changed = on_display_option_changed
 
         self._active = False
         self._starting = False
@@ -150,7 +288,7 @@ class BodyPage(QWidget):
         title_col.setSpacing(1)
         self.lbl_title = QLabel("Body Tracking", self)
         self.lbl_sub = QLabel(
-            "On-demand ONNX Runtime skeleton & silhouette (runs only while this tab is open).",
+            "Pure silhouette & 33-joint skeleton view — ONNX Runtime runs only while this tab is open.",
             self,
         )
         title_col.addWidget(self.lbl_title)
@@ -171,11 +309,11 @@ class BodyPage(QWidget):
         hdr.addWidget(self.pill_provider, alignment=Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(hdr)
 
-        # Live Body Tracking Canvas
+        # Live Silhouette & Skeleton Studio Canvas (No RGB video)
         self.canvas = CameraPreviewCanvas(self.font_heading, self.font_body, self)
         self.canvas.clear_frame(
             "Body Tracking Ready",
-            "Connect your PlayStation 4 Camera — ONNX Runtime body tracking starts automatically.",
+            "Connect your PlayStation 4 Camera — silhouette & skeleton tracking starts automatically.",
         )
         self._theme_widgets.append(self.canvas)
         layout.addWidget(self.canvas, stretch=1)
@@ -188,8 +326,8 @@ class BodyPage(QWidget):
         ctrl_lay.setSpacing(0)
 
         hdr_ctrl = CardSectionHeader(
-            "Tracking Overlay & Readout",
-            "Toggle skeleton or silhouette visualization and inspect live ONNX Runtime metrics",
+            "Tracking Visualization & Readout",
+            "Toggle skeleton or silhouette layers and inspect live ONNX Runtime metrics",
             font_heading=self.font_heading,
             font_body=self.font_body,
             parent=self.controls_card,
@@ -198,8 +336,8 @@ class BodyPage(QWidget):
         ctrl_lay.addWidget(hdr_ctrl)
 
         row_overlays = SettingRow(
-            "Visualization",
-            "Choose which overlays to draw on top of the live camera feed",
+            "Display Layers",
+            "Pure silhouette & skeleton rendering (no RGB camera image)",
             font_heading=self.font_heading,
             font_body=self.font_body,
             show_divider=True,
@@ -224,6 +362,12 @@ class BodyPage(QWidget):
         row_overlays.control_layout.addSpacing(10)
         row_overlays.control_layout.addWidget(self.lbl_mirror_tag)
         row_overlays.control_layout.addWidget(self.chk_mirror)
+
+        if self._on_display_option_changed is not None:
+            self.chk_skeleton.toggled.connect(lambda _v: self._on_display_option_changed())
+            self.chk_silhouette.toggled.connect(lambda _v: self._on_display_option_changed())
+            self.chk_mirror.toggled.connect(lambda _v: self._on_display_option_changed())
+
         self._theme_widgets.extend([row_overlays, self.chk_skeleton, self.chk_silhouette, self.chk_mirror])
         ctrl_lay.addWidget(row_overlays)
 
@@ -285,7 +429,7 @@ class BodyPage(QWidget):
             self.pill_energy.set_tone("neutral", "Energy: 0%")
             self.canvas.clear_frame(
                 "Body Tracking Idle",
-                "Connect your PlayStation 4 Camera — body tracking activates automatically on this tab.",
+                "Connect your PlayStation 4 Camera — silhouette & skeleton tracking activates automatically.",
             )
 
     def update_body_metrics(self, body_frame: Optional[dict]) -> None:
@@ -326,4 +470,4 @@ class BodyPage(QWidget):
             w.refresh_theme()
 
 
-__all__ = ["BODY_SKELETON_BONES", "BodyPage", "render_body_overlay"]
+__all__ = ["BODY_SKELETON_BONES", "BodyPage", "render_body_canvas", "render_body_overlay"]

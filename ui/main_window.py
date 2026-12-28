@@ -44,7 +44,7 @@ from ui.icons import (
     get_dropdown_arrow_url,
 )
 from ui.pages import BodyPage, DriverPage, PreviewPage
-from ui.pages.body_page import render_body_overlay
+from ui.pages.body_page import render_body_canvas
 from ui.pages.preview_page import transform_preview_frame
 from ui.styles import build_main_stylesheet
 from ui.theme import (
@@ -111,11 +111,17 @@ class LPSCamSDKWindow(QMainWindow):
         self._hw_status: dict = {"state": "DISCONNECTED"}
         self._drv_info: dict = {}
         self._backend: Optional[object] = None
+        self._preview_worker: Optional[threading.Thread] = None
+        self._body_worker: Optional[threading.Thread] = None
         self._last_body_frame: Optional[dict] = None
         self._last_body_mask = None
+        self._body_canvas_dirty = False
         self._fps_frames = 0
         self._fps_t0 = time.monotonic()
         self._fps_display = 0.0
+        self._body_fps_frames = 0
+        self._body_fps_t0 = time.monotonic()
+        self._body_fps_display = 0.0
 
         apply_theme_palette(False)
         self._load_pixmaps()
@@ -223,6 +229,7 @@ class LPSCamSDKWindow(QMainWindow):
             font_heading=self.font_heading,
             font_body=self.font_body,
             on_retry=self._on_retry_body,
+            on_display_option_changed=self._on_body_display_option_changed,
         )
 
         self.driver_page = DriverPage(
@@ -620,7 +627,9 @@ class LPSCamSDKWindow(QMainWindow):
                 except RuntimeError:
                     pass
 
-        threading.Thread(target=_worker, name="LPSCamPreviewStart", daemon=True).start()
+        th = threading.Thread(target=_worker, name="LPSCamPreviewStart", daemon=True)
+        self._preview_worker = th
+        th.start()
 
     @Slot(int, bool, str)
     def _on_preview_start_done(self, gen: int, ok: bool, err: str) -> None:
@@ -691,13 +700,15 @@ class LPSCamSDKWindow(QMainWindow):
                 except RuntimeError:
                     pass
 
-        threading.Thread(target=_worker, name="LPSCamBodyEnable", daemon=True).start()
+        th = threading.Thread(target=_worker, name="LPSCamBodyEnable", daemon=True)
+        self._body_worker = th
+        th.start()
 
     @Slot(int, bool, str)
     def _on_body_start_done(self, gen: int, ok: bool, err: str) -> None:
         self._is_starting_body = False
         if gen != self._preview_generation or self._is_closing or self._active_page != "body":
-            if ok and self._backend is not None and hasattr(self._backend, "enable_body_tracking"):
+            if ok and not self._is_closing and self._backend is not None and hasattr(self._backend, "enable_body_tracking"):
                 try:
                     self._backend.enable_body_tracking(False)  # type: ignore[attr-defined]
                 except Exception:
@@ -711,27 +722,54 @@ class LPSCamSDKWindow(QMainWindow):
         self._body_tracking_active = True
         self._last_body_frame = None
         self._last_body_mask = None
+        self._body_fps_frames = 0
+        self._body_fps_t0 = time.monotonic()
+        self._body_fps_display = 0.0
+        self._body_canvas_dirty = True
         self.body_page.set_active_state(True)
+        self._render_body_view()
 
-    def _disable_body_tracking(self) -> None:
+    def _on_body_display_option_changed(self) -> None:
+        if self._active_page == "body" and self._body_tracking_active:
+            self._body_canvas_dirty = True
+            self._render_body_view()
+
+    def _render_body_view(self) -> None:
+        rendered = render_body_canvas(
+            self._last_body_frame,
+            self._last_body_mask,
+            width=640,
+            height=400,
+            show_skeleton=self.body_page.show_skeleton_enabled(),
+            show_silhouette=self.body_page.show_silhouette_enabled(),
+            mirror=self.body_page.is_mirror_enabled(),
+        )
+        prov = (self._last_body_frame or {}).get("provider", "ONNX")
+        ms = float((self._last_body_frame or {}).get("inference_ms", 0.0))
+        badge = f"BODY · {prov} · {ms:.1f} ms · {self._body_fps_display:.1f} FPS"
+        self.body_page.canvas.set_frame_bgr(rendered, badge_text=badge)
+
+    def _disable_body_tracking(self, *, closing: bool = False) -> None:
         self._is_starting_body = False
         self._last_body_frame = None
         self._last_body_mask = None
+        self._body_canvas_dirty = False
         was_active = self._body_tracking_active
         self._body_tracking_active = False
         backend = self._backend
-        if was_active and backend is not None and hasattr(backend, "enable_body_tracking"):
+        if not closing and was_active and backend is not None and hasattr(backend, "enable_body_tracking"):
             try:
                 backend.enable_body_tracking(False)  # type: ignore[attr-defined]
             except Exception:
                 pass
-        self.body_page.set_active_state(False)
+        if not closing:
+            self.body_page.set_active_state(False)
 
-    def stop_preview(self) -> None:
+    def stop_preview(self, *, closing: bool = False) -> None:
         self._preview_generation += 1
         self.timer_preview.stop()
         self._is_starting_preview = False
-        self._disable_body_tracking()
+        self._disable_body_tracking(closing=closing)
         backend = self._backend
         self._backend = None
         if backend is not None:
@@ -739,7 +777,8 @@ class LPSCamSDKWindow(QMainWindow):
                 backend.stop()  # type: ignore[attr-defined]
             except Exception:
                 pass
-        self.preview_page.set_streaming_state(False, status_text="Waiting")
+        if not closing:
+            self.preview_page.set_streaming_state(False, status_text="Waiting")
 
     def _on_preview_preset_changed(self, _w: int, _h: int, _fps: int) -> None:
         if self._active_page == "preview" and (self._backend is not None or self._is_starting_preview):
@@ -769,6 +808,33 @@ class LPSCamSDKWindow(QMainWindow):
         backend = self._backend
         if backend is None or self._is_closing:
             return
+
+        # Body Tracking tab: read ONLY body landmarks + 320x240 silhouette mask (zero RGB decoding)
+        if self._active_page == "body":
+            if not self._body_tracking_active or not hasattr(backend, "read_body_frame"):
+                return
+            updated = False
+            bf = backend.read_body_frame(only_new=True)  # type: ignore[attr-defined]
+            if bf is not None:
+                self._last_body_frame = bf
+                self.body_page.update_body_metrics(bf)
+                self._body_fps_frames += 1
+                now = time.monotonic()
+                dt = now - self._body_fps_t0
+                if dt >= 0.5:
+                    self._body_fps_display = self._body_fps_frames / dt
+                    self._body_fps_frames = 0
+                    self._body_fps_t0 = now
+                updated = True
+            mk = backend.read_silhouette_mask(only_new=True)  # type: ignore[attr-defined]
+            if mk is not None:
+                self._last_body_mask = mk
+                updated = True
+            if updated or self._body_canvas_dirty:
+                self._body_canvas_dirty = False
+                self._render_body_view()
+            return
+
         frame = backend.read_frame(only_new=True)  # type: ignore[attr-defined]
         if frame is None:
             return
@@ -785,44 +851,33 @@ class LPSCamSDKWindow(QMainWindow):
             h_act = getattr(backend, "actual_height", frame.shape[0])
             self.preview_page.pill_stream.set_tone("ok", f"{self._fps_display:.1f} FPS · {w_act}×{h_act}{mode_tag}")
 
-        if self._active_page == "body":
-            if self._body_tracking_active and hasattr(backend, "read_body_frame"):
-                bf = backend.read_body_frame(only_new=True)  # type: ignore[attr-defined]
-                if bf is not None:
-                    self._last_body_frame = bf
-                    self.body_page.update_body_metrics(bf)
-                mk = backend.read_silhouette_mask(only_new=True)  # type: ignore[attr-defined]
-                if mk is not None:
-                    self._last_body_mask = mk
-
-            rendered = render_body_overlay(
-                frame,
-                self._last_body_frame,
-                self._last_body_mask,
-                show_skeleton=self.body_page.show_skeleton_enabled(),
-                show_silhouette=self.body_page.show_silhouette_enabled(),
-                mirror=self.body_page.is_mirror_enabled(),
-            )
-            prov = (self._last_body_frame or {}).get("provider", "ONNX")
-            ms = float((self._last_body_frame or {}).get("inference_ms", 0.0))
-            badge = f"BODY · {prov} · {ms:.1f} ms · {self._fps_display:.1f} FPS"
-            self.body_page.canvas.set_frame_bgr(rendered, badge_text=badge)
-        else:
-            disp = self.preview_page
-            rendered = transform_preview_frame(
-                frame,
-                mirror=disp.is_mirror_enabled(),
-                orientation_deg=disp.current_orientation_deg(),
-            )
-            eye_lbl = disp.current_eye().upper()
-            badge = f"{eye_lbl} · {rendered.shape[1]}×{rendered.shape[0]} · {self._fps_display:.1f} FPS"
-            disp.canvas.set_frame_bgr(rendered, badge_text=badge)
+        disp = self.preview_page
+        rendered = transform_preview_frame(
+            frame,
+            mirror=disp.is_mirror_enabled(),
+            orientation_deg=disp.current_orientation_deg(),
+        )
+        eye_lbl = disp.current_eye().upper()
+        badge = f"{eye_lbl} · {rendered.shape[1]}×{rendered.shape[0]} · {self._fps_display:.1f} FPS"
+        disp.canvas.set_frame_bgr(rendered, badge_text=badge)
 
     def closeEvent(self, event) -> None:
         self._is_closing = True
         if self.timer_probe is not None:
             self.timer_probe.stop()
-        self.stop_preview()
+        self.timer_preview.stop()
+        try:
+            self.stacked_view.stop_animation()
+        except Exception:
+            pass
+        # Cancels any in-flight overlapped pipe I/O in LPSCam.dll (<1ms) before closing
+        self.stop_preview(closing=True)
+        for th in (self._body_worker, self._preview_worker):
+            if th is not None and th.is_alive():
+                try:
+                    th.join(timeout=0.5)
+                except Exception:
+                    pass
         event.accept()
 
 

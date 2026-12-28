@@ -64,6 +64,23 @@ class SlidingStackedWidget(QStackedWidget):
         self._anim_from_widget: Optional[QWidget] = None
         self._anim_to_widget: Optional[QWidget] = None
 
+    def stop_animation(self) -> None:
+        if self.anim_group is not None:
+            grp = self.anim_group
+            self.anim_group = None
+            self._is_animating = False
+            try:
+                grp.finished.disconnect()
+            except Exception:
+                pass
+            try:
+                grp.stop()
+            except Exception:
+                pass
+        self._anim_target_index = -1
+        self._anim_from_widget = None
+        self._anim_to_widget = None
+
     def slide_to_index(self, index: int, duration: int = 220) -> bool:
         if index < 0 or index >= self.count():
             return False

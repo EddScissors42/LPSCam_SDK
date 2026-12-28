@@ -73,6 +73,7 @@ std::atomic<uint32_t> g_device_state{ LPSCAM_STATE_READY };
 std::thread           g_capture_thread;
 
 std::atomic<bool>     g_body_stop{ false };
+std::atomic<bool>     g_body_running{ false };
 std::atomic<int>      g_body_init_state{ 0 }; // 0=idle, 1=ready, -1=unavailable
 std::thread           g_body_thread;
 
@@ -452,6 +453,11 @@ static bool copy_latest_right_yuy2_from_shm(
 }
 
 static void run_body_tracking_loop() {
+    g_body_running.store(true);
+    struct RunningGuard {
+        ~RunningGuard() { g_body_running.store(false); }
+    } running_guard;
+
     std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
 
     if (g_synthetic_mode && !g_force_real_onnx) {
@@ -504,7 +510,10 @@ static void run_body_tracking_loop() {
 }
 
 static void start_body_locked() {
-    if (g_body_thread.joinable()) return;
+    if (g_body_thread.joinable()) {
+        if (g_body_running.load()) return;
+        g_body_thread.join();
+    }
     g_body_stop.store(false);
     g_body_init_state.store(0);
     g_body_thread = std::thread(run_body_tracking_loop);
@@ -1049,23 +1058,33 @@ static void handle_pipe_client(HANDLE h_pipe) {
                             }
                         }
                         if (wait_init) {
-                            ULONGLONG dl = GetTickCount64() + 12000u;
+                            ULONGLONG dl = GetTickCount64() + 10000u;
                             while (g_body_init_state.load() == 0 && GetTickCount64() < dl && !g_shutdown.load()) {
                                 Sleep(20);
                             }
                         }
-                        if (g_body_init_state.load() != 1) {
+                        const int init_st = g_body_init_state.load();
+                        if (init_st != 1) {
                             bool stop_it = false;
                             {
                                 std::lock_guard<std::mutex> lk(g_state_mtx);
                                 if (is_body_client) {
                                     is_body_client = false;
                                     if (g_body_clients > 0u) --g_body_clients;
+                                    if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients;
                                     stop_it = (g_body_clients == 0u);
                                 }
                             }
-                            if (stop_it) stop_body_unlocked();
-                            resp.status = LPSCAM_ERR_UNSUPPORTED;
+                            if (stop_it) {
+                                if (init_st == -1) {
+                                    stop_body_unlocked();
+                                } else {
+                                    // Init timed out: request stop asynchronously so pipe never deadlocks
+                                    g_body_stop.store(true);
+                                    service_log("[LPSCamService] Body tracking init timed out (10s); requested async stop.");
+                                }
+                            }
+                            resp.status = (init_st == 0) ? LPSCAM_ERR_INTERNAL : LPSCAM_ERR_UNSUPPORTED;
                         } else {
                             resp.status = LPSCAM_OK;
                         }
@@ -1182,11 +1201,13 @@ int wmain(int argc, wchar_t** argv) {
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
     if (!init_shared_memory()) {
-        std::fprintf(stderr, "[LPSCamService] Failed to initialize shared memory (err=%lu)\n", GetLastError());
+        service_log("[LPSCamService] Failed to initialize shared memory (err=%lu)", GetLastError());
         cleanup_shared_memory();
         CloseHandle(g_stop_event);
         return 2;
     }
+    service_log("[LPSCamService] Started (%s, managed=%d, synthetic=%d, global_shm=%d)",
+                kServiceVersion, g_managed_mode ? 1 : 0, g_synthetic_mode ? 1 : 0, g_shm_uses_global ? 1 : 0);
 
     SecurityAttributesGuard sa_pipe(SDDL_PIPE_RW);
 

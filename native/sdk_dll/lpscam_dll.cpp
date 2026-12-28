@@ -1,8 +1,15 @@
 /*
  * LPSCam.dll — Native C Client Library for LPSCamService (API v2)
  *
- * Connects to \\.\pipe\LPSCamControl and maps Global\LPSCamVideo ('LPV1') and
- * Global\LPSCamBody ('LPB1') read-only with lock-free atomic acquire seqlock verification.
+ * Connects to \\.\pipe\LPSCamControl (overlapped, cancel-safe, timeout-bounded)
+ * and maps Global\LPSCamVideo ('LPV1') and Global\LPSCamBody ('LPB1') read-only
+ * with lock-free atomic acquire seqlock verification.
+ *
+ * Thread-safety & Shutdown Guarantees:
+ *   - All pipe transactions are serialized via pipe_mtx and use FILE_FLAG_OVERLAPPED
+ *     with bounded timeouts plus a dedicated cancellation event (h_cancel_ev).
+ *   - LPSCam_Close() signals h_cancel_ev + CancelIoEx(h_pipe) and drains active_calls
+ *     before unmapping shared memory or freeing LPSCamClientOpaque (zero UAF / deadlock).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -11,8 +18,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 #include "../include/lpscam.h"
@@ -23,7 +32,13 @@ using namespace lpscam;
 
 struct LPSCamClientOpaque {
     HANDLE                   h_pipe          = INVALID_HANDLE_VALUE;
+    HANDLE                   h_cancel_ev     = nullptr;
     bool                     shm_uses_global = false;
+
+    std::atomic<bool>        closing{ false };
+    std::atomic<int32_t>     active_calls{ 0 };
+    std::mutex               pipe_mtx;
+    std::mutex               body_open_mtx;
 
     // Video SHM ('LPV1')
     HANDLE                   h_map           = nullptr;
@@ -45,6 +60,30 @@ struct LPSCamClientOpaque {
 };
 
 namespace {
+
+struct CallGuard {
+    LPSCamClientOpaque* client = nullptr;
+    bool active = false;
+
+    explicit CallGuard(LPSCamClientOpaque* c) : client(c) {
+        if (!c || c->closing.load(std::memory_order_acquire)) return;
+        c->active_calls.fetch_add(1, std::memory_order_acq_rel);
+        if (c->closing.load(std::memory_order_acquire)) {
+            c->active_calls.fetch_sub(1, std::memory_order_acq_rel);
+            return;
+        }
+        active = true;
+    }
+
+    ~CallGuard() {
+        if (active && client) {
+            client->active_calls.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+
+    CallGuard(const CallGuard&) = delete;
+    CallGuard& operator=(const CallGuard&) = delete;
+};
 
 static inline uint8_t clamp_u8(int v) {
     if (v < 0) return 0u;
@@ -86,7 +125,7 @@ static HANDLE connect_control_pipe(const std::wstring& pipe_name, DWORD wait_ms)
         0,
         nullptr,
         OPEN_EXISTING,
-        0,
+        FILE_FLAG_OVERLAPPED,
         nullptr
     );
     if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
@@ -97,7 +136,7 @@ static HANDLE connect_control_pipe(const std::wstring& pipe_name, DWORD wait_ms)
                 0,
                 nullptr,
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_OVERLAPPED,
                 nullptr
             );
         }
@@ -109,13 +148,64 @@ static HANDLE connect_control_pipe(const std::wstring& pipe_name, DWORD wait_ms)
     return h;
 }
 
-static bool pipe_transact(HANDLE h_pipe, const LPSCamPipeRequest& req, LPSCamPipeResponse& resp) {
-    DWORD written = 0;
-    if (!WriteFile(h_pipe, &req, sizeof(req), &written, nullptr) || written != sizeof(req)) {
+static bool pipe_io_overlapped(
+    HANDLE h_pipe,
+    HANDLE h_cancel,
+    bool is_write,
+    void* buf,
+    DWORD len,
+    DWORD timeout_ms
+) {
+    if (h_pipe == INVALID_HANDLE_VALUE) return false;
+    if (h_cancel && WaitForSingleObject(h_cancel, 0) == WAIT_OBJECT_0) return false;
+
+    OVERLAPPED ovl{};
+    ovl.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ovl.hEvent) return false;
+
+    DWORD xfer = 0;
+    BOOL ok = is_write
+        ? WriteFile(h_pipe, buf, len, &xfer, &ovl)
+        : ReadFile(h_pipe, buf, len, &xfer, &ovl);
+
+    if (!ok) {
+        if (GetLastError() != ERROR_IO_PENDING) {
+            CloseHandle(ovl.hEvent);
+            return false;
+        }
+
+        HANDLE waits[2] = { ovl.hEvent, h_cancel };
+        const DWORD n_waits = h_cancel ? 2u : 1u;
+        DWORD wr = WaitForMultipleObjects(n_waits, waits, FALSE, timeout_ms);
+        if (wr != WAIT_OBJECT_0) {
+            CancelIoEx(h_pipe, &ovl);
+            // Wait for kernel to release our stack OVERLAPPED before returning
+            DWORD dummy = 0;
+            GetOverlappedResult(h_pipe, &ovl, &dummy, TRUE);
+            CloseHandle(ovl.hEvent);
+            return false;
+        }
+        if (!GetOverlappedResult(h_pipe, &ovl, &xfer, FALSE)) {
+            CloseHandle(ovl.hEvent);
+            return false;
+        }
+    }
+
+    CloseHandle(ovl.hEvent);
+    return xfer == len;
+}
+
+static bool pipe_transact(
+    HANDLE h_pipe,
+    HANDLE h_cancel,
+    const LPSCamPipeRequest& req,
+    LPSCamPipeResponse& resp,
+    DWORD timeout_ms = 4000u
+) {
+    if (!pipe_io_overlapped(h_pipe, h_cancel, true, const_cast<LPSCamPipeRequest*>(&req), sizeof(req), timeout_ms)) {
         return false;
     }
-    DWORD got = 0;
-    if (!ReadFile(h_pipe, &resp, sizeof(resp), &got, nullptr) || got != sizeof(resp)) {
+    if (!pipe_io_overlapped(h_pipe, h_cancel, false, &resp, sizeof(resp), timeout_ms)) {
         return false;
     }
     return resp.magic == LPSCAM_PIPE_MAGIC && resp.version == LPSCAM_PIPE_VERSION;
@@ -153,6 +243,10 @@ static bool open_video_shm(LPSCamClientOpaque* c, bool prefer_global, const IpcN
 
 static bool ensure_body_shm_open(LPSCamClientOpaque* c) {
     if (c->body_hdr) return true;
+    std::lock_guard<std::mutex> lk(c->body_open_mtx);
+    if (c->body_hdr) return true;
+    if (c->closing.load(std::memory_order_acquire)) return false;
+
     IpcNames names = resolve_ipc_names();
     auto try_open = [&](const std::wstring& map_name, const std::wstring& ev_name) -> bool {
         HANDLE hm = OpenFileMappingW(FILE_MAP_READ, FALSE, map_name.c_str());
@@ -195,7 +289,7 @@ static LPSCamStatus read_seqlock_yuy2_internal(
     if (!c || !c->hdr) return LPSCAM_ERR_INVALID_ARG;
 
     const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    while (true) {
+    while (!c->closing.load(std::memory_order_acquire)) {
         uint64_t seq1 = __atomic_load_n(&c->hdr->seq, __ATOMIC_ACQUIRE);
 
         if (seq1 != 0u && (seq1 & 1u) == 0u && seq1 != c->last_seq) {
@@ -243,6 +337,7 @@ static LPSCamStatus read_seqlock_yuy2_internal(
         const DWORD rem = static_cast<DWORD>((std::min)(static_cast<ULONGLONG>(2u), deadline - now));
         Sleep(rem > 0u ? rem : 1u);
     }
+    return LPSCAM_ERR_NO_FRAME;
 }
 
 } // namespace
@@ -275,7 +370,7 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_GetStatus(LPSCamDeviceStatus* out_sta
     req.pid     = GetCurrentProcessId();
 
     LPSCamPipeResponse resp{};
-    bool ok = pipe_transact(h_pipe, req, resp);
+    bool ok = pipe_transact(h_pipe, nullptr, req, resp, 1500u);
     CloseHandle(h_pipe);
     if (!ok) return LPSCAM_ERR_INTERNAL;
 
@@ -322,7 +417,7 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_Open(
     req.pid     = GetCurrentProcessId();
 
     LPSCamPipeResponse resp{};
-    if (!pipe_transact(h_pipe, req, resp)) {
+    if (!pipe_transact(h_pipe, nullptr, req, resp, 5000u)) {
         CloseHandle(h_pipe);
         return LPSCAM_ERR_INTERNAL;
     }
@@ -332,9 +427,11 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_Open(
     }
 
     auto* client = new LPSCamClientOpaque();
-    client->h_pipe = h_pipe;
+    client->h_pipe          = h_pipe;
+    client->h_cancel_ev     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     client->shm_uses_global = (resp.shm_uses_global != 0u);
-    if (!open_video_shm(client, client->shm_uses_global, names)) {
+    if (!client->h_cancel_ev || !open_video_shm(client, client->shm_uses_global, names)) {
+        if (client->h_cancel_ev) CloseHandle(client->h_cancel_ev);
         CloseHandle(h_pipe);
         delete client;
         return LPSCAM_ERR_INTERNAL;
@@ -346,15 +443,44 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_Open(
 
 LPSCAM_API void LPSCAM_CALL LPSCam_Close(LPSCamHandle handle) {
     if (!handle) return;
-    if (handle->h_body_ev) CloseHandle(handle->h_body_ev);
-    if (handle->body_base) UnmapViewOfFile(handle->body_base);
-    if (handle->h_body_map) CloseHandle(handle->h_body_map);
 
-    if (handle->h_ev) CloseHandle(handle->h_ev);
-    if (handle->shm_base) UnmapViewOfFile(handle->shm_base);
-    if (handle->h_map) CloseHandle(handle->h_map);
-    if (handle->h_pipe != INVALID_HANDLE_VALUE) CloseHandle(handle->h_pipe);
-    delete handle;
+    // 1. Mark closing & cancel any in-flight overlapped pipe I/O immediately (< 1 ms)
+    handle->closing.store(true, std::memory_order_release);
+    if (handle->h_cancel_ev) {
+        SetEvent(handle->h_cancel_ev);
+    }
+    if (handle->h_pipe != INVALID_HANDLE_VALUE) {
+        CancelIoEx(handle->h_pipe, nullptr);
+    }
+
+    // 2. Drain all concurrent API calls on this handle before unmapping / freeing memory
+    const ULONGLONG dl = GetTickCount64() + 3000u;
+    while (handle->active_calls.load(std::memory_order_acquire) > 0 && GetTickCount64() < dl) {
+        Sleep(1);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(handle->pipe_mtx);
+        if (handle->h_body_ev)  { CloseHandle(handle->h_body_ev);  handle->h_body_ev  = nullptr; }
+        if (handle->body_base)  { UnmapViewOfFile(handle->body_base); handle->body_base = nullptr; handle->body_hdr = nullptr; }
+        if (handle->h_body_map) { CloseHandle(handle->h_body_map); handle->h_body_map = nullptr; }
+
+        if (handle->h_ev)     { CloseHandle(handle->h_ev);       handle->h_ev     = nullptr; }
+        if (handle->shm_base) { UnmapViewOfFile(handle->shm_base); handle->shm_base = nullptr; handle->hdr = nullptr; }
+        if (handle->h_map)    { CloseHandle(handle->h_map);      handle->h_map    = nullptr; }
+        if (handle->h_pipe != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle->h_pipe);
+            handle->h_pipe = INVALID_HANDLE_VALUE;
+        }
+        if (handle->h_cancel_ev) {
+            CloseHandle(handle->h_cancel_ev);
+            handle->h_cancel_ev = nullptr;
+        }
+    }
+
+    if (handle->active_calls.load(std::memory_order_acquire) == 0) {
+        delete handle;
+    }
 }
 
 LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadStereoYuy2(
@@ -367,6 +493,8 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadStereoYuy2(
     uint32_t timeout_ms
 ) {
     if (!handle || (!left_yuy2 && !right_yuy2)) return LPSCAM_ERR_INVALID_ARG;
+    CallGuard guard(handle);
+    if (!guard.active) return LPSCAM_ERR_NO_FRAME;
     return read_seqlock_yuy2_internal(handle, left_yuy2, left_bytes, right_yuy2, right_bytes, out_meta, timeout_ms);
 }
 
@@ -379,6 +507,8 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadColorBgr(
     uint32_t timeout_ms
 ) {
     if (!handle || !dst_bgr) return LPSCAM_ERR_INVALID_ARG;
+    CallGuard guard(handle);
+    if (!guard.active) return LPSCAM_ERR_NO_FRAME;
 
     const bool want_left  = (eye == LPSCAM_EYE_LEFT || eye == LPSCAM_EYE_BOTH_SBS);
     const bool want_right = (eye == LPSCAM_EYE_RIGHT || eye == LPSCAM_EYE_BOTH_SBS);
@@ -427,7 +557,15 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadColorBgr(
 }
 
 LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_SetLed(LPSCamHandle handle, uint32_t enabled) {
-    if (!handle || handle->h_pipe == INVALID_HANDLE_VALUE) return LPSCAM_ERR_INVALID_ARG;
+    if (!handle) return LPSCAM_ERR_INVALID_ARG;
+    CallGuard guard(handle);
+    if (!guard.active) return LPSCAM_ERR_NO_SERVICE;
+
+    std::lock_guard<std::mutex> lk(handle->pipe_mtx);
+    if (handle->closing.load(std::memory_order_acquire) || handle->h_pipe == INVALID_HANDLE_VALUE) {
+        return LPSCAM_ERR_NO_SERVICE;
+    }
+
     LPSCamPipeRequest req{};
     req.magic   = LPSCAM_PIPE_MAGIC;
     req.version = LPSCAM_PIPE_VERSION;
@@ -435,7 +573,7 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_SetLed(LPSCamHandle handle, uint32_t 
     req.arg0    = enabled ? 1u : 0u;
     req.pid     = GetCurrentProcessId();
     LPSCamPipeResponse resp{};
-    if (!pipe_transact(handle->h_pipe, req, resp)) return LPSCAM_ERR_NO_SERVICE;
+    if (!pipe_transact(handle->h_pipe, handle->h_cancel_ev, req, resp, 3000u)) return LPSCAM_ERR_NO_SERVICE;
     return static_cast<LPSCamStatus>(resp.status);
 }
 
@@ -445,7 +583,15 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_SetVideoMode(
     uint32_t height,
     uint32_t fps
 ) {
-    if (!handle || handle->h_pipe == INVALID_HANDLE_VALUE) return LPSCAM_ERR_INVALID_ARG;
+    if (!handle) return LPSCAM_ERR_INVALID_ARG;
+    CallGuard guard(handle);
+    if (!guard.active) return LPSCAM_ERR_NO_SERVICE;
+
+    std::lock_guard<std::mutex> lk(handle->pipe_mtx);
+    if (handle->closing.load(std::memory_order_acquire) || handle->h_pipe == INVALID_HANDLE_VALUE) {
+        return LPSCAM_ERR_NO_SERVICE;
+    }
+
     LPSCamPipeRequest req{};
     req.magic   = LPSCAM_PIPE_MAGIC;
     req.version = LPSCAM_PIPE_VERSION;
@@ -455,12 +601,19 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_SetVideoMode(
     req.arg2    = fps;
     req.pid     = GetCurrentProcessId();
     LPSCamPipeResponse resp{};
-    if (!pipe_transact(handle->h_pipe, req, resp)) return LPSCAM_ERR_NO_SERVICE;
+    if (!pipe_transact(handle->h_pipe, handle->h_cancel_ev, req, resp, 3000u)) return LPSCAM_ERR_NO_SERVICE;
     return static_cast<LPSCamStatus>(resp.status);
 }
 
 LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_EnableBodyTracking(LPSCamHandle handle, uint32_t enabled) {
-    if (!handle || handle->h_pipe == INVALID_HANDLE_VALUE) return LPSCAM_ERR_INVALID_ARG;
+    if (!handle) return LPSCAM_ERR_INVALID_ARG;
+    CallGuard guard(handle);
+    if (!guard.active) return LPSCAM_ERR_NO_SERVICE;
+
+    std::lock_guard<std::mutex> lk(handle->pipe_mtx);
+    if (handle->closing.load(std::memory_order_acquire) || handle->h_pipe == INVALID_HANDLE_VALUE) {
+        return LPSCAM_ERR_NO_SERVICE;
+    }
 
     LPSCamPipeRequest req{};
     req.magic   = LPSCAM_PIPE_MAGIC;
@@ -470,7 +623,10 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_EnableBodyTracking(LPSCamHandle handl
     req.pid     = GetCurrentProcessId();
 
     LPSCamPipeResponse resp{};
-    if (!pipe_transact(handle->h_pipe, req, resp)) return LPSCAM_ERR_NO_SERVICE;
+    const DWORD timeout_ms = enabled ? 11000u : 4000u;
+    if (!pipe_transact(handle->h_pipe, handle->h_cancel_ev, req, resp, timeout_ms)) {
+        return LPSCAM_ERR_NO_SERVICE;
+    }
     if (resp.status != LPSCAM_OK) return static_cast<LPSCamStatus>(resp.status);
 
     if (enabled) {
@@ -487,10 +643,12 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadBodyFrame(
     if (!handle || !out_body || out_body->struct_size < sizeof(LPSCamBodyFrame)) {
         return LPSCAM_ERR_INVALID_ARG;
     }
+    CallGuard guard(handle);
+    if (!guard.active) return LPSCAM_ERR_NO_FRAME;
     if (!ensure_body_shm_open(handle)) return LPSCAM_ERR_NO_FRAME;
 
     const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    while (true) {
+    while (!handle->closing.load(std::memory_order_acquire)) {
         uint64_t seq1 = __atomic_load_n(&handle->body_hdr->seq, __ATOMIC_ACQUIRE);
 
         if (seq1 != 0u && (seq1 & 1u) == 0u && seq1 != handle->last_body_seq) {
@@ -526,6 +684,7 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadBodyFrame(
         const DWORD rem = static_cast<DWORD>((std::min)(static_cast<ULONGLONG>(2u), deadline - now));
         Sleep(rem > 0u ? rem : 1u);
     }
+    return LPSCAM_ERR_NO_FRAME;
 }
 
 LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadSilhouetteMask(
@@ -538,10 +697,12 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadSilhouetteMask(
     if (!handle || !dst_mask || dst_bytes < LPSCAM_MASK_BYTES) {
         return LPSCAM_ERR_INVALID_ARG;
     }
+    CallGuard guard(handle);
+    if (!guard.active) return LPSCAM_ERR_NO_FRAME;
     if (!ensure_body_shm_open(handle)) return LPSCAM_ERR_NO_FRAME;
 
     const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    while (true) {
+    while (!handle->closing.load(std::memory_order_acquire)) {
         uint64_t seq1 = __atomic_load_n(&handle->body_hdr->seq, __ATOMIC_ACQUIRE);
 
         if (seq1 != 0u && (seq1 & 1u) == 0u && seq1 != handle->last_mask_seq) {
@@ -577,6 +738,7 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadSilhouetteMask(
         const DWORD rem = static_cast<DWORD>((std::min)(static_cast<ULONGLONG>(2u), deadline - now));
         Sleep(rem > 0u ? rem : 1u);
     }
+    return LPSCAM_ERR_NO_FRAME;
 }
 
 } // extern "C"

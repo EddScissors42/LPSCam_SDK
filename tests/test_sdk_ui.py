@@ -281,9 +281,10 @@ class TestLPSCamSDKUI(unittest.TestCase):
                 self.assertIsNotNone(win.body_page.canvas._qimage)
                 self.assertFalse(win.body_page.canvas.grab().isNull())
 
-                # Direct render_body_overlay check
+                # Direct render_body_overlay check (must NOT copy raw RGB camera pixels!)
+                bright_red = np.full((200, 320, 3), (0, 0, 255), dtype=np.uint8)
                 over = render_body_overlay(
-                    fake.read_frame(),
+                    bright_red,
                     fake.read_body_frame(),
                     fake.read_silhouette_mask(),
                     show_skeleton=True,
@@ -291,6 +292,8 @@ class TestLPSCamSDKUI(unittest.TestCase):
                     mirror=True,
                 )
                 self.assertEqual(over.shape, (200, 320, 3))
+                # Corner background pixel must remain dark studio navy, NOT bright red from RGB
+                self.assertLess(int(over[2, 2, 2]), 40)
 
                 # Leave Body Tracking back to Camera Preview -> disables body tracking immediately (keeps video)
                 win.switch_page("preview", animate=False)
@@ -305,6 +308,36 @@ class TestLPSCamSDKUI(unittest.TestCase):
                 self.assertFalse(win.timer_preview.isActive())
             finally:
                 win.close()
+
+    def test_close_while_body_enable_in_flight_does_not_crash(self):
+        import threading
+
+        gate = threading.Event()
+        entered = threading.Event()
+
+        class _SlowBodyBackend(_FakePS4Backend):
+            def enable_body_tracking(self, enabled: bool) -> bool:
+                if enabled:
+                    entered.set()
+                    gate.wait(timeout=2.0)
+                    return False
+                return True
+
+            def stop(self) -> None:
+                gate.set()
+                super().stop()
+
+        with tempfile.TemporaryDirectory() as td:
+            win = self._build_window(td, initial_page="body", backend_factory=lambda **kw: _SlowBodyBackend(**kw))
+            win._on_status_ready(
+                {"state": "READY", "connected": True, "firmware_cached": True},
+                {"installed": True, "is_own": True, "firmware_present": True},
+            )
+            self.assertTrue(_pump_events_until(lambda: entered.is_set(), timeout_s=2.0))
+            # Close window while LPSCamBodyEnable is still blocked inside enable_body_tracking(True)
+            win.close()
+            _APP.processEvents()
+            self.assertTrue(win._is_closing)
 
     def test_preview_error_and_driver_missing_navigation(self):
         with tempfile.TemporaryDirectory() as td:

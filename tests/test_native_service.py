@@ -303,6 +303,81 @@ class TestNativeServiceAndDll(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 svc_proc.kill()
 
+    def test_real_onnx_cpu_ep_and_concurrent_close_safety(self):
+        """Verifies Session-0-safe CPU EP inference latency and concurrent LPSCam_Close safety."""
+        ort_dll = ROOT_DIR / "build" / "onnx_runtime" / "onnxruntime.dll"
+        model = ROOT_DIR / "build" / "onnx_runtime" / "models" / "pose_landmark_full.onnx"
+        if not ort_dll.is_file() or not model.is_file():
+            self.skipTest("Staged ONNX Runtime / BlazePose model not present in build/onnx_runtime/")
+
+        import threading
+        from lpscam_sdk import LPSCamServiceBackend, query_service_status
+
+        ns = f"cpu_{secrets.token_hex(4)}"
+        env = dict(os.environ)
+        env["LPSCAM_IPC_NAMESPACE"] = ns
+        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "LPSCam.dll")
+        env["LPSCAM_ORT_DLL"] = str(ort_dll)
+        env["LPSCAM_POSE_MODEL"] = str(model)
+        env["LPSCAM_ORT_PROVIDER"] = "cpu"
+
+        svc_proc = subprocess.Popen(
+            [str(self.native_dir / "LPSCamService.exe"), "--console", "--test-synthetic", "--test-real-onnx"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            with mock.patch.dict(os.environ, {"LPSCAM_IPC_NAMESPACE": ns, "LPSCAM_DLL_PATH": env["LPSCAM_DLL_PATH"]}):
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and query_service_status() is None:
+                    time.sleep(0.05)
+
+                cam = LPSCamServiceBackend(target_w=640, target_h=400, target_fps=60)
+                self.assertTrue(cam.start())
+                try:
+                    t0 = time.monotonic()
+                    self.assertTrue(cam.enable_body_tracking(True), "CPU EP ONNX session failed to initialize")
+                    init_ms = (time.monotonic() - t0) * 1000.0
+                    bf = None
+                    dl = time.monotonic() + 8.0
+                    while time.monotonic() < dl:
+                        bf = cam.read_body_frame(only_new=False)
+                        if bf is not None:
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(bf, "No body frame received from CPU EP ONNX inference")
+                    self.assertEqual(bf["provider"], "CPU")
+                    self.assertGreater(bf["inference_ms"], 0.0)
+                    print(
+                        f"[OK] Real ONNX CPU EP verified: init={init_ms:.0f} ms, "
+                        f"inference={bf['inference_ms']:.1f} ms"
+                    )
+                finally:
+                    # Exercise concurrent stop() while another thread is calling read_body_frame()
+                    stop_err: list[Exception] = []
+
+                    def _reader():
+                        try:
+                            for _ in range(15):
+                                cam.read_body_frame(only_new=False)
+                        except Exception as exc:
+                            stop_err.append(exc)
+
+                    t_rd = threading.Thread(target=_reader, daemon=True)
+                    t_rd.start()
+                    time.sleep(0.02)
+                    cam.stop()
+                    t_rd.join(timeout=3.0)
+                    self.assertFalse(t_rd.is_alive(), "Concurrent reader hung after LPSCam_Close")
+                    self.assertEqual(stop_err, [])
+        finally:
+            svc_proc.terminate()
+            try:
+                svc_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                svc_proc.kill()
+
 
 if __name__ == "__main__":
     unittest.main()

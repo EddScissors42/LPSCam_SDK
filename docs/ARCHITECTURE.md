@@ -95,6 +95,7 @@ Troca pacotes binários fixos `LPSCamPipeRequest` (32 bytes) → `LPSCamPipeResp
 - Cabeçalho seqlock de 64 bytes (`magic = 0x3142504C`, `version = 1`, `header_size = 64`, `flags`, `seq`, `timestamp_us`, `source_video_seq`, `tracked_mask`, `active_body_clients`, `provider_id` [`1=CPU`, `2=DirectML`, `3=Synthetic`], `inference_ms`, `mask_width = 320`, `mask_height = 240`).
 - **4 slots `LPSCamBodySlot`** (`4 × 1.112 = 4.448` bytes): `tracked`, `body_id`, `depth_source`, `presence_score`, `(center_x_m, center_y_m, depth_m)`, `bbox[4]`, `energy_raw`/`energy_norm`, 33 landmarks 2D+Z (`LPSCamLandmark`) e 33 world landmarks 3D em metros (`LPSCamWorldPoint`).
 - **Máscara de silhueta indexada `320×240`** (`76.800` bytes; `0` = fundo, `1..4` = jogador `1..4`).
+- **Seleção segura de Execution Provider:** Em **Session 0** (serviço Windows `LocalSystem`), o `LPSCamService` utiliza automaticamente o **CPU EP multi-thread (AVX2/MLAS)** para evitar bloqueios de drivers WDDM/DirectML em isolamento de Sessão 0 (~170 ms de boot, ~13–15 ms por quadro). Em sessões interativas (`--console`, Sessão ≥ 1), tenta **DirectML GPU** primeiro com fallback automático para CPU (sobrescrevível via `LPSCAM_ORT_PROVIDER=cpu|directml|auto`). Logs operacionais são gravados em `%ProgramData%\LegacySensor\Logs\lpscam_service.log`.
 - **Carregamento estritamente sob demanda:** `onnxruntime.dll` + `pose_landmark_full.onnx` só são carregados enquanto `active_body_clients > 0`, e descarregados (RAII `ReleaseSession` + `FreeLibrary`) assim que o último cliente desativa ou encerra.
 
 ---

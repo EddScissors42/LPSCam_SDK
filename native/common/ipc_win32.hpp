@@ -14,7 +14,10 @@
 #include <windows.h>
 #include <sddl.h>
 
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
+#include <mutex>
 #include <string>
 
 namespace lpscam {
@@ -124,6 +127,69 @@ inline uint64_t monotonic_us() {
         return 0;
     }
     return static_cast<uint64_t>((now.QuadPart * 1000000LL) / freq.QuadPart);
+}
+
+inline DWORD current_windows_session_id() {
+    DWORD sid = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &sid)) {
+        return 0;
+    }
+    return sid;
+}
+
+inline void service_log(const char* fmt, ...) {
+    static std::mutex log_mtx;
+    char msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char line[1200];
+    std::snprintf(
+        line,
+        sizeof(line),
+        "%04u-%02u-%02u %02u:%02u:%02u.%03u [pid=%lu sid=%lu] %s\n",
+        st.wYear, st.wMonth, st.wDay,
+        st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+        static_cast<unsigned long>(GetCurrentProcessId()),
+        static_cast<unsigned long>(current_windows_session_id()),
+        msg
+    );
+
+    std::lock_guard<std::mutex> lk(log_mtx);
+    std::fputs(line, stderr);
+    std::fflush(stderr);
+
+    // Avoid polluting ProgramData during isolated namespace tests
+    if (!get_ipc_namespace_suffix().empty()) {
+        return;
+    }
+    wchar_t pd[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"ProgramData", pd, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+
+    std::wstring dir1 = std::wstring(pd, n) + L"\\LegacySensor";
+    std::wstring dir2 = dir1 + L"\\Logs";
+    CreateDirectoryW(dir1.c_str(), nullptr);
+    CreateDirectoryW(dir2.c_str(), nullptr);
+    std::wstring log_path = dir2 + L"\\lpscam_service.log";
+
+    // Cap log file size at 512 KB
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    const wchar_t* mode = L"ab";
+    if (GetFileAttributesExW(log_path.c_str(), GetFileExInfoStandard, &fad)) {
+        if (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 512u * 1024u) {
+            mode = L"wb";
+        }
+    }
+    FILE* f = _wfopen(log_path.c_str(), mode);
+    if (f) {
+        std::fputs(line, f);
+        std::fclose(f);
+    }
 }
 
 } // namespace lpscam

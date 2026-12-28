@@ -46,10 +46,13 @@ public:
     bool initialize() {
         shutdown();
 
+        const uint64_t t_init0 = monotonic_us();
+        const DWORD session_id = current_windows_session_id();
         std::wstring ort_path = find_ort_dll_path();
         std::wstring model_path = find_model_path();
         if (ort_path.empty() || model_path.empty()) {
-            std::fprintf(stderr, "[LPSCamBody] Missing ORT DLL or pose model.\n");
+            service_log("[LPSCamBody] Missing ORT DLL or pose model (ort_found=%d model_found=%d).",
+                        ort_path.empty() ? 0 : 1, model_path.empty() ? 0 : 1);
             return false;
         }
 
@@ -62,14 +65,14 @@ public:
             h_ort_ = LoadLibraryW(ort_path.c_str());
         }
         if (!h_ort_) {
-            std::fprintf(stderr, "[LPSCamBody] LoadLibrary failed (err=%lu).\n", GetLastError());
+            service_log("[LPSCamBody] LoadLibrary(onnxruntime.dll) failed (err=%lu).", GetLastError());
             return false;
         }
 
         using FnGetApiBase = const OrtApiBase*(ORT_API_CALL*)(void);
         auto get_base = reinterpret_cast<FnGetApiBase>(GetProcAddress(h_ort_, "OrtGetApiBase"));
         if (!get_base) {
-            std::fprintf(stderr, "[LPSCamBody] OrtGetApiBase missing.\n");
+            service_log("[LPSCamBody] OrtGetApiBase export missing.");
             shutdown();
             return false;
         }
@@ -82,7 +85,7 @@ public:
 
         ort_ = base->GetApi(17);
         if (!ort_) {
-            std::fprintf(stderr, "[LPSCamBody] OrtGetApi(17) returned null.\n");
+            service_log("[LPSCamBody] OrtGetApi(17) returned null.");
             shutdown();
             return false;
         }
@@ -92,12 +95,33 @@ public:
             return false;
         }
 
-        if (try_create_session(model_path, true)) {
+        /*
+         * Execution Provider selection:
+         *   - Windows Session 0 (LocalSystem Windows Service) cannot reliably initialize
+         *     WDDM/D3D12 DirectML — GPU drivers frequently deadlock in Session 0 Isolation.
+         *     In Session 0, go straight to multi-threaded CPU EP (AVX2/MLAS) unless explicitly
+         *     overridden via LPSCAM_ORT_PROVIDER=directml.
+         *   - In interactive User Sessions (Session >= 1), try DirectML GPU first and fall
+         *     back automatically to CPU EP.
+         */
+        std::wstring pref = get_env_w(L"LPSCAM_ORT_PROVIDER");
+        for (auto& ch : pref) {
+            if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        }
+        const bool force_cpu = (pref == L"cpu");
+        const bool force_dml = (pref == L"directml" || pref == L"dml");
+        const bool allow_dml = force_dml || (!force_cpu && session_id != 0u);
+
+        service_log("[LPSCamBody] Initializing ONNX Runtime (session=%lu allow_dml=%d).",
+                    static_cast<unsigned long>(session_id), allow_dml ? 1 : 0);
+
+        if (allow_dml && try_create_session(model_path, true)) {
             provider_id_ = LPSCAM_PROVIDER_DIRECTML;
-        } else if (try_create_session(model_path, false)) {
+        } else if (!force_dml && try_create_session(model_path, false)) {
             provider_id_ = LPSCAM_PROVIDER_CPU;
         } else {
-            std::fprintf(stderr, "[LPSCamBody] Both DirectML and CPU sessions failed.\n");
+            service_log("[LPSCamBody] Session creation failed (allow_dml=%d force_dml=%d).",
+                        allow_dml ? 1 : 0, force_dml ? 1 : 0);
             shutdown();
             return false;
         }
@@ -108,13 +132,17 @@ public:
         }
 
         if (!introspect_model()) {
-            std::fprintf(stderr, "[LPSCamBody] Model introspection failed (idx_landmarks=%d).\n", idx_landmarks_);
+            service_log("[LPSCamBody] Model introspection failed (idx_landmarks=%d).", idx_landmarks_);
             shutdown();
             return false;
         }
 
         input_tensor_buf_.assign(static_cast<size_t>(input_h_) * input_w_ * 3u, 0.0f);
         ready_ = true;
+        const float init_ms = static_cast<float>(monotonic_us() - t_init0) / 1000.0f;
+        service_log("[LPSCamBody] Ready: provider=%s input=%ux%u (%s) mask_idx=%d init=%.1f ms.",
+                    provider_id_ == LPSCAM_PROVIDER_DIRECTML ? "DirectML" : "CPU",
+                    input_w_, input_h_, input_nchw_ ? "NCHW" : "NHWC", idx_mask_, init_ms);
         return true;
     }
 
@@ -413,7 +441,7 @@ private:
     bool check_ok(OrtStatus* st, const char* ctx = nullptr) {
         if (!st) return true;
         if (ctx && ort_ && ort_->GetErrorMessage) {
-            std::fprintf(stderr, "[LPSCamBody] %s failed: %s\n", ctx, ort_->GetErrorMessage(st));
+            service_log("[LPSCamBody] %s failed: %s", ctx, ort_->GetErrorMessage(st));
         }
         ort_->ReleaseStatus(st);
         return false;
@@ -439,10 +467,17 @@ private:
             if (!fn_dml) {
                 ep_ok = false;
             } else {
-                ep_ok = check_ok(fn_dml(opts, 0));
+                ep_ok = check_ok(fn_dml(opts, 0), "AppendExecutionProvider_DML");
             }
         } else {
-            ort_->SetIntraOpNumThreads(opts, 2);
+            SYSTEM_INFO si{};
+            GetSystemInfo(&si);
+            int threads = static_cast<int>(si.dwNumberOfProcessors / 2u);
+            threads = std::clamp(threads, 2, 4);
+            ort_->SetSessionExecutionMode(opts, ORT_SEQUENTIAL);
+            ort_->EnableMemPattern(opts);
+            ort_->EnableCpuMemArena(opts);
+            ort_->SetIntraOpNumThreads(opts, threads);
             ort_->SetInterOpNumThreads(opts, 1);
         }
 
@@ -608,6 +643,16 @@ private:
         float roi_side,
         uint8_t* dst_320x240
     ) const {
+        // Auto-detect whether mask256 emits raw logits (threshold > 0.0) or sigmoid probabilities (threshold > 0.5)
+        bool is_logits = false;
+        for (size_t i = 0; i < 65536u; i += 31u) {
+            if (mask256[i] < -0.05f || mask256[i] > 1.05f) {
+                is_logits = true;
+                break;
+            }
+        }
+        const float thresh = is_logits ? 0.0f : 0.5f;
+
         const float inv_side = 256.0f / (std::max)(roi_side, 1.0f);
         for (uint32_t my = 0; my < LPSCAM_MASK_HEIGHT; ++my) {
             const float sy = (static_cast<float>(my) + 0.5f) * (static_cast<float>(src_h) / static_cast<float>(LPSCAM_MASK_HEIGHT));
@@ -618,7 +663,7 @@ private:
             for (uint32_t mx = 0; mx < LPSCAM_MASK_WIDTH; ++mx) {
                 const float sx = (static_cast<float>(mx) + 0.5f) * (static_cast<float>(src_w) / static_cast<float>(LPSCAM_MASK_WIDTH));
                 const int cx = static_cast<int>((sx - roi_x0) * inv_side);
-                if (cx >= 0 && cx < 256 && mrow[cx] > 0.0f) {
+                if (cx >= 0 && cx < 256 && mrow[cx] > thresh) {
                     drow[mx] = 1u;
                 }
             }
