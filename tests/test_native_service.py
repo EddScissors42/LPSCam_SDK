@@ -170,6 +170,7 @@ class TestNativeServiceAndDll(unittest.TestCase):
                     self.assertIsNotNone(b2)
                     self.assertIsNotNone(m1)
                     self.assertEqual(b1["provider"], "Synthetic")
+                    self.assertTrue(b1["skalitz_active"])
                     self.assertGreater(b1["source_video_seq"], 0)
                     self.assertEqual(b1["active_body_clients"], 2)
                     self.assertEqual(len(b1["bodies"]), 1)

@@ -742,11 +742,16 @@ class LPSCamSDKWindow(QMainWindow):
             height=400,
             show_skeleton=self.body_page.show_skeleton_enabled(),
             show_silhouette=self.body_page.show_silhouette_enabled(),
+            show_depth_radar=self.body_page.show_depth_radar_enabled(),
             mirror=self.body_page.is_mirror_enabled(),
         )
-        prov = (self._last_body_frame or {}).get("provider", "ONNX")
-        ms = float((self._last_body_frame or {}).get("inference_ms", 0.0))
-        badge = f"BODY · {prov} · {ms:.1f} ms · {self._body_fps_display:.1f} FPS"
+        bf = self._last_body_frame or {}
+        engine = "SKALITZ" if bf.get("skalitz_active") else "BODY"
+        prov = bf.get("provider", "ONNX")
+        ms = float(bf.get("inference_ms", 0.0))
+        bodies = bf.get("bodies") or []
+        d_tag = " · STEREO" if any(b.get("depth_source") == "Stereo" for b in bodies) else ""
+        badge = f"{engine} · {prov} · {ms:.1f} ms · {self._body_fps_display:.1f} FPS{d_tag}"
         self.body_page.canvas.set_frame_bgr(rendered, badge_text=badge)
 
     def _disable_body_tracking(self, *, closing: bool = False) -> None:

@@ -106,19 +106,21 @@ if (mod) {
 }
 ```
 
-## 4. Rastreamento Corporal Sob Demanda (API v2 — `Global\LPSCamBody`)
+## 4. Rastreamento Corporal Sob Demanda (API v2 + Skalitz C++20 — `Global\LPSCamBody`)
 
 ```c
 if (LPSCam_EnableBodyTracking(cam, 1) == LPSCAM_OK) {
     LPSCamBodyFrame body = {0};
     body.struct_size = sizeof(body);
     if (LPSCam_ReadBodyFrame(cam, &body, 100) == LPSCAM_OK) {
-        // body.provider_id (1=CPU, 2=DirectML), body.inference_ms, body.bodies[0..3]
+        // body.provider_id (1=CPU, 2=DirectML), body.inference_ms
+        // (body.flags & 0x04) != 0 indica Skalitz C++20 Engine ativo
+        // body.bodies[0].depth_source == LPSCAM_DEPTH_STEREO (2) quando triangulado nas 2 lentes OV9713
     }
     uint8_t mask[LPSCAM_MASK_BYTES];
     LPSCamMaskMeta mmeta = {0};
     mmeta.struct_size = sizeof(mmeta);
     LPSCam_ReadSilhouetteMask(cam, mask, sizeof(mask), &mmeta, 100);
-    LPSCam_EnableBodyTracking(cam, 0); // descarrega ONNX imediatamente se último cliente
+    LPSCam_EnableBodyTracking(cam, 0); // descarrega ONNX + Skalitz imediatamente se último cliente
 }
 ```

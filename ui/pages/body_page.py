@@ -118,6 +118,87 @@ def _get_studio_backdrop(width: int, height: int) -> np.ndarray:
     return bg.copy()
 
 
+def _draw_depth_radar(
+    vis: np.ndarray,
+    bodies: tuple | list,
+    *,
+    mirror: bool = True,
+) -> None:
+    """
+    Draws a sleek top-down Play-Space Depth Radar inset in the bottom-right corner
+    showing real metric (X, Z) body positions inside the PS4 Camera 76-deg FOV cone.
+    """
+    h, w = vis.shape[:2]
+    rw, rh = 136, 114
+    if w < rw + 28 or h < rh + 28:
+        return
+    x0 = w - rw - 12
+    y0 = h - rh - 12
+    x1 = x0 + rw
+    y1 = y0 + rh
+
+    # Translucent dark glass backing
+    roi = vis[y0:y1, x0:x1]
+    overlay = roi.copy()
+    cv2.rectangle(overlay, (0, 0), (rw - 1, rh - 1), (22, 16, 12), -1)
+    cv2.addWeighted(overlay, 0.78, roi, 0.22, 0, roi)
+    cv2.rectangle(vis, (x0, y0), (x1 - 1, y1 - 1), (86, 62, 44), 1, cv2.LINE_AA)
+
+    # Camera origin at bottom-center of radar, range 0..4.0 m upward
+    cx = x0 + rw // 2
+    cy = y1 - 14
+    max_z = 4.0
+    max_r = float(rh - 28)
+
+    # 76-degree PS4 Camera HFOV cone lines
+    half_rad = np.deg2rad(38.0)
+    for sign in (-1.0, 1.0):
+        ex = int(round(cx + sign * np.sin(half_rad) * max_r))
+        ey = int(round(cy - np.cos(half_rad) * max_r))
+        cv2.line(vis, (cx, cy), (ex, ey), (78, 56, 38), 1, cv2.LINE_AA)
+
+    # Range arcs (1m, 2m, 3m, 4m)
+    for m in (1.0, 2.0, 3.0, 4.0):
+        rad = int(round((m / max_z) * max_r))
+        if rad > 4:
+            cv2.ellipse(vis, (cx, cy), (rad, rad), 0, -128, -52, (66, 48, 34), 1, cv2.LINE_AA)
+
+    # Camera sensor marker at apex
+    cv2.circle(vis, (cx, cy), 3, (255, 206, 86), -1, cv2.LINE_AA)
+
+    # Header tag
+    depth_src = "STEREO" if any(b.get("depth_source") == "Stereo" for b in bodies) else "DEPTH"
+    hdr_col = (140, 235, 130) if depth_src == "STEREO" else (180, 162, 142)
+    cv2.putText(vis, f"RADAR · {depth_src}", (x0 + 8, y0 + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, hdr_col, 1, cv2.LINE_AA)
+
+    # Plot tracked bodies in metric (X, Z) space
+    for b in bodies:
+        z_m = max(0.3, min(max_z, float(b.get("depth_m", 2.0))))
+        x_m = float(b.get("center_x_m", 0.0))
+        if mirror:
+            x_m = -x_m
+        px = int(round(cx + (x_m / 2.2) * (rw * 0.44)))
+        py = int(round(cy - (z_m / max_z) * max_r))
+        px = max(x0 + 6, min(x1 - 6, px))
+        py = max(y0 + 18, min(cy - 4, py))
+
+        slot_id = int(b.get("body_id") or (int(b.get("slot", 0)) + 1))
+        fill_bgr, contour_bgr, _ = _SLOT_COLORS_BGR.get(slot_id, _SLOT_COLORS_BGR[1])
+        cv2.circle(vis, (px, py), 7, fill_bgr, -1, cv2.LINE_AA)
+        cv2.circle(vis, (px, py), 4, contour_bgr, -1, cv2.LINE_AA)
+        cv2.circle(vis, (px, py), 2, (255, 255, 255), -1, cv2.LINE_AA)
+        cv2.putText(
+            vis,
+            f"{z_m:.2f}m",
+            (max(x0 + 6, min(x1 - 36, px - 14)), max(y0 + 26, py - 9)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.34,
+            (240, 236, 230),
+            1,
+            cv2.LINE_AA,
+        )
+
+
 def render_body_canvas(
     body_frame: Optional[dict],
     mask: Optional[np.ndarray] = None,
@@ -126,6 +207,7 @@ def render_body_canvas(
     height: int = 400,
     show_skeleton: bool = True,
     show_silhouette: bool = True,
+    show_depth_radar: bool = True,
     mirror: bool = True,
 ) -> np.ndarray:
     """
@@ -216,6 +298,10 @@ def render_body_canvas(
         ty = int(h * 0.50) + th // 2
         cv2.putText(vis, msg, (tx, ty), font, scale, (168, 148, 128), 1, cv2.LINE_AA)
 
+    # Top-down Play-Space Depth Radar inset (drawn after mirror so text stays readable)
+    if show_depth_radar:
+        _draw_depth_radar(vis, bodies, mirror=mirror)
+
     return vis
 
 
@@ -288,7 +374,7 @@ class BodyPage(QWidget):
         title_col.setSpacing(1)
         self.lbl_title = QLabel("Body Tracking", self)
         self.lbl_sub = QLabel(
-            "Pure silhouette & 33-joint skeleton view — ONNX Runtime runs only while this tab is open.",
+            "Skalitz C++20 Engine — stereo depth, silhouette & 33-joint skeleton (runs only while this tab is open).",
             self,
         )
         title_col.addWidget(self.lbl_title)
@@ -356,6 +442,13 @@ class BodyPage(QWidget):
         row_overlays.control_layout.addWidget(self.lbl_sil_tag)
         row_overlays.control_layout.addWidget(self.chk_silhouette)
 
+        self.lbl_radar_tag = QLabel("Depth Radar", row_overlays)
+        self.chk_depth_radar = ToggleSwitch("", row_overlays)
+        self.chk_depth_radar.setChecked(True)
+        row_overlays.control_layout.addSpacing(10)
+        row_overlays.control_layout.addWidget(self.lbl_radar_tag)
+        row_overlays.control_layout.addWidget(self.chk_depth_radar)
+
         self.lbl_mirror_tag = QLabel("Mirror", row_overlays)
         self.chk_mirror = ToggleSwitch("", row_overlays)
         self.chk_mirror.setChecked(True)
@@ -366,9 +459,12 @@ class BodyPage(QWidget):
         if self._on_display_option_changed is not None:
             self.chk_skeleton.toggled.connect(lambda _v: self._on_display_option_changed())
             self.chk_silhouette.toggled.connect(lambda _v: self._on_display_option_changed())
+            self.chk_depth_radar.toggled.connect(lambda _v: self._on_display_option_changed())
             self.chk_mirror.toggled.connect(lambda _v: self._on_display_option_changed())
 
-        self._theme_widgets.extend([row_overlays, self.chk_skeleton, self.chk_silhouette, self.chk_mirror])
+        self._theme_widgets.extend(
+            [row_overlays, self.chk_skeleton, self.chk_silhouette, self.chk_depth_radar, self.chk_mirror]
+        )
         ctrl_lay.addWidget(row_overlays)
 
         row_metrics = SettingRow(
@@ -395,6 +491,9 @@ class BodyPage(QWidget):
 
     def show_silhouette_enabled(self) -> bool:
         return bool(self.chk_silhouette.isChecked())
+
+    def show_depth_radar_enabled(self) -> bool:
+        return bool(self.chk_depth_radar.isChecked())
 
     def is_mirror_enabled(self) -> bool:
         return bool(self.chk_mirror.isChecked())
@@ -437,14 +536,20 @@ class BodyPage(QWidget):
             return
         prov = str(body_frame.get("provider") or "None")
         ms = float(body_frame.get("inference_ms") or 0.0)
+        skalitz_tag = "Skalitz · " if body_frame.get("skalitz_active") else ""
         bodies = body_frame.get("bodies") or []
-        self.pill_provider.set_tone("ok", f"{prov} · {ms:.1f} ms")
+        self.pill_provider.set_tone("ok", f"{skalitz_tag}{prov} · {ms:.1f} ms")
         if bodies:
             b0 = bodies[0]
             self.pill_bodies.set_tone("ok", f"Bodies: {len(bodies)}")
-            self.pill_depth.set_tone("neutral", f"Distance: {float(b0.get('depth_m', 0.0)):.2f} m")
+            d_src = str(b0.get("depth_source") or "Monocular")
+            d_tag = "Stereo" if d_src == "Stereo" else "Mono"
+            self.pill_depth.set_tone(
+                "ok" if d_src == "Stereo" else "neutral",
+                f"Distance: {float(b0.get('depth_m', 0.0)):.2f} m · {d_tag}",
+            )
             energy_pct = int(round(max(0.0, min(1.0, float(b0.get("energy_norm", 0.0)))) * 100.0))
-            self.pill_energy.set_tone("ok" if energy_pct > 15 else "neutral", f"Energy: {energy_pct}%")
+            self.pill_energy.set_tone("ok" if energy_pct >= 35 else "neutral", f"Energy: {energy_pct}%")
         else:
             self.pill_bodies.set_tone("neutral", "Bodies: 0")
             self.pill_depth.set_tone("neutral", "Distance: --")
@@ -465,6 +570,7 @@ class BodyPage(QWidget):
         )
         self.lbl_skel_tag.setStyleSheet(tag_css)
         self.lbl_sil_tag.setStyleSheet(tag_css)
+        self.lbl_radar_tag.setStyleSheet(tag_css)
         self.lbl_mirror_tag.setStyleSheet(tag_css)
         for w in self._theme_widgets:
             w.refresh_theme()

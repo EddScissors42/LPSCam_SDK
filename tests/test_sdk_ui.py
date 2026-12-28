@@ -111,6 +111,8 @@ class _FakePS4Backend:
         lm[:, 4] = 0.95
         return {
             "seq": self._frame_seq,
+            "flags": 0x06,
+            "skalitz_active": True,
             "timestamp_us": 1000,
             "source_video_seq": self._frame_seq,
             "tracked_mask": 1,
@@ -123,7 +125,7 @@ class _FakePS4Backend:
                     "slot": 0,
                     "body_id": 1,
                     "presence_score": 0.96,
-                    "depth_source": "Monocular",
+                    "depth_source": "Stereo",
                     "center_x_m": 0.0,
                     "center_y_m": 0.0,
                     "depth_m": 2.15,
@@ -273,11 +275,13 @@ class TestLPSCamSDKUI(unittest.TestCase):
                     "Body tracking did not activate automatically on Body Tracking tab",
                 )
 
-                # Poll frame on Body Tracking tab -> draws skeleton + silhouette and updates telemetry pills
+                # Poll frame on Body Tracking tab -> draws skeleton + silhouette + depth radar and updates telemetry pills
                 win._poll_preview_frame()
+                self.assertIn("Skalitz", win.body_page.pill_provider.text())
                 self.assertIn("DirectML", win.body_page.pill_provider.text())
                 self.assertIn("Bodies: 1", win.body_page.pill_bodies.text())
-                self.assertIn("2.15 m", win.body_page.pill_depth.text())
+                self.assertIn("2.15 m · Stereo", win.body_page.pill_depth.text())
+                self.assertTrue(win.body_page.show_depth_radar_enabled())
                 self.assertIsNotNone(win.body_page.canvas._qimage)
                 self.assertFalse(win.body_page.canvas.grab().isNull())
 
