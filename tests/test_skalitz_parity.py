@@ -189,7 +189,12 @@ def _build_parity_cli() -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     exe = out_dir / "skalitz_parity_cli.exe"
     src = SKALITZ_CPP_DIR / "parity_cli.cpp"
-    headers = list(SKALITZ_CPP_DIR.glob("*.hpp")) + [ROOT_DIR / "native" / "include" / "lpscam.h"]
+    headers = list(SKALITZ_CPP_DIR.glob("*.hpp")) + [
+        ROOT_DIR / "native" / "include" / "lpscam.h",
+        ROOT_DIR / "native" / "service" / "pose_detector_math.hpp",
+        ROOT_DIR / "native" / "service" / "multi_body_tracker.hpp",
+        ROOT_DIR / "native" / "service" / "track_roi_state.hpp",
+    ]
     newest = max(p.stat().st_mtime for p in [src, *headers])
     if exe.is_file() and exe.stat().st_mtime >= newest:
         return exe

@@ -3,7 +3,9 @@
  *
  * Exercises StereoMatcherCpp, LimbDepthFusionCpp, HandAnchorFilterCpp, UnifiedSkeletonEstimatorCpp,
  * ArticulationEnergyMeterCpp, LimbEnergyScalerCpp, RootSwayFilterCpp, DancerIdentityGateCpp,
- * InertialCoastingFilterCpp, SilhouetteMaskRefinerCpp and SkalitzPipelineCpp and emits JSON to stdout
+ * InertialCoastingFilterCpp, SilhouetteMaskRefinerCpp, SkalitzPipelineCpp, the BlazePose person detector
+ * post-processing (native/service/pose_detector_math.hpp) and the multi-body tracker
+ * (native/service/multi_body_tracker.hpp) and emits JSON to stdout
  * for Python-vs-C++ parity verification (`tests/test_skalitz_parity.py`).
  *
  * `--feed-*` modes read their input sequence (whitespace-separated numbers) from stdin, so the test can feed the
@@ -18,10 +20,13 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "skalitz_pipeline.hpp"
+#include "../service/pose_detector_math.hpp"
+#include "../service/multi_body_tracker.hpp"
 
 using namespace skalitz;
 
@@ -630,6 +635,409 @@ static int identity() {
     return 0;
 }
 
+// --- BlazePose person detector post-processing (native/service/pose_detector_math.hpp) ---
+
+static void print_detection(const lpscam::PersonDetection& d, bool with_roi) {
+    std::printf("{\"score\":%.9g,\"box\":[%.9g,%.9g,%.9g,%.9g],\"kp\":[", d.score, d.xmin, d.ymin, d.xmax, d.ymax);
+    for (int k = 0; k < lpscam::detector::kNumKeypoints; ++k) {
+        std::printf(k ? ",[%.9g,%.9g]" : "[%.9g,%.9g]", d.kp[k][0], d.kp[k][1]);
+    }
+    std::printf("]");
+    if (with_roi) std::printf(",\"roi\":[%.9g,%.9g,%.9g]", d.roi_cx, d.roi_cy, d.roi_side);
+    std::printf("}");
+}
+
+// Input: src_w src_h min_score n, then n x (anchor_index score_logit r0..r11). Unlisted anchors get logit -100.
+// Output: decoded (pre-NMS, letterboxed space, anchor order) and detections (weighted NMS + letterbox removal + ROI).
+static int detector_decode() {
+    namespace det = lpscam::detector;
+    Reader r{ read_numbers() };
+    const int src_w = r.next_int();
+    const int src_h = r.next_int();
+    const float min_score = static_cast<float>(r.next());
+    const int n = r.next_int();
+    std::vector<float> boxes(static_cast<size_t>(det::kNumAnchors) * det::kNumCoords, 0.0f);
+    std::vector<float> scores(det::kNumAnchors, -100.0f);
+    for (int i = 0; i < n; ++i) {
+        const int idx = r.next_int();
+        const float logit = static_cast<float>(r.next());
+        float reg[det::kNumCoords];
+        for (int k = 0; k < det::kNumCoords; ++k) reg[k] = static_cast<float>(r.next());
+        if (idx < 0 || idx >= det::kNumAnchors) continue;
+        scores[static_cast<size_t>(idx)] = logit;
+        for (int k = 0; k < det::kNumCoords; ++k) boxes[static_cast<size_t>(idx) * det::kNumCoords + k] = reg[k];
+    }
+    const auto anchors = det::generate_ssd_anchors();
+    const auto decoded = det::decode_detections(boxes.data(), scores.data(), anchors, min_score);
+    const auto final_dets = det::postprocess(boxes.data(), scores.data(), anchors, src_w, src_h, min_score);
+    std::printf("{\"decoded\":[");
+    for (size_t i = 0; i < decoded.size(); ++i) {
+        if (i) std::printf(",");
+        print_detection(decoded[i], false);
+    }
+    std::printf("],\"detections\":[");
+    for (size_t i = 0; i < final_dets.size(); ++i) {
+        if (i) std::printf(",");
+        print_detection(final_dets[i], true);
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Multi-body tracker (native/service/multi_body_tracker.hpp)
+// ---------------------------------------------------------------------------------------------------------
+static void read_pose(Reader& r, LPSCamBodySlot& s) {
+    for (int i = 0; i < lm::COUNT; ++i) {
+        s.landmarks[i].x = static_cast<float>(r.next());
+        s.landmarks[i].y = static_cast<float>(r.next());
+        s.landmarks[i].visibility = static_cast<float>(r.next());
+        s.landmarks[i].presence = static_cast<float>(r.next());
+    }
+}
+
+// Input: n w h, then per case: acquiring, 33 x (x y vis pres)
+static int plausibility() {
+    Reader r{ read_numbers() };
+    const int n = r.next_int();
+    const int w = r.next_int();
+    const int h = r.next_int();
+    std::printf("{\"results\":[");
+    for (int k = 0; k < n; ++k) {
+        const bool acq = r.next() > 0.5;
+        LPSCamBodySlot s{};
+        s.tracked = 1u;
+        read_pose(r, s);
+        const auto p = lpscam::mbt::evaluate_plausibility(s, w, h, acq);
+        std::printf("%s{\"ok\":%s,\"score\":%.12g}", k ? "," : "", p.ok ? "true" : "false", p.score);
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
+// Input: n_frames, then per frame: now n_entries, per entry: slot present coasting depth stereo acquired_s + pose
+static int dup_release() {
+    namespace mbt = lpscam::mbt;
+    Reader r{ read_numbers() };
+    const int n = r.next_int();
+    mbt::DuplicateReleaser rel;
+    std::printf("{\"released\":[");
+    for (int f = 0; f < n; ++f) {
+        const double now = r.next();
+        const int ne = r.next_int();
+        std::array<LPSCamBodySlot, mbt::kMaxBodies> slots{};
+        std::array<mbt::DupEntry, mbt::kMaxBodies> e{};
+        for (int k = 0; k < ne; ++k) {
+            const int s = std::clamp(r.next_int(), 0, mbt::kMaxBodies - 1);
+            e[s].present = r.next() > 0.5;
+            e[s].coasting = r.next() > 0.5;
+            slots[s].depth_m = static_cast<float>(r.next());
+            e[s].stereo = r.next() > 0.5;
+            e[s].acquired_s = r.next();
+            slots[s].tracked = 1u;
+            read_pose(r, slots[s]);
+            e[s].slot = &slots[s];
+        }
+        const uint32_t out = rel.update(e, now);
+        std::printf("%s[", f ? "," : "");
+        bool first = true;
+        for (int s = 0; s < mbt::kMaxBodies; ++s) {
+            if ((out >> s) & 1u) { std::printf(first ? "%d" : ",%d", s); first = false; }
+        }
+        std::printf("]");
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
+// Input: n_bodies, then per body: slot depth + pose + n_idx + idx... (non-zero pixels of its private mask)
+static int mask_compose() {
+    namespace mbt = lpscam::mbt;
+    Reader r{ read_numbers() };
+    const int n = r.next_int();
+    std::array<LPSCamBodySlot, mbt::kMaxBodies> slots{};
+    std::vector<std::vector<uint8_t>> masks(mbt::kMaxBodies, std::vector<uint8_t>(LPSCAM_MASK_BYTES, 0u));
+    std::array<const LPSCamBodySlot*, mbt::kMaxBodies> sp{};
+    std::array<const uint8_t*, mbt::kMaxBodies> mp{};
+    mbt::MaskOwnership owner;
+    for (int k = 0; k < n; ++k) {
+        const int s = std::clamp(r.next_int(), 0, mbt::kMaxBodies - 1);
+        slots[s].tracked = 1u;
+        slots[s].depth_m = static_cast<float>(r.next());
+        read_pose(r, slots[s]);
+        const int ni = r.next_int();
+        for (int i = 0; i < ni; ++i) {
+            const int idx = r.next_int();
+            if (idx >= 0 && idx < static_cast<int>(LPSCAM_MASK_BYTES)) masks[s][static_cast<size_t>(idx)] = static_cast<uint8_t>(s + 1);
+        }
+        owner.apply(slots[s], masks[s].data());
+        sp[s] = &slots[s];
+        mp[s] = masks[s].data();
+    }
+    std::vector<uint8_t> out(LPSCAM_MASK_BYTES, 0u);
+    mbt::compose_masks(sp, mp, out.data());
+    std::printf("{\"painted\":[");
+    bool first = true;
+    for (size_t p = 0; p < LPSCAM_MASK_BYTES; ++p) {
+        if (!out[p]) continue;
+        std::printf(first ? "[%d,%zu]" : ",[%d,%zu]", out[p], p);
+        first = false;
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
+/*
+ * Scripted scene for the tracker (fake detector + fake landmark model): persons with distinct shirts walk in and
+ * out; prints every frame's slots/ids, releases, and acquisitions. See tests/test_multi_body.py for the script.
+ */
+class ScriptedBackend final : public lpscam::mbt::BodyInferenceBackend {
+public:
+    struct Person { bool visible = false; float cx = 0.5f; float score = 0.9f; uint8_t u = 128, v = 128; };
+    std::array<Person, 5> people{};
+    float scale = 0.6f;
+
+    bool detector_available() const override { return true; }
+    int detect(const lpscam::mbt::FrameView& f, lpscam::PersonDetection* out, int max_out, float& ms) override {
+        ms = 0.5f;
+        int k = 0;
+        for (const auto& p : people) {
+            if (!p.visible || k >= max_out) continue;
+            lpscam::PersonDetection d{};
+            d.score = p.score;
+            d.xmin = p.cx - 0.03f; d.xmax = p.cx + 0.03f; d.ymin = y(0.15f); d.ymax = y(0.25f);
+            d.kp[0][0] = p.cx; d.kp[0][1] = y(0.56f);
+            d.kp[1][0] = p.cx; d.kp[1][1] = y(0.18f);
+            lpscam::detector::detection_roi(d, static_cast<int>(f.width), static_cast<int>(f.height));
+            out[k++] = d;
+        }
+        return k;
+    }
+    bool infer_roi(const lpscam::mbt::FrameView& f, lpscam::TrackRoiState& roi, const float* seed,
+                   LPSCamBodySlot& slot, uint8_t* mask, float& ms) override {
+        ms = 1.5f;
+        const float fw = static_cast<float>(f.width), fh = static_cast<float>(f.height);
+        lpscam::RoiSquare r{ fw * 0.5f, fh * 0.5f, (std::max)(fw, fh) };
+        if (seed) { r = { seed[0], seed[1], seed[2] }; roi.prev_tracked = false; }
+        else if (roi.prev_tracked) r = lpscam::roi_from_bbox(roi.prev_bbox, fw, fh);
+        int best = -1;
+        float best_d = 1e9f;
+        for (int i = 0; i < static_cast<int>(people.size()); ++i) {
+            if (!people[static_cast<size_t>(i)].visible) continue;
+            const float dx = std::fabs(people[static_cast<size_t>(i)].cx * fw - r.cx);
+            const float dy = std::fabs(y(0.53f) * fh - r.cy);
+            if (dx > r.side * 0.5f || dy > r.side * 0.5f) continue;
+            if (dx + dy < best_d) { best_d = dx + dy; best = i; }
+        }
+        std::memset(&slot, 0, sizeof(slot));
+        if (mask) std::memset(mask, 0, LPSCAM_MASK_BYTES);
+        if (best < 0) { roi.prev_tracked = false; return true; }
+        fill(people[static_cast<size_t>(best)], slot, mask);
+        for (int k = 0; k < 4; ++k) roi.prev_bbox[k] = roi.prev_tracked ? roi.prev_bbox[k] * 0.65f + slot.bbox[k] * 0.35f : slot.bbox[k];
+        roi.prev_tracked = true;
+        return true;
+    }
+
+    float y(float v) const { return 0.5f + (v - 0.5f) * scale; }
+
+    void fill(const Person& p, LPSCamBodySlot& s, uint8_t* mask) const {
+        const auto X = [&](float x) { return p.cx + (x - 0.5f) * scale; };
+        s.tracked = 1u;
+        s.presence_score = 0.95f;
+        s.depth_m = 2.2f;
+        s.depth_source = LPSCAM_DEPTH_MONOCULAR;
+        auto set = [&](int i, float x, float yy) {
+            s.landmarks[i] = { X(x), y(yy), 0.0f, 0.95f, 0.95f };
+            s.world_landmarks[i] = { (x - 0.5f) * 1.6f, (0.55f - yy) * 1.6f, 0.0f };
+        };
+        for (int i = 0; i <= 10; ++i) set(i, 0.50f, 0.20f);
+        set(11, 0.42f, 0.34f); set(12, 0.58f, 0.34f); set(13, 0.35f, 0.46f); set(14, 0.65f, 0.46f);
+        set(15, 0.31f, 0.56f); set(16, 0.69f, 0.56f);
+        for (int i = 17; i <= 22; i += 2) set(i, 0.30f, 0.58f);
+        for (int i = 18; i <= 22; i += 2) set(i, 0.70f, 0.58f);
+        set(23, 0.45f, 0.56f); set(24, 0.55f, 0.56f); set(25, 0.44f, 0.74f); set(26, 0.56f, 0.74f);
+        set(27, 0.44f, 0.90f); set(28, 0.56f, 0.90f); set(29, 0.43f, 0.92f); set(30, 0.57f, 0.92f);
+        set(31, 0.42f, 0.92f); set(32, 0.58f, 0.92f);
+        s.bbox[0] = X(0.30f); s.bbox[1] = y(0.20f); s.bbox[2] = X(0.70f); s.bbox[3] = y(0.92f);
+        if (!mask) return;
+        for (uint32_t yy = 0; yy < LPSCAM_MASK_HEIGHT; ++yy) {
+            const float ny = (static_cast<float>(yy) + 0.5f) / LPSCAM_MASK_HEIGHT;
+            for (uint32_t xx = 0; xx < LPSCAM_MASK_WIDTH; ++xx) {
+                const float nx = (static_cast<float>(xx) + 0.5f) / LPSCAM_MASK_WIDTH;
+                if (nx >= s.bbox[0] && nx <= s.bbox[2] && ny >= s.bbox[1] && ny <= s.bbox[3]) {
+                    mask[static_cast<size_t>(yy) * LPSCAM_MASK_WIDTH + xx] = 1u;
+                }
+            }
+        }
+    }
+
+    /// YUY2 frame: grey background, each visible person's torso painted in its shirt colour.
+    void render(std::vector<uint8_t>& yuy2, uint32_t w, uint32_t h) const {
+        for (size_t i = 0; i + 3 < yuy2.size(); i += 4) { yuy2[i] = 120; yuy2[i + 1] = 128; yuy2[i + 2] = 120; yuy2[i + 3] = 128; }
+        for (const auto& p : people) {
+            if (!p.visible) continue;
+            const int x0 = static_cast<int>((p.cx - 0.10f * scale) * w), x1 = static_cast<int>((p.cx + 0.10f * scale) * w);
+            const int y0 = static_cast<int>(y(0.30f) * h), y1 = static_cast<int>(y(0.60f) * h);
+            for (int yy = (std::max)(0, y0); yy < (std::min)(static_cast<int>(h), y1); ++yy) {
+                for (int xx = (std::max)(0, x0) & ~1; xx + 1 < (std::min)(static_cast<int>(w), x1); xx += 2) {
+                    uint8_t* q = yuy2.data() + (static_cast<size_t>(yy) * w + xx) * 2u;
+                    q[1] = p.u; q[3] = p.v;
+                }
+            }
+        }
+    }
+};
+
+static int assign_scenario() {
+    namespace mbt = lpscam::mbt;
+    (void)read_numbers();
+    ScriptedBackend be;
+    // 0 = A, 1 = B, 2 = C, 3 = E (stranger at C's place)
+    be.people[0] = { true, 0.18f, 0.95f, 60, 200 };
+    be.people[1] = { false, 0.50f, 0.90f, 200, 60 };
+    be.people[2] = { false, 0.82f, 0.85f, 60, 60 };
+    be.people[3] = { false, 0.82f, 0.85f, 200, 200 };
+    auto tracker = std::make_unique<mbt::MultiBodyTracker>(3);
+    const uint32_t W = 320, H = 200;
+    std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u);
+    std::vector<uint8_t> mask(LPSCAM_MASK_BYTES, 0u);
+    struct Phase { const char* name; int end; };
+    static const Phase phases[] = {
+        { "solo", 30 }, { "trio", 120 }, { "dup", 180 }, { "apart", 240 }, { "away", 300 },
+        { "stranger", 360 }, { "e_leaves", 420 }, { "reentry", 480 },
+    };
+    std::printf("{\"frames\":[");
+    int ph = 0;
+    std::array<uint32_t, mbt::kMaxBodies> prev_ids{};
+    std::string acq;
+    for (int k = 0; k < 480; ++k) {
+        while (k >= phases[ph].end) ++ph;
+        const std::string name = phases[ph].name;
+        auto& P = be.people;
+        P[1].visible = (name == "trio" || name == "dup" || name == "apart");
+        P[2].visible = (name == "trio" || name == "dup" || name == "apart" || name == "reentry");
+        P[3].visible = (name == "stranger");
+        if (name == "dup") P[1].cx = 0.50f + (0.19f - 0.50f) * (std::min)(1.0f, static_cast<float>(k - 120) / 30.0f);
+        if (name == "apart") P[1].cx = 0.50f;
+        be.render(frame, W, H);
+        mbt::FrameView fv;
+        fv.left = frame.data();
+        fv.right = frame.data();
+        fv.width = W;
+        fv.height = H;
+        fv.timestamp_s = 100.0 + k / 30.0;
+        fv.synthetic = true;
+        mbt::TrackerOutput out;
+        tracker->process(be, fv, out, mask.data());
+        std::printf("%s{\"k\":%d,\"t\":%.6f,\"phase\":\"%s\",\"tracked_mask\":%u,\"released\":[", k ? "," : "", k,
+                    fv.timestamp_s, name.c_str(), out.tracked_mask);
+        bool first = true;
+        for (int s = 0; s < mbt::kMaxBodies; ++s) {
+            if ((tracker->last_released() >> s) & 1u) { std::printf(first ? "%d" : ",%d", s); first = false; }
+        }
+        std::printf("],\"bodies\":[");
+        first = true;
+        for (int s = 0; s < mbt::kMaxBodies; ++s) {
+            const auto& b = out.slots[static_cast<size_t>(s)];
+            if (!b.tracked) continue;
+            std::printf(first ? "{\"slot\":%d,\"body_id\":%u,\"cx\":%.4f}" : ",{\"slot\":%d,\"body_id\":%u,\"cx\":%.4f}",
+                        s, b.body_id, 0.5f * (b.bbox[0] + b.bbox[2]));
+            first = false;
+            if (b.body_id != prev_ids[static_cast<size_t>(s)]) {
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "%s{\"k\":%d,\"slot\":%d,\"body_id\":%u}", acq.empty() ? "" : ",", k, s, b.body_id);
+                acq += buf;
+            }
+        }
+        for (int s = 0; s < mbt::kMaxBodies; ++s) prev_ids[static_cast<size_t>(s)] = out.slots[static_cast<size_t>(s)].tracked ? out.slots[static_cast<size_t>(s)].body_id : 0u;
+        std::printf("]}");
+    }
+    std::printf("],\"acquisitions\":[%s]}\n", acq.c_str());
+    return 0;
+}
+
+/*
+ * Regression guard: with one person in front of the camera the tracker must equal the pre-tracker single-body
+ * loop (backend.infer_yuy2 -> SkalitzPipelineCpp::process -> publish slot 0 + mask) byte for byte, except body_id,
+ * which is now a new id per (re)acquisition. Prints per-frame equality.
+ *   --feed-fallback        no detector model: the tracker's single-body fallback path;
+ *   --feed-solo-detector   detector present, shipping phase limit (kPhaseLimit): the multi-body path.
+ * The "legacy" reference is the old loop rebuilt from the same backend crop rule (TrackRoiState/roi_from_bbox) and
+ * SkalitzPipelineCpp, so this proves the tracker adds nothing for one body; it is not a comparison with the
+ * binaries that predate the tracker.
+ */
+class NoDetectorBackend final : public lpscam::mbt::BodyInferenceBackend {
+public:
+    ScriptedBackend inner;
+    bool with_detector = false;
+    int seeds_seen = 0;
+    int detector_runs = 0;
+    bool detector_available() const override { return with_detector; }
+    int detect(const lpscam::mbt::FrameView& f, lpscam::PersonDetection* out, int max_out, float& ms) override {
+        if (!with_detector) { ms = 0.0f; return -1; }
+        ++detector_runs;
+        return inner.detect(f, out, max_out, ms);
+    }
+    bool infer_roi(const lpscam::mbt::FrameView& f, lpscam::TrackRoiState& roi, const float* seed, LPSCamBodySlot& slot,
+                   uint8_t* mask, float& ms) override {
+        if (seed) ++seeds_seen;
+        return inner.infer_roi(f, roi, seed, slot, mask, ms);
+    }
+};
+
+static int fallback_regression(bool with_detector) {
+    namespace mbt = lpscam::mbt;
+    (void)read_numbers();
+    NoDetectorBackend be;
+    be.with_detector = with_detector;
+    be.inner.people[0] = { true, 0.40f, 0.95f, 60, 200 };
+    auto tracker = std::make_unique<mbt::MultiBodyTracker>();
+    auto legacy_pipe = std::make_unique<SkalitzPipelineCpp>();
+    lpscam::TrackRoiState legacy_roi{};
+    const uint32_t W = 320, H = 200;
+    std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u);
+    std::vector<uint8_t> mask_t(LPSCAM_MASK_BYTES, 0u), mask_l(LPSCAM_MASK_BYTES, 0u);
+    int equal_frames = 0, frames = 0;
+    std::string ids;
+    for (int k = 0; k < 180; ++k) {
+        be.inner.people[0].visible = !(k >= 60 && k < 120);
+        be.inner.people[0].cx = 0.40f + 0.1f * std::sin(k * 0.05f);
+        be.inner.render(frame, W, H);
+        mbt::FrameView fv;
+        fv.left = frame.data(); fv.right = frame.data(); fv.width = W; fv.height = H;
+        fv.timestamp_s = 50.0 + k / 30.0;
+        fv.synthetic = false;
+        mbt::TrackerOutput out;
+        const bool ok_t = tracker->process(be, fv, out, mask_t.data());
+
+        LPSCamBodySlot ls{};
+        float ms = 0.0f;
+        const bool ok_l = be.inner.infer_roi(fv, legacy_roi, nullptr, ls, mask_l.data(), ms);
+        legacy_pipe->process(fv.left, fv.right, W, H, fv.timestamp_s, ls, mask_l.data(), false);
+        LPSCamBodySlot pub[LPSCAM_MAX_BODIES]{};
+        if (ls.tracked) pub[0] = ls;
+
+        bool same = ok_t == ok_l && out.tracked_mask == (ls.tracked ? 1u : 0u) &&
+                    std::memcmp(mask_t.data(), mask_l.data(), LPSCAM_MASK_BYTES) == 0;
+        for (int s = 0; s < mbt::kMaxBodies && same; ++s) {
+            LPSCamBodySlot a = out.slots[static_cast<size_t>(s)], b = pub[s];
+            a.body_id = 0u; b.body_id = 0u;
+            same = std::memcmp(&a, &b, sizeof(a)) == 0;
+        }
+        equal_frames += same ? 1 : 0;
+        ++frames;
+        if (out.slots[0].tracked) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%s%u", ids.empty() ? "" : ",", out.slots[0].body_id);
+            ids += buf;
+        }
+    }
+    std::printf("{\"frames\":%d,\"equal_frames\":%d,\"seeds\":%d,\"detector_runs\":%d,\"phase_limit\":%d,"
+                "\"fallback\":%s,\"ids\":[%s]}\n", frames, equal_frames, be.seeds_seen, be.detector_runs,
+                tracker->phase_limit(), tracker->fallback_mode() ? "true" : "false", ids.c_str());
+    return 0;
+}
+
 } // namespace feed
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1014,6 +1422,17 @@ static int run_arm_limit_visibility() {
     return 0;
 }
 
+static int run_ssd_anchors() {
+    const auto anchors = lpscam::detector::generate_ssd_anchors();
+    std::printf("{\"count\":%zu,\"anchors\":[", anchors.size());
+    for (size_t i = 0; i < anchors.size(); ++i) {
+        const auto& a = anchors[i];
+        std::printf(i ? ",[%.9g,%.9g,%.9g,%.9g]" : "[%.9g,%.9g,%.9g,%.9g]", a.x_center, a.y_center, a.w, a.h);
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
@@ -1021,7 +1440,8 @@ int main(int argc, char** argv) {
             "--test-imm|--test-coasting|--test-pipeline-stereo-arm|--test-identity-texture|--test-turn-carry|"
             "--test-nan|--test-2d-smoother|--test-derived|--test-arm-limit-visibility|"
             "--feed-limb-fusion|--feed-energy|--feed-limb-scaler|--feed-noise|--feed-arm-limit|"
-            "--feed-torso-frame|--feed-identity\n");
+            "--feed-torso-frame|--feed-identity|--test-ssd-anchors|--feed-detector-decode|"
+            "--feed-plausibility|--feed-dup-release|--feed-mask-compose|--feed-assign|--feed-fallback|--feed-solo-detector\n");
         return 1;
     }
     std::string mode(argv[1]);
@@ -1045,5 +1465,13 @@ int main(int argc, char** argv) {
     if (mode == "--feed-arm-limit")    return feed::arm_limit();
     if (mode == "--feed-torso-frame")  return feed::torso_frame();
     if (mode == "--feed-identity")     return feed::identity();
+    if (mode == "--test-ssd-anchors")  return run_ssd_anchors();
+    if (mode == "--feed-detector-decode") return feed::detector_decode();
+    if (mode == "--feed-plausibility") return feed::plausibility();
+    if (mode == "--feed-dup-release")  return feed::dup_release();
+    if (mode == "--feed-mask-compose") return feed::mask_compose();
+    if (mode == "--feed-assign")       return feed::assign_scenario();
+    if (mode == "--feed-fallback")     return feed::fallback_regression(false);
+    if (mode == "--feed-solo-detector") return feed::fallback_regression(true);
     return 2;
 }

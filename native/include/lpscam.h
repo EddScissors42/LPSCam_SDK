@@ -138,7 +138,7 @@ typedef struct LPSCamWorldPoint {
 
 typedef struct LPSCamBodySlot {
     uint32_t         tracked;         /* 1 if slot holds a tracked body   */
-    uint32_t         body_id;         /* Stable ID across frames          */
+    uint32_t         body_id;         /* Tracking ID, +1 per acquisition  */
     uint32_t         depth_source;    /* LPSCamDepthSource                */
     uint32_t         reserved0;
     float            presence_score;  /* Overall pose confidence [0..1]   */
@@ -154,6 +154,23 @@ typedef struct LPSCamBodySlot {
 
 #pragma pack(pop)
 
+/*
+ * Multi-body semantics (LPSCamService, no layout change, API v2):
+ *   - bodies[i] is slot i. LPSCamService tracks up to LPSCAM_MAX_BODIES bodies (internal phase limit: 2 at
+ *     once for now; without the person detector model it tracks one body in slot 0).
+ *   - Slots are stable: a body keeps its slot until it is lost (coasting expired) or released as a duplicate.
+ *     A body that returns within 15 s and matches its torso signature gets its old slot back, otherwise it
+ *     takes the lowest free slot. Untracked slots are all zeroes.
+ *   - body_id is a tracking id, not a slot index: it increases by 1 on every acquisition (also when one
+ *     body is lost and re-acquired), so it can exceed 4.
+ *   - tracked_mask bit i == bodies[i].tracked.
+ *   - inference_ms is the sum of every ONNX run of that frame (one landmark run per tracked body, the runs
+ *     that check new candidates, and the person detector when it ran); it is not a per-body time.
+ *   - The silhouette mask uses value i + 1 for slot i (0 = background); where bodies overlap the nearer one
+ *     (smaller depth_m) wins.
+ *   - LPSCam_ReadBodyFrame and LPSCam_ReadSilhouetteMask keep separate "already read" cursors per handle,
+ *     so reading one does not consume the other. Both carry the same seq for the same published frame.
+ */
 typedef struct LPSCamBodyFrame {
     uint32_t       struct_size;         /* Must be sizeof(LPSCamBodyFrame)  */
     uint32_t       flags;               /* Body frame flags                 */
@@ -163,7 +180,7 @@ typedef struct LPSCamBodyFrame {
     uint32_t       tracked_mask;        /* Bitmask (bits 0..3 for slots)    */
     uint32_t       active_body_clients; /* Active body tracking clients     */
     uint32_t       provider_id;         /* LPSCamBodyProvider               */
-    float          inference_ms;        /* Last ONNX inference time (ms)    */
+    float          inference_ms;        /* Sum of this frame's ONNX runs    */
     LPSCamBodySlot bodies[LPSCAM_MAX_BODIES];
 } LPSCamBodyFrame;
 

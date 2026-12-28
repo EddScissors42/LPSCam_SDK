@@ -65,7 +65,9 @@ BODY_SKELETON_BONES: tuple[tuple[int, int], ...] = (
     (0, 12),
 )
 
-# Per-slot PlayStation silhouette & skeleton colors in BGR (ready for 1P-4P)
+# Per-slot PlayStation silhouette & skeleton colors in BGR (1P-4P).
+# Keyed by the 1-based slot number, which is also the silhouette mask value (slot + 1).
+# body_id is NOT a slot: LPSCamService makes it monotonic (+1 per acquisition), so it can exceed 4.
 _SLOT_COLORS_BGR: dict[int, tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = {
     # slot_id (1-based): (silhouette_fill_bgr, contour_bgr, bone_bgr)
     1: ((185, 96, 18), (255, 206, 86), (255, 224, 102)),
@@ -73,6 +75,14 @@ _SLOT_COLORS_BGR: dict[int, tuple[tuple[int, int, int], tuple[int, int, int], tu
     3: ((95, 185, 58), (150, 245, 115), (175, 255, 145)),
     4: ((190, 78, 205), (245, 150, 255), (255, 180, 255)),
 }
+
+
+def _slot_number(body: dict) -> int:
+    """1-based slot of a body dict (matches the mask value and the _SLOT_COLORS_BGR key)."""
+    try:
+        return int(body.get("slot", 0)) + 1
+    except (TypeError, ValueError):
+        return 1
 
 _STUDIO_BG_CACHE: dict[tuple[int, int], np.ndarray] = {}
 
@@ -182,7 +192,7 @@ def _draw_depth_radar(
         px = max(x0 + 6, min(x1 - 6, px))
         py = max(y0 + 18, min(cy - 4, py))
 
-        slot_id = int(b.get("body_id") or (int(b.get("slot", 0)) + 1))
+        slot_id = _slot_number(b)
         fill_bgr, contour_bgr, _ = _SLOT_COLORS_BGR.get(slot_id, _SLOT_COLORS_BGR[1])
         cv2.circle(vis, (px, py), 7, fill_bgr, -1, cv2.LINE_AA)
         cv2.circle(vis, (px, py), 4, contour_bgr, -1, cv2.LINE_AA)
@@ -254,7 +264,7 @@ def render_body_canvas(
             lm = body.get("landmarks")
             if lm is None or lm.shape[0] < 33:
                 continue
-            slot_id = int(body.get("body_id") or (int(body.get("slot", 0)) + 1))
+            slot_id = _slot_number(body)
             fill_bgr, contour_bgr, bone_bgr = _SLOT_COLORS_BGR.get(slot_id, _SLOT_COLORS_BGR[1])
 
             # Soft outer glow + crisp inner skeleton bones
@@ -540,16 +550,24 @@ class BodyPage(QWidget):
         bodies = body_frame.get("bodies") or []
         self.pill_provider.set_tone("ok", f"{skalitz_tag}{prov} · {ms:.1f} ms")
         if bodies:
-            b0 = bodies[0]
+            # One reading per tracked slot (P1..P4, slot order). A single body keeps the 1P text.
+            ordered = sorted(bodies, key=_slot_number)
             self.pill_bodies.set_tone("ok", f"Bodies: {len(bodies)}")
-            d_src = str(b0.get("depth_source") or "Monocular")
-            d_tag = "Stereo" if d_src == "Stereo" else "Mono"
-            self.pill_depth.set_tone(
-                "ok" if d_src == "Stereo" else "neutral",
-                f"Distance: {float(b0.get('depth_m', 0.0)):.2f} m · {d_tag}",
-            )
-            energy_pct = int(round(max(0.0, min(1.0, float(b0.get("energy_norm", 0.0)))) * 100.0))
-            self.pill_energy.set_tone("ok" if energy_pct >= 35 else "neutral", f"Energy: {energy_pct}%")
+            n_stereo = sum(1 for b in ordered if str(b.get("depth_source") or "") == "Stereo")
+            d_tag = "Stereo" if n_stereo == len(ordered) else ("Mono" if n_stereo == 0 else "Stereo/Mono")
+            energy = [
+                int(round(max(0.0, min(1.0, float(b.get("energy_norm", 0.0)))) * 100.0)) for b in ordered
+            ]
+            if len(ordered) == 1:
+                depth_txt = f"{float(ordered[0].get('depth_m', 0.0)):.2f} m"
+                energy_txt = f"{energy[0]}%"
+            else:
+                depth_txt = " · ".join(
+                    f"P{_slot_number(b)} {float(b.get('depth_m', 0.0)):.2f} m" for b in ordered
+                )
+                energy_txt = " · ".join(f"P{_slot_number(b)} {e}%" for b, e in zip(ordered, energy, strict=True))
+            self.pill_depth.set_tone("ok" if n_stereo > 0 else "neutral", f"Distance: {depth_txt} · {d_tag}")
+            self.pill_energy.set_tone("ok" if max(energy) >= 35 else "neutral", f"Energy: {energy_txt}")
         else:
             self.pill_bodies.set_tone("neutral", "Bodies: 0")
             self.pill_depth.set_tone("neutral", "Distance: --")

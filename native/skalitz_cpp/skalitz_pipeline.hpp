@@ -58,6 +58,15 @@ public:
     const UnifiedSkeletonEstimatorCpp& estimator() const { return estimator_; }
     const LimbDepthFusionCpp& limb_depth() const { return limb_depth_; }
     const DancerIdentityGateCpp& identity() const { return identity_; }
+    const InertialCoastingFilterCpp& person_lock() const { return person_lock_; }
+
+    /* Body id stamped on every slot this pipeline outputs (owned by the orchestrator, kept across resets). */
+    void set_body_id(uint32_t id) { person_lock_.set_body_id(id); }
+    uint32_t body_id() const { return person_lock_.body_id(); }
+
+    /* Camera-wide vertical epipolar offset, shared across the per-body pipelines by the service. */
+    double stereo_vertical_offset_px() const { return stereo_.vertical_offset_px(); }
+    void set_stereo_vertical_offset_px(double v) { stereo_.set_vertical_offset_px(v); }
 
     /* Energy shaping (Python energy_scale / energy_z_scale / energy_deadzone_rad). 1, 1, 0 = untouched. */
     void set_energy_shaping(double scale, double z_scale = 1.0, double deadzone_rad = 0.0) {
@@ -77,6 +86,7 @@ public:
      * Processes one BlazePose detection frame + stereo YUY2 pair in place.
      * Updates `slot` (smoothed 3D world landmarks, smoothed 2D landmarks, real stereo
      * depth & center, 8-articulation energy, inertial coasting) and refines `mask_320x240`.
+     * `mask_pid` is the value written into the refined mask (the service passes slot + 1; 1 = single body).
      */
     void process(
         const uint8_t* left_yuy2,
@@ -86,8 +96,10 @@ public:
         double timestamp_s,
         LPSCamBodySlot& slot,
         uint8_t* mask_320x240,
-        bool is_synthetic_video = false
+        bool is_synthetic_video = false,
+        uint8_t mask_pid = 1u
     ) {
+        if (mask_pid == 0u) mask_pid = 1u;
         double dt = 1.0 / 60.0;
         if (has_last_ts_ && std::isfinite(timestamp_s) && timestamp_s > last_ts_s_) {
             dt = std::clamp(timestamp_s - last_ts_s_, 0.004, 0.25);
@@ -113,7 +125,7 @@ public:
                 auto snap = energy_meter_.decay_no_body(dt);
                 slot.energy_raw  = static_cast<float>(snap.mean_rad_s);
                 slot.energy_norm = static_cast<float>(std::clamp(snap.energy_factor, 0.0, 1.0));
-                mask_refiner_.refine(slot, mask_320x240, static_cast<uint8_t>(slot.body_id ? slot.body_id : 1u));
+                mask_refiner_.refine(slot, mask_320x240, mask_pid);
             } else {
                 estimator_.reset();
                 root_sway_.reset();
@@ -121,7 +133,7 @@ public:
                 limb_depth_.reset();
                 reset_root();
                 energy_meter_.decay_no_body(dt);
-                mask_refiner_.refine(slot, mask_320x240, 1u);
+                mask_refiner_.refine(slot, mask_320x240, mask_pid);
             }
             return;
         }
@@ -195,8 +207,7 @@ public:
         }
 
         // 8. Refine 320x240 silhouette mask (morphological close/open + fallback + temporal hysteresis)
-        const uint8_t pid = static_cast<uint8_t>(person_lock_.body_id() ? person_lock_.body_id() : 1u);
-        mask_refiner_.refine(slot, mask_320x240, pid);
+        mask_refiner_.refine(slot, mask_320x240, mask_pid);
 
         // 9. Update PersonLock (inertial velocity history, re-entry LERP, YUY2 torso appearance signature)
         person_lock_.record_valid(slot, mask_320x240, right_yuy2, width, height, dt);

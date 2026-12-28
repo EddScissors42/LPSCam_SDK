@@ -344,7 +344,8 @@ public:
         vel_center_ = { 0.0, 0.0, 0.0 };
         last_mask_valid_ = false;
         torso_sig_.valid = false;
-        stable_body_id_ = 1u;
+        // The body id belongs to the orchestrator (MultiBodyTracker assigns one per acquisition through
+        // set_body_id): an expired coast or a pipeline reset must not hand the slot back id 1.
     }
 
     bool is_coasting() const { return coasting_active_; }

@@ -5,6 +5,10 @@ Connects to `LPSCamService` via `LPSCam.dll`, enables on-demand BlazePose Full
 inference (DirectML GPU or CPU), and renders the 33-landmark skeleton + 320x240
 silhouette mask on top of the live 60 FPS PlayStation 4 Camera video.
 
+LPSCamService tracks up to 4 bodies (LPSCAM_MAX_BODIES). Each body has a stable slot,
+and the mask value of a body is slot + 1, so one colour per slot paints both its
+skeleton and its silhouette. body_id is a separate, monotonic tracking id.
+
 Run directly from `%LPSCAM_SDK_DIR%\\SDK\\examples\\` or the repository root:
     py body_tracking_preview.py
 """
@@ -28,6 +32,14 @@ BONES = (
     (11, 13), (13, 15), (12, 14), (14, 16),
     (23, 25), (25, 27), (24, 26), (26, 28),
     (0, 11), (0, 12),
+)
+
+# One colour per slot in BGR: slot 0 (mask value 1) .. slot 3 (mask value 4).
+SLOT_COLORS_BGR = (
+    (255, 206, 86),   # P1 blue
+    (96, 188, 255),   # P2 orange
+    (150, 245, 115),  # P3 green
+    (245, 150, 255),  # P4 magenta
 )
 
 
@@ -59,20 +71,26 @@ def main() -> int:
             if mask is not None and np.any(mask > 0):
                 m_up = cv2.resize(mask, (w, h), interpolation=cv2.INTER_NEAREST)
                 tint = np.zeros_like(vis)
-                tint[m_up > 0] = (235, 130, 20)
-                vis = cv2.addWeighted(vis, 0.80, tint, 0.20, 0)
+                for slot, color in enumerate(SLOT_COLORS_BGR):
+                    tint[m_up == slot + 1] = color
+                vis = np.where((m_up > 0)[:, :, None], cv2.addWeighted(vis, 0.75, tint, 0.25, 0), vis)
 
             if body is not None:
                 for b in body["bodies"]:
                     lm = b["landmarks"]
+                    color = SLOT_COLORS_BGR[int(b["slot"]) % len(SLOT_COLORS_BGR)]
                     for a, c in BONES:
                         if lm[a, 3] > 0.35 and lm[c, 3] > 0.35:
                             p1 = (int(lm[a, 0] * w), int(lm[a, 1] * h))
                             p2 = (int(lm[c, 0] * w), int(lm[c, 1] * h))
-                            cv2.line(vis, p1, p2, (255, 210, 40), 3, cv2.LINE_AA)
+                            cv2.line(vis, p1, p2, color, 3, cv2.LINE_AA)
                     for i in range(lm.shape[0]):
                         if lm[i, 3] > 0.35:
                             cv2.circle(vis, (int(lm[i, 0] * w), int(lm[i, 1] * h)), 4, (255, 255, 255), -1)
+                    if lm[0, 3] > 0.35:
+                        label = f"P{int(b['slot']) + 1} id {b['body_id']}"
+                        org = (int(lm[0, 0] * w) - 30, max(16, int(lm[0, 1] * h) - 24))
+                        cv2.putText(vis, label, org, cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
 
                 hud = f"{body['provider']} | {body['inference_ms']:.1f} ms | Bodies: {len(body['bodies'])}"
                 cv2.putText(vis, hud, (18, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)

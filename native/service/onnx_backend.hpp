@@ -29,6 +29,7 @@
 #include "../include/lpscam.h"
 #include "../include/lpscam_ipc.h"
 #include "../common/ipc_win32.hpp"
+#include "track_roi_state.hpp"
 
 namespace lpscam {
 
@@ -42,6 +43,10 @@ public:
 
     uint32_t provider_id() const { return provider_id_; }
     bool is_ready() const { return ready_; }
+
+    /* The loaded ORT API and environment, borrowed by PoseDetectorOnnx (one DLL load, one OrtEnv). */
+    const OrtApi* ort_api() const { return ort_; }
+    OrtEnv* ort_env() const { return env_; }
 
     bool initialize() {
         shutdown();
@@ -136,8 +141,9 @@ public:
             shutdown();
             return false;
         }
+        // Sized once: every element is rewritten by preprocess_yuy2_crop on each run.
+        input_tensor_buf_.resize(static_cast<size_t>(input_h_) * input_w_ * 3u);
 
-        input_tensor_buf_.assign(static_cast<size_t>(input_h_) * input_w_ * 3u, 0.0f);
         ready_ = true;
         const float init_ms = static_cast<float>(monotonic_us() - t_init0) / 1000.0f;
         service_log("[LPSCamBody] Ready: provider=%s input=%ux%u (%s) mask_idx=%d init=%.1f ms.",
@@ -162,17 +168,40 @@ public:
         input_name_.clear();
         output_names_.clear();
         output_name_ptrs_.clear();
-        prev_tracked_ = false;
+        legacy_roi_.reset();
     }
 
     /*
-     * Runs BlazePose Full inference on a single-eye YUY2 frame (w x h) and fills
-     * slot 0 + the 320x240 indexed silhouette mask. Returns inference time in ms.
+     * Single-body entry point (the pre-multi-body API): follows one person with an internal TrackRoiState.
+     * Same crop, outputs and timing as before; body_id is left 0 (the Skalitz pipeline / tracker stamps it).
      */
     bool infer_yuy2(
         const uint8_t* yuy2,
         uint32_t src_w,
         uint32_t src_h,
+        LPSCamBodySlot& out_slot,
+        uint8_t* out_mask_320x240,
+        float& out_inference_ms
+    ) {
+        return infer_roi(yuy2, src_w, src_h, legacy_roi_, nullptr, out_slot, out_mask_320x240, out_inference_ms);
+    }
+
+    /*
+     * Runs BlazePose Full inference for ONE body on a single-eye YUY2 frame (w x h) and fills `out_slot` + the
+     * body's private 320x240 mask (value 1). The crop comes from, in order:
+     *   - `seed_roi` (cx, cy, side in source pixels, e.g. from the person detector), when given;
+     *   - the body's smoothed bbox in `roi` when it was tracked last frame;
+     *   - the full frame.
+     * `roi` is updated in place. Returns false only on an ORT failure (`out_slot` is then untouched);
+     * `out_inference_ms` is the ORT Run time. No per-body state apart from `roi`: one backend serves every body (calls
+     * must not overlap: the input tensor buffer is shared, and the tracker runs every body on the body thread).
+     */
+    bool infer_roi(
+        const uint8_t* yuy2,
+        uint32_t src_w,
+        uint32_t src_h,
+        TrackRoiState& roi,
+        const float* seed_roi,
         LPSCamBodySlot& out_slot,
         uint8_t* out_mask_320x240,
         float& out_inference_ms
@@ -184,21 +213,25 @@ public:
         float roi_cy = static_cast<float>(src_h) * 0.5f;
         float roi_side = static_cast<float>((std::max)(src_w, src_h));
 
-        if (prev_tracked_) {
-            float bw = (prev_bbox_[2] - prev_bbox_[0]) * static_cast<float>(src_w);
-            float bh = (prev_bbox_[3] - prev_bbox_[1]) * static_cast<float>(src_h);
-            float span = (std::max)(bw, bh) * 1.45f;
-            float min_side = static_cast<float>(src_h) * 0.45f;
-            float max_side = static_cast<float>((std::max)(src_w, src_h));
-            roi_side = std::clamp(span, min_side, max_side);
-            roi_cx = ((prev_bbox_[0] + prev_bbox_[2]) * 0.5f) * static_cast<float>(src_w);
-            roi_cy = ((prev_bbox_[1] + prev_bbox_[3]) * 0.5f) * static_cast<float>(src_h);
+        if (seed_roi && std::isfinite(seed_roi[0]) && std::isfinite(seed_roi[1]) && std::isfinite(seed_roi[2]) &&
+            seed_roi[2] > 1.0f) {
+            const float max_dim = static_cast<float>((std::max)(src_w, src_h));
+            roi_cx = seed_roi[0];
+            roi_cy = seed_roi[1];
+            roi_side = std::clamp(seed_roi[2], (std::max)(32.0f, static_cast<float>(src_h) * 0.20f), max_dim * 1.5f);
+            roi.prev_tracked = false;   // a new / re-anchored crop: no motion energy against the old landmarks
+        } else if (roi.prev_tracked) {
+            const RoiSquare r = roi_from_bbox(roi.prev_bbox, static_cast<float>(src_w), static_cast<float>(src_h));
+            roi_side = r.side;
+            roi_cx = r.cx;
+            roi_cy = r.cy;
         }
 
         const float roi_x0 = roi_cx - roi_side * 0.5f;
         const float roi_y0 = roi_cy - roi_side * 0.5f;
 
-        preprocess_yuy2_crop(yuy2, src_w, src_h, roi_x0, roi_y0, roi_side);
+        // Reused input tensor (sized in initialize): every track runs on the single body thread, one at a time.
+        preprocess_yuy2_crop(yuy2, src_w, src_h, roi_x0, roi_y0, roi_side, input_tensor_buf_);
 
         int64_t dims[4];
         if (input_nchw_) {
@@ -264,7 +297,7 @@ public:
             float* lm_ptr = nullptr;
             if (check_ok(ort_->GetTensorMutableData(outs[idx_landmarks_], reinterpret_cast<void**>(&lm_ptr))) && lm_ptr) {
                 out_slot.tracked = 1u;
-                out_slot.body_id = 1u;
+                out_slot.body_id = 0u;   // stamped by the Skalitz pipeline (tracker-owned id)
                 out_slot.depth_source = LPSCAM_DEPTH_MONOCULAR;
                 out_slot.presence_score = std::clamp(score, 0.0f, 1.0f);
 
@@ -301,13 +334,13 @@ public:
                         y_max = (std::max)(y_max, std::clamp(ny, 0.0f, 1.0f));
                     }
 
-                    if (prev_tracked_) {
-                        float dx = nx - prev_lm_xy_[i * 2u + 0u];
-                        float dy = ny - prev_lm_xy_[i * 2u + 1u];
+                    if (roi.prev_tracked) {
+                        float dx = nx - roi.prev_lm_xy[i * 2u + 0u];
+                        float dy = ny - roi.prev_lm_xy[i * 2u + 1u];
                         energy_sum += std::sqrt(dx * dx + dy * dy);
                     }
-                    prev_lm_xy_[i * 2u + 0u] = nx;
-                    prev_lm_xy_[i * 2u + 1u] = ny;
+                    roi.prev_lm_xy[i * 2u + 0u] = nx;
+                    roi.prev_lm_xy[i * 2u + 1u] = ny;
                 }
 
                 if (x_max <= x_min || y_max <= y_min) {
@@ -351,17 +384,17 @@ public:
                     }
                 }
 
-                if (prev_tracked_) {
+                if (roi.prev_tracked) {
                     for (int k = 0; k < 4; ++k) {
-                        prev_bbox_[k] = prev_bbox_[k] * 0.65f + out_slot.bbox[k] * 0.35f;
+                        roi.prev_bbox[k] = roi.prev_bbox[k] * 0.65f + out_slot.bbox[k] * 0.35f;
                     }
                 } else {
-                    for (int k = 0; k < 4; ++k) prev_bbox_[k] = out_slot.bbox[k];
+                    for (int k = 0; k < 4; ++k) roi.prev_bbox[k] = out_slot.bbox[k];
                 }
-                prev_tracked_ = true;
+                roi.prev_tracked = true;
             }
         } else {
-            prev_tracked_ = false;
+            roi.prev_tracked = false;
         }
 
         for (auto* v : outs) { if (v) ort_->ReleaseValue(v); }
@@ -607,8 +640,9 @@ private:
         uint32_t src_h,
         float roi_x0,
         float roi_y0,
-        float roi_side
-    ) {
+        float roi_side,
+        std::vector<float>& input_tensor_buf
+    ) const {
         const float step_x = roi_side / static_cast<float>(input_w_);
         const float step_y = roi_side / static_cast<float>(input_h_);
         const size_t plane_sz = static_cast<size_t>(input_w_) * input_h_;
@@ -621,14 +655,14 @@ private:
                 sample_yuy2_rgb01(yuy2, src_w, src_h, sx, sy, r, g, b);
                 if (input_nchw_) {
                     const size_t idx = static_cast<size_t>(dy) * input_w_ + dx;
-                    input_tensor_buf_[0 * plane_sz + idx] = r;
-                    input_tensor_buf_[1 * plane_sz + idx] = g;
-                    input_tensor_buf_[2 * plane_sz + idx] = b;
+                    input_tensor_buf[0 * plane_sz + idx] = r;
+                    input_tensor_buf[1 * plane_sz + idx] = g;
+                    input_tensor_buf[2 * plane_sz + idx] = b;
                 } else {
                     const size_t idx = (static_cast<size_t>(dy) * input_w_ + dx) * 3u;
-                    input_tensor_buf_[idx + 0u] = r;
-                    input_tensor_buf_[idx + 1u] = g;
-                    input_tensor_buf_[idx + 2u] = b;
+                    input_tensor_buf[idx + 0u] = r;
+                    input_tensor_buf[idx + 1u] = g;
+                    input_tensor_buf[idx + 2u] = b;
                 }
             }
         }
@@ -688,11 +722,9 @@ private:
     int                       idx_score_     = -1;
     int                       idx_mask_      = -1;
     int                       idx_world_     = -1;
-    std::vector<float>        input_tensor_buf_;
 
-    bool                      prev_tracked_ = false;
-    float                     prev_bbox_[4] = { 0.2f, 0.1f, 0.8f, 0.9f };
-    std::array<float, 66>     prev_lm_xy_{};
+    std::vector<float>        input_tensor_buf_;   // landmark input, reused by every infer_roi call (body thread)
+    TrackRoiState             legacy_roi_{};       // infer_yuy2 (single-body) crop state
 };
 
 } // namespace lpscam

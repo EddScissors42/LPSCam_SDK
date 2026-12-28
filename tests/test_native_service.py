@@ -24,12 +24,25 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 
+def _native_build_stale(native_dir: Path, needed: tuple[str, ...]) -> bool:
+    """True when a native source is newer than the oldest built binary (a stale exe may ignore newer test flags)."""
+    # The sources of the 3 built binaries (not third_party, the dev tools or parity_cli, built elsewhere)
+    sources = [p for ext in ("*.cpp", "*.hpp", "*.h") for p in (ROOT_DIR / "native").rglob(ext)
+               if not {"third_party", "tools"} & set(p.parts) and p.name != "parity_cli.cpp"]
+    if not sources:
+        return False
+    newest_src = max(p.stat().st_mtime for p in sources)
+    # The import library is only rewritten when the exports change: compare against the linked images
+    oldest_bin = min((native_dir / n).stat().st_mtime for n in needed if n.endswith((".exe", ".dll")))
+    return newest_src > oldest_bin
+
+
 def _ensure_native_built() -> Path:
     # LPSCAM_NATIVE_TEST_DIR points the tests at a private build (native/build_native.py --out-dir)
     override = os.environ.get("LPSCAM_NATIVE_TEST_DIR", "").strip()
     native_dir = Path(override) if override else ROOT_DIR / "build" / "native"
     needed = ("LPSCamMonitor.exe", "LPSCamService.exe", "LPSCam.dll", "LPSCam.lib")
-    if all((native_dir / n).is_file() for n in needed):
+    if all((native_dir / n).is_file() for n in needed) and not _native_build_stale(native_dir, needed):
         return native_dir
 
     spec = importlib.util.spec_from_file_location("_lpscam_build_native", ROOT_DIR / "native" / "build_native.py")

@@ -102,6 +102,13 @@ public:
     double baseline_m() const { return baseline_m_; }
     /* Learned vertical epipolar offset: v in the `left` plane minus v in the `right` (primary) plane. */
     double vertical_offset_px() const { return vertical_offset_px_; }
+    /*
+     * Seeds the vertical epipolar offset. It is a property of the camera, not of the body, so the multi-body
+     * service shares one learned value across the per-body matchers (each keeps its own disparity priors).
+     */
+    void set_vertical_offset_px(double v) {
+        if (std::isfinite(v)) vertical_offset_px_ = std::clamp(v, -12.0, 12.0);
+    }
 
     /*
      * Pure geometric triangulation equation (matches skalitz.vision.stereo_matcher):

@@ -129,6 +129,25 @@ if (LPSCam_EnableBodyTracking(cam, 1) == LPSCAM_OK) {
 }
 ```
 
-- `LPSCamBodyFrame.bodies` tem `LPSCAM_MAX_BODIES = 4` slots, mas **hoje só um corpo é rastreado**: o serviço preenche apenas `bodies[0]` (`body_id = 1`) e o bit 0 de `tracked_mask`. Os slots 1–3 chegam zerados e estão reservados.
-- A máscara indexada `320×240` hoje só contém `0` (fundo) e `1` (o corpo do slot 0); os valores `2..4` estão reservados.
 - `depth_source == LPSCAM_DEPTH_STEREO` indica que a raiz (`center_x_m`, `center_y_m`, `depth_m`) veio da triangulação estéreo neste quadro. A profundidade estéreo depende de `f` e `B` nominais (ver a nota sobre os olhos acima). Nos world landmarks, o estéreo só corrige a profundidade de cotovelos, pulsos e mãos (viés por articulação); o resto mantém a Z da rede.
+
+### Vários corpos (sem mudança de ABI)
+
+O `LPSCamService` rastreia vários corpos com a mesma `LPSCam.dll` v2 (`LPSCAM_API_VERSION = 2`): o layout de `LPSCamBodyFrame`, `LPSCamBodySlot`, `LPSCamMaskMeta` e da memória `LPB1` não mudou, e uma DLL já distribuída lê tudo.
+
+- **Slots:** `bodies[i]` é o slot `i`, com `i` de `0` a `3` (`LPSCAM_MAX_BODIES = 4` slots). Nesta fase o serviço rastreia no máximo **2 corpos ao mesmo tempo** (limite interno; o ABI já comporta 4). Sem o modelo do detector de pessoa (`pose_detection.onnx`) ele rastreia 1 corpo, no slot 0 (o `body_id` aumenta a cada readquisição; antes era sempre 1).
+- **`tracked_mask`:** o bit `i` é igual a `bodies[i].tracked`. Um slot não rastreado chega todo zerado, então percorra os 4 slots e teste `tracked` (o slot 1 pode estar ocupado com o slot 0 livre).
+- **Slots estáveis:** um corpo fica no mesmo slot até ser perdido ou liberado como duplicata. Se voltar em até 15 s com a mesma aparência de torso, recupera o slot antigo; senão, pega o menor slot livre. Use o slot para cor e lado do jogador.
+- **`body_id`:** é um id de rastreio, **não** o slot. Aumenta 1 a cada aquisição (também quando o mesmo corpo é perdido e readquirido) e pode passar de 4. Mudou o `body_id` de um slot = é uma nova aquisição.
+- **`inference_ms`:** soma de todos os `Run`s ONNX do quadro (um por corpo rastreado, as verificações de candidatos novos, inclusive os rejeitados, e o detector de pessoa, quando rodou). Não é o tempo por corpo.
+- **Máscara:** valor `slot + 1` (`1..4`), `0` = fundo. Onde dois corpos se sobrepõem, vence o mais perto (menor `depth_m`). `LPSCamMaskMeta.tracked_mask` é o mesmo bitmask do quadro.
+- **Cursores separados:** `LPSCam_ReadBodyFrame` e `LPSCam_ReadSilhouetteMask` lembram, cada um, o último `seq` lido por handle. Ler o corpo não consome a máscara e vice-versa. Para casar os dois, compare `LPSCamBodyFrame.seq` com `LPSCamMaskMeta.seq`.
+- O serviço publica todo corpo plausível. Política de jogo (quem conta como jogador, quem está parado demais) fica no cliente.
+
+```c
+for (uint32_t i = 0; i < LPSCAM_MAX_BODIES; ++i) {
+    const LPSCamBodySlot* b = &body.bodies[i];
+    if (!b->tracked) continue;
+    // i = slot (estável, cor do jogador; mask value i + 1); b->body_id = id da aquisição
+}
+```

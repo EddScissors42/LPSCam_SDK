@@ -6,7 +6,9 @@
  *   - Publishes zero-copy stereo L+R YUY2 frames to Global\LPSCamVideo ('LPV1', seqlock)
  *   - Publishes on-demand ONNX Runtime body tracking & 320x240 silhouette to Global\LPSCamBody ('LPB1')
  *   - Opens OV580 WinUSB 8-URB capture ONLY while active_clients > 0
- *   - Loads onnxruntime.dll + pose_landmark_full.onnx ONLY while body_clients > 0 (unloads on 0)
+ *   - Loads onnxruntime.dll + pose_landmark_full.onnx (+ pose_detection.onnx) ONLY while body_clients > 0
+ *   - Tracks up to LPSCAM_MAX_BODIES bodies (multi_body_tracker.hpp; phase limit 2), single body without the
+ *     detector model
  *   - Immediately releases USB & ONNX resources when last client disconnects or crashes
  *
  * SPDX-License-Identifier: MIT
@@ -14,12 +16,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -32,6 +36,8 @@
 #include "../common/winusb_ov580.hpp"
 #include "../skalitz_cpp/skalitz_pipeline.hpp"
 #include "onnx_backend.hpp"
+#include "pose_detector.hpp"
+#include "multi_body_tracker.hpp"
 
 using namespace lpscam;
 
@@ -43,6 +49,10 @@ std::atomic<bool>     g_shutdown{ false };
 HANDLE                g_stop_event = nullptr;
 bool                  g_synthetic_mode = false;
 bool                  g_force_real_onnx = false;
+uint32_t              g_synthetic_bodies = 0;       // --test-synthetic-bodies=N (1..4): synthetic multi-body path
+double                g_synthetic_drop_after_s = 0; // --test-synthetic-drop-after=S: the last synthetic body leaves
+uint32_t              g_synthetic_phase_limit = 0;  // --test-synthetic-phase-limit=K (1..4): tracker limit (default N)
+bool                  g_log_body_timing = false;    // --log-body-timing: per-second body loop summary
 bool                  g_managed_mode = false;
 bool                  g_shm_uses_global = false;
 
@@ -354,8 +364,13 @@ static void run_synthetic_capture_loop() {
 // ============================================================================
 // On-Demand Body Tracking Thread (Global\LPSCamBody 'LPB1')
 // ============================================================================
-static void publish_body_to_shm(
-    const LPSCamBodySlot& slot0,
+/*
+ * Publishes all LPSCAM_MAX_BODIES slots + the composited 320x240 index mask in one seqlock write.
+ * tracked_mask = OR(slots[i].tracked << i); free slots are published zeroed; mask value = slot + 1.
+ * inference_ms = sum of this frame's backend runs (landmark ROIs + person detector).
+ */
+static void publish_bodies_to_shm(
+    const LPSCamBodySlot* slots_in,
     const uint8_t* mask_320x240,
     uint64_t source_video_seq,
     uint32_t provider_id,
@@ -377,7 +392,13 @@ static void publish_body_to_shm(
 
     auto* slots = reinterpret_cast<LPSCamBodySlot*>(g_body_base + LPSCAM_BODY_SLOTS_OFFSET);
     std::memset(slots, 0, LPSCAM_BODY_SLOTS_BYTES);
-    slots[0] = slot0;
+    uint32_t tracked_mask = 0u;
+    for (uint32_t i = 0; i < LPSCAM_MAX_BODIES; ++i) {
+        if (slots_in[i].tracked) {
+            slots[i] = slots_in[i];
+            tracked_mask |= 1u << i;
+        }
+    }
 
     uint8_t* mask_dst = g_body_base + LPSCAM_BODY_MASK_OFFSET;
     if (mask_320x240) {
@@ -388,7 +409,7 @@ static void publish_body_to_shm(
 
     g_body_hdr->timestamp_us        = monotonic_us();
     g_body_hdr->source_video_seq    = source_video_seq;
-    g_body_hdr->tracked_mask        = slot0.tracked ? 1u : 0u;
+    g_body_hdr->tracked_mask        = tracked_mask;
     g_body_hdr->active_body_clients = body_clients;
     g_body_hdr->provider_id         = provider_id;
     g_body_hdr->inference_ms        = inference_ms;
@@ -495,11 +516,252 @@ static bool copy_latest_stereo_yuy2_from_shm(
     return true;
 }
 
+// ============================================================================
+// Multi-body tracker backends (ONNX for the service, synthetic for --test-synthetic-bodies)
+// ============================================================================
+class OnnxBodyBackend final : public mbt::BodyInferenceBackend {
+public:
+    OnnxBodyBackend(OnnxPoseBackend& landmarks, PoseDetectorOnnx& detector) : lm_(landmarks), det_(detector) {}
+    bool detector_available() const override { return det_.available(); }
+    int detect(const mbt::FrameView& f, PersonDetection* out, int max_out, float& ms) override {
+        return det_.detect_yuy2(f.right, static_cast<int>(f.width), static_cast<int>(f.height),
+                                detector::kDefaultMinScore, out, max_out, ms);
+    }
+    bool infer_roi(const mbt::FrameView& f, TrackRoiState& roi, const float* seed, LPSCamBodySlot& slot,
+                   uint8_t* mask, float& ms) override {
+        return lm_.infer_roi(f.right, f.width, f.height, roi, seed, slot, mask, ms);
+    }
+
+private:
+    OnnxPoseBackend&  lm_;
+    PoseDetectorOnnx& det_;
+};
+
+/*
+ * N synthetic people side by side (person i centred at x = (i + 0.5) / N, x-scale min(1, 2 / N), depth
+ * 2.10 + 0.35 i m). The detector returns every visible person; the landmark "model" returns the person nearest
+ * the crop centre, so the whole tracker (acquisition, slots, ids, masks, loss) runs without a camera or ORT.
+ */
+class SyntheticBodyBackend final : public mbt::BodyInferenceBackend {
+public:
+    explicit SyntheticBodyBackend(uint32_t n) : n_(std::clamp(n, 1u, LPSCAM_MAX_BODIES)) {}
+    void set_tick(uint32_t t) { tick_ = t; }
+    void set_visible_count(uint32_t n) { visible_ = (std::min)(n, n_); }
+    uint32_t count() const { return n_; }
+
+    bool detector_available() const override { return true; }
+
+    int detect(const mbt::FrameView& f, PersonDetection* out, int max_out, float& ms) override {
+        ms = 0.5f;
+        int k = 0;
+        for (uint32_t i = 0; i < visible() && k < max_out; ++i) {
+            PersonDetection d{};
+            const float cx = centre_x(i), sx = scale_x();
+            d.score = 0.90f;
+            d.xmin = cx - 0.04f * sx; d.xmax = cx + 0.04f * sx;
+            d.ymin = 0.15f;           d.ymax = 0.25f;
+            d.kp[0][0] = cx; d.kp[0][1] = 0.56f;   // hip centre
+            d.kp[1][0] = cx; d.kp[1][1] = 0.18f;   // full-body scale point
+            d.kp[2][0] = cx; d.kp[2][1] = 0.34f;   // shoulder centre
+            d.kp[3][0] = cx; d.kp[3][1] = 0.10f;
+            detector::detection_roi(d, static_cast<int>(f.width), static_cast<int>(f.height));
+            out[k++] = d;
+        }
+        return k;
+    }
+
+    bool infer_roi(const mbt::FrameView& f, TrackRoiState& roi, const float* seed, LPSCamBodySlot& slot,
+                   uint8_t* mask, float& ms) override {
+        ms = 1.5f;
+        const float fw = static_cast<float>(f.width), fh = static_cast<float>(f.height);
+        RoiSquare r{ fw * 0.5f, fh * 0.5f, (std::max)(fw, fh) };
+        if (seed) {
+            r = RoiSquare{ seed[0], seed[1], seed[2] };
+            roi.prev_tracked = false;
+        } else if (roi.prev_tracked) {
+            r = roi_from_bbox(roi.prev_bbox, fw, fh);
+        }
+        int best = -1;
+        float best_d = 1e9f;
+        for (uint32_t i = 0; i < visible(); ++i) {
+            const float px = centre_x(i) * fw, py = 0.53f * fh;
+            const float dx = std::fabs(px - r.cx), dy = std::fabs(py - r.cy);
+            if (dx > r.side * 0.5f || dy > r.side * 0.5f) continue;
+            if (dx + dy < best_d) { best_d = dx + dy; best = static_cast<int>(i); }
+        }
+        std::memset(&slot, 0, sizeof(slot));
+        if (mask) std::memset(mask, 0, LPSCAM_MASK_BYTES);
+        if (best < 0) {
+            roi.prev_tracked = false;
+            return true;
+        }
+        fill_person(static_cast<uint32_t>(best), slot, mask);
+        if (roi.prev_tracked) {
+            for (int k = 0; k < 4; ++k) roi.prev_bbox[k] = roi.prev_bbox[k] * 0.65f + slot.bbox[k] * 0.35f;
+        } else {
+            for (int k = 0; k < 4; ++k) roi.prev_bbox[k] = slot.bbox[k];
+        }
+        roi.prev_tracked = true;
+        return true;
+    }
+
+private:
+    uint32_t visible() const { return visible_ < n_ ? visible_ : n_; }
+    float centre_x(uint32_t i) const { return (static_cast<float>(i) + 0.5f) / static_cast<float>(n_); }
+    float scale_x() const { return (std::min)(1.0f, 2.0f / static_cast<float>(n_)); }
+
+    void fill_person(uint32_t i, LPSCamBodySlot& slot, uint8_t* mask) const {
+        const float cx = centre_x(i), sx = scale_x();
+        const auto X = [&](float x) { return cx + (x - 0.5f) * sx; };
+        slot.tracked        = 1u;
+        slot.depth_source   = LPSCAM_DEPTH_MONOCULAR;
+        slot.presence_score = 0.96f;
+        slot.depth_m        = 2.10f + 0.35f * static_cast<float>(i);
+        slot.center_x_m     = (cx - 0.5f) * slot.depth_m * 1.15f;
+        slot.center_y_m     = 0.05f;
+        slot.bbox[0] = X(0.30f); slot.bbox[1] = 0.14f; slot.bbox[2] = X(0.70f); slot.bbox[3] = 0.92f;
+
+        const float wave = 0.06f * std::sin(static_cast<float>(tick_) * 0.25f + static_cast<float>(i));
+        slot.energy_raw  = std::fabs(wave) * 10.0f;
+        slot.energy_norm = std::clamp(slot.energy_raw, 0.0f, 1.0f);
+        auto set_lm = [&](uint32_t idx, float x, float y, float z) {
+            slot.landmarks[idx] = { X(x), y, z, 0.95f, 0.95f };
+            slot.world_landmarks[idx] = { (x - 0.5f) * 1.6f * sx, (0.55f - y) * 1.6f, z };
+        };
+        for (uint32_t k = 0; k <= 10; ++k) set_lm(k, 0.50f, 0.20f, -0.05f);
+        set_lm(11, 0.42f, 0.34f, 0.0f);
+        set_lm(12, 0.58f, 0.34f, 0.0f);
+        set_lm(13, 0.35f, 0.46f + wave * 0.5f, -0.04f);
+        set_lm(14, 0.65f, 0.46f - wave * 0.5f, -0.04f);
+        set_lm(15, 0.31f, 0.56f + wave, -0.08f);
+        set_lm(16, 0.69f, 0.56f - wave, -0.08f);
+        for (uint32_t k = 17; k <= 22; k += 2) set_lm(k, 0.30f, 0.58f + wave, -0.09f);
+        for (uint32_t k = 18; k <= 22; k += 2) set_lm(k, 0.70f, 0.58f - wave, -0.09f);
+        set_lm(23, 0.45f, 0.56f, 0.0f);
+        set_lm(24, 0.55f, 0.56f, 0.0f);
+        set_lm(25, 0.44f, 0.74f, 0.02f);
+        set_lm(26, 0.56f, 0.74f, 0.02f);
+        set_lm(27, 0.44f, 0.90f, 0.04f);
+        set_lm(28, 0.56f, 0.90f, 0.04f);
+        set_lm(29, 0.43f, 0.92f, 0.05f);
+        set_lm(30, 0.57f, 0.92f, 0.05f);
+        set_lm(31, 0.42f, 0.92f, 0.02f);
+        set_lm(32, 0.58f, 0.92f, 0.02f);
+
+        if (!mask) return;
+        const float mcx = cx * static_cast<float>(LPSCAM_MASK_WIDTH);
+        const float rx = 56.0f * sx;
+        for (uint32_t y = 32; y < 224; ++y) {
+            const float dy = (static_cast<float>(y) - 128.0f) / 92.0f;
+            uint8_t* row = mask + static_cast<size_t>(y) * LPSCAM_MASK_WIDTH;
+            for (uint32_t x = 0; x < LPSCAM_MASK_WIDTH; ++x) {
+                const float dx = (static_cast<float>(x) - mcx) / rx;
+                if (dx * dx + dy * dy <= 1.0f) row[x] = 1u;
+            }
+        }
+    }
+
+    uint32_t n_;
+    uint32_t visible_ = LPSCAM_MAX_BODIES;
+    uint32_t tick_ = 0;
+};
+
+/* --log-body-timing: one line per second with the body loop's cost split. */
+class BodyTimingLog {
+public:
+    void tick(mbt::MultiBodyTracker& tr) {
+        if (!g_log_body_timing) return;
+        const uint64_t now = monotonic_us();
+        if (t0_us_ == 0u) { t0_us_ = now; tr.clear_stats(); return; }
+        if (now - t0_us_ < 1000000u) return;
+        const mbt::TrackerStats& st = tr.stats();
+        const double secs = static_cast<double>(now - t0_us_) * 1e-6;
+        const double frames = st.frames > 0u ? static_cast<double>(st.frames) : 1.0;
+        service_log("[LPSCamBody] timing: %.1f fps bodies=%.2f roi=%.2f ms x%.2f/frame det=%.2f ms x%u "
+                    "skalitz=%.2f ms/frame (stereo+filters) mode=%s",
+                    static_cast<double>(st.frames) / secs,
+                    static_cast<double>(st.body_frames) / frames,
+                    st.roi_runs ? st.roi_ms / st.roi_runs : 0.0,
+                    static_cast<double>(st.roi_runs) / frames,
+                    st.det_runs ? st.det_ms / st.det_runs : 0.0,
+                    st.det_runs,
+                    st.skalitz_ms / frames,
+                    tr.fallback_mode() ? "single-body" : "multi-body");
+        tr.clear_stats();
+        t0_us_ = now;
+    }
+
+private:
+    uint64_t t0_us_ = 0u;
+};
+
+static void run_synthetic_multi_body_loop() {
+    std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
+    SyntheticBodyBackend be(g_synthetic_bodies);
+    // The synthetic path proves the N-body path end to end, so it runs with the phase limit at N unless
+    // --test-synthetic-phase-limit=K asks for another one (e.g. 1 person under the shipping limit of 2).
+    const int limit = g_synthetic_phase_limit > 0u ? static_cast<int>(g_synthetic_phase_limit)
+                                                   : static_cast<int>(be.count());
+    auto tracker = std::make_unique<mbt::MultiBodyTracker>(limit);
+    service_log("[LPSCamBody] Synthetic multi-body tracking: %u bodies (phase limit %d).", be.count(),
+                tracker->phase_limit());
+    g_body_init_state.store(1);
+
+    std::vector<uint8_t> left_yuy2;
+    std::vector<uint8_t> right_yuy2;
+    uint64_t last_vseq = 0;
+    uint32_t w = 0, h = 0, tick = 0;
+    uint64_t ts_us = 0;
+    const uint64_t start_us = monotonic_us();
+    BodyTimingLog timing;
+    while (!g_body_stop.load() && !g_shutdown.load()) {
+        if (!copy_latest_stereo_yuy2_from_shm(last_vseq, left_yuy2, right_yuy2, w, h, ts_us)) {
+            Sleep(4);
+            continue;
+        }
+        const double elapsed_s = static_cast<double>(monotonic_us() - start_us) * 1e-6;
+        const bool dropped = g_synthetic_drop_after_s > 0.0 && elapsed_s >= g_synthetic_drop_after_s;
+        be.set_visible_count(dropped ? be.count() - 1u : be.count());
+        be.set_tick(++tick);
+        mbt::FrameView fv;
+        fv.left = left_yuy2.data();
+        fv.right = right_yuy2.data();
+        fv.width = w;
+        fv.height = h;
+        fv.timestamp_s = static_cast<double>(ts_us ? ts_us : monotonic_us()) * 1e-6;
+        fv.synthetic = true;
+        mbt::TrackerOutput out;
+        if (tracker->process(be, fv, out, mask_buf.data())) {
+            publish_bodies_to_shm(out.slots.data(), mask_buf.data(), last_vseq, LPSCAM_PROVIDER_SYNTHETIC,
+                                  out.inference_ms, true, true);
+        }
+        timing.tick(*tracker);
+    }
+    reset_body_shm_idle();
+    g_body_init_state.store(0);
+}
+
+static bool detector_dml_requested() {
+    wchar_t buf[32] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LPSCAM_DETECTOR_PROVIDER", buf, 32);
+    if (n == 0 || n >= 32) return false;
+    std::wstring v(buf, n);
+    for (auto& ch : v) {
+        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    return v == L"directml" || v == L"dml";
+}
+
 static void run_body_tracking_loop() {
     std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
-    skalitz::SkalitzPipelineCpp skalitz_engine;
 
+    if (g_synthetic_mode && !g_force_real_onnx && g_synthetic_bodies > 0u) {
+        run_synthetic_multi_body_loop();
+        return;
+    }
     if (g_synthetic_mode && !g_force_real_onnx) {
+        // Legacy single-body synthetic loop (the only path that still runs a pipeline outside the tracker).
+        auto skalitz_engine = std::make_unique<skalitz::SkalitzPipelineCpp>();
         g_body_init_state.store(1);
         uint32_t tick = 0;
         uint64_t last_vseq = 0;
@@ -510,8 +772,10 @@ static void run_body_tracking_loop() {
                 LPSCamBodySlot slot{};
                 fill_synthetic_body(++tick, slot, mask_buf.data());
                 const double ts_s = static_cast<double>(monotonic_us()) * 1e-6;
-                skalitz_engine.process(nullptr, nullptr, 640u, 400u, ts_s, slot, mask_buf.data(), true);
-                publish_body_to_shm(slot, mask_buf.data(), cur_vseq, LPSCAM_PROVIDER_SYNTHETIC, 1.5f, true, true);
+                skalitz_engine->process(nullptr, nullptr, 640u, 400u, ts_s, slot, mask_buf.data(), true);
+                LPSCamBodySlot slots[LPSCAM_MAX_BODIES]{};
+                slots[0] = slot;
+                publish_bodies_to_shm(slots, mask_buf.data(), cur_vseq, LPSCAM_PROVIDER_SYNTHETIC, 1.5f, true, true);
             } else {
                 Sleep(8);
             }
@@ -528,6 +792,17 @@ static void run_body_tracking_loop() {
         reset_body_shm_idle();
         return;
     }
+    // Person detector on the same ORT DLL / env. Missing model -> single-body service exactly as before.
+    // CPU EP by default (~12 ms, gated to a few runs per second): a second DirectML session next to the landmark
+    // one hung during creation in an interactive session, so DirectML is opt-in (LPSCAM_DETECTOR_PROVIDER=directml).
+    PoseDetectorOnnx detector;   // declared after `backend`: destroyed first (it borrows the OrtEnv)
+    detector.initialize(backend.ort_api(), backend.ort_env(),
+                        backend.provider_id() == LPSCAM_PROVIDER_DIRECTML && detector_dml_requested());
+    OnnxBodyBackend be(backend, detector);
+    auto tracker = std::make_unique<mbt::MultiBodyTracker>();
+    service_log("[LPSCamBody] Body tracking: %s (phase limit %d of %u).",
+                detector.available() ? "multi-body" : "single-body (no person detector)",
+                detector.available() ? tracker->phase_limit() : 1, static_cast<unsigned>(LPSCAM_MAX_BODIES));
     g_body_init_state.store(1);
 
     std::vector<uint8_t> left_yuy2;
@@ -535,28 +810,26 @@ static void run_body_tracking_loop() {
     uint64_t last_vseq = 0;
     uint32_t w = 0, h = 0;
     uint64_t ts_us = 0;
+    BodyTimingLog timing;
 
     while (!g_body_stop.load() && !g_shutdown.load()) {
         if (!copy_latest_stereo_yuy2_from_shm(last_vseq, left_yuy2, right_yuy2, w, h, ts_us)) {
             Sleep(4);
             continue;
         }
-        LPSCamBodySlot slot{};
-        float infer_ms = 0.0f;
-        if (backend.infer_yuy2(right_yuy2.data(), w, h, slot, mask_buf.data(), infer_ms)) {
-            const double ts_s = static_cast<double>(ts_us ? ts_us : monotonic_us()) * 1e-6;
-            skalitz_engine.process(
-                left_yuy2.data(),
-                right_yuy2.data(),
-                w,
-                h,
-                ts_s,
-                slot,
-                mask_buf.data(),
-                g_synthetic_mode
-            );
-            publish_body_to_shm(slot, mask_buf.data(), last_vseq, backend.provider_id(), infer_ms, false, true);
+        mbt::FrameView fv;
+        fv.left = left_yuy2.data();
+        fv.right = right_yuy2.data();
+        fv.width = w;
+        fv.height = h;
+        fv.timestamp_s = static_cast<double>(ts_us ? ts_us : monotonic_us()) * 1e-6;
+        fv.synthetic = g_synthetic_mode;
+        mbt::TrackerOutput out;
+        if (tracker->process(be, fv, out, mask_buf.data())) {
+            publish_bodies_to_shm(out.slots.data(), mask_buf.data(), last_vseq, backend.provider_id(),
+                                  out.inference_ms, false, true);
         }
+        timing.tick(*tracker);
     }
 
     reset_body_shm_idle();
@@ -1325,6 +1598,18 @@ int wmain(int argc, wchar_t** argv) {
             g_synthetic_mode = true;
         } else if (arg == L"--test-real-onnx") {
             g_force_real_onnx = true;
+        } else if (arg.rfind(L"--test-synthetic-bodies=", 0) == 0) {
+            g_synthetic_mode = true;
+            const long n = std::wcstol(arg.c_str() + 24, nullptr, 10);
+            g_synthetic_bodies = static_cast<uint32_t>(std::clamp(n, 1L, static_cast<long>(LPSCAM_MAX_BODIES)));
+        } else if (arg.rfind(L"--test-synthetic-drop-after=", 0) == 0) {
+            const double v = std::wcstod(arg.c_str() + 28, nullptr);
+            g_synthetic_drop_after_s = (std::isfinite(v) && v > 0.0) ? v : 0.0;
+        } else if (arg.rfind(L"--test-synthetic-phase-limit=", 0) == 0) {
+            const long k = std::wcstol(arg.c_str() + 29, nullptr, 10);
+            g_synthetic_phase_limit = static_cast<uint32_t>(std::clamp(k, 1L, static_cast<long>(LPSCAM_MAX_BODIES)));
+        } else if (arg == L"--log-body-timing") {
+            g_log_body_timing = true;
         } else if (arg == L"--managed") {
             g_managed_mode = true;
         }
