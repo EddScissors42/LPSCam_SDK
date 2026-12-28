@@ -33,6 +33,7 @@ from lpscam_sdk import (
     PS4DriverInstaller,
     PS4FirmwareManager,
     PS4UsbDevice,
+    create_camera_backend,
     get_app_data_dir,
     open_in_shell,
 )
@@ -75,7 +76,7 @@ class LPSCamSDKWindow(QMainWindow):
         *,
         auto_poll: bool = True,
         initial_page: str = "preview",
-        backend_factory: Callable[..., PS4CameraBackend] = PS4CameraBackend,
+        backend_factory: Callable[..., object] = create_camera_backend,
     ):
         super().__init__(parent)
         self.setWindowTitle(WINDOW_TITLE)
@@ -690,9 +691,10 @@ class LPSCamSDKWindow(QMainWindow):
             self._fps_display = self._fps_frames / dt
             self._fps_frames = 0
             self._fps_t0 = now
+            mode_tag = " · Service" if getattr(backend, "via_service", False) else ""
             self.preview_page.pill_stream.set_tone(
                 "ok",
-                f"{self._fps_display:.1f} FPS · {backend.actual_width}×{backend.actual_height}",
+                f"{self._fps_display:.1f} FPS · {backend.actual_width}×{backend.actual_height}{mode_tag}",
             )
 
         disp = self.preview_page

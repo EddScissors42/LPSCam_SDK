@@ -153,12 +153,8 @@ static LPSCamStatus read_seqlock_yuy2_internal(
 
     const ULONGLONG deadline = GetTickCount64() + timeout_ms;
     while (true) {
-        uint64_t seq1 = static_cast<uint64_t>(
-            InterlockedCompareExchange64(
-                reinterpret_cast<volatile LONG64*>(const_cast<uint64_t*>(&c->hdr->seq)), 0, 0
-            )
-        );
-        MemoryBarrier();
+        // Pure read-only 64-bit atomic acquire load (safe on PAGE_READONLY FILE_MAP_READ views)
+        uint64_t seq1 = __atomic_load_n(&c->hdr->seq, __ATOMIC_ACQUIRE);
 
         if (seq1 != 0u && (seq1 & 1u) == 0u && seq1 != c->last_seq) {
             LPSCamVideoHeader snap = *c->hdr;
@@ -179,12 +175,8 @@ static LPSCamStatus read_seqlock_yuy2_internal(
                 std::memcpy(right_dst, c->shm_base + snap.right_offset, plane_bytes);
             }
 
-            MemoryBarrier();
-            uint64_t seq2 = static_cast<uint64_t>(
-                InterlockedCompareExchange64(
-                    reinterpret_cast<volatile LONG64*>(const_cast<uint64_t*>(&c->hdr->seq)), 0, 0
-                )
-            );
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            uint64_t seq2 = __atomic_load_n(&c->hdr->seq, __ATOMIC_ACQUIRE);
             if (seq1 == seq2) {
                 c->last_seq = seq2;
                 if (out_meta && out_meta->struct_size >= sizeof(LPSCamFrameMeta)) {

@@ -1,46 +1,40 @@
 """
-LPSCam SDK — Native PlayStation 4 Camera (OV580) WinUSB Driver & Stereo Streaming SDK.
-
-Pure Python/WinUSB SDK (zero Qt/UI, MediaPipe, or game-hook dependencies):
-- `PS4DriverInstaller`: Inspect, sign/install, repair, and cleanly uninstall WinUSB INF package.
-- `PS4FirmwareManager`: Locate, download, verify (SHA-1/SHA-256), cache, and upload OV580 firmware.
-- `PS4UsbDevice`: Hardware probe, VC/VS interface management, UVC Probe/Commit, ISP controls & front LED.
-- `PS4CameraBackend`: 8-URB asynchronous WinUSB isochronous streamer & dual-eye YUY2/BGR demultiplexer.
+LPSCam SDK — Standalone PlayStation 4 Camera (OV580 + Dual OV9713) WinUSB SDK.
+Pure UI-free Python package (zero PySide6, MediaPipe, or game-hook dependencies).
 """
 from .constants import (
-    VID_OMNIVISION,
-    PID_BOOTLOADER,
-    PID_STREAM_LEGACY,
-    PID_STREAM_FINAL,
-    PS4_DEVICE_INTERFACE_GUID,
-    USB_DEVICE_INTERFACE_GUID,
+    DEFAULT_EYE,
+    DEFAULT_ISP_GEOMETRY,
+    EYE_BOTH_SBS,
+    EYE_LEFT,
+    EYE_RIGHT,
     FIRMWARE_FILENAME,
-    FIRMWARE_SIZE,
     FIRMWARE_SHA1,
     FIRMWARE_SHA256,
-    EYE_RIGHT,
-    EYE_LEFT,
-    EYE_BOTH_SBS,
-    DEFAULT_EYE,
-    IspGeometry,
+    FIRMWARE_SIZE,
     ISP_GEOMETRIES,
-    DEFAULT_ISP_GEOMETRY,
+    PID_BOOTLOADER,
+    PID_STREAM_FINAL,
+    PID_STREAM_LEGACY,
+    PS4_ALL_PIDS,
+    PS4_DEVICE_INTERFACE_GUID,
+    PS4_STREAM_PIDS,
+    USB_DEVICE_INTERFACE_GUID,
+    VID_OMNIVISION,
+    IspGeometry,
     find_isp_geometry,
 )
-from .diag import ps4_log, set_log_sink
-from .driver_installer import PS4DriverInstaller
+from .diag import LogSink, ps4_log, set_log_sink
+from .driver_installer import COMPATIBLE_INF_FILENAMES, OWN_INF_FILENAME, PS4DriverInstaller
 from .firmware_manager import PS4FirmwareManager
-from .frame_streamer import (
-    PS4CameraBackend,
-    depacketize_uvc_packet,
-    demux_stereo_frame_yuy2,
-    yuy2_to_bgr,
-)
-from .platform_utils import (
-    get_app_data_dir,
-    get_logs_dir,
-    hidden_subprocess_kwargs,
-    open_in_shell,
+from .frame_streamer import PS4CameraBackend, demux_stereo_frame_yuy2, depacketize_uvc_packet, yuy2_to_bgr
+from .platform_utils import APP_DIR_NAME, DATA_DIR_ENV, get_app_data_dir, get_logs_dir, hidden_subprocess_kwargs, open_in_shell
+from .service_client import (
+    AutoPS4CameraBackend,
+    LPSCamServiceBackend,
+    create_camera_backend,
+    find_lpscam_dll,
+    query_service_status,
 )
 from .usb_device import PS4UsbDevice
 from .winusb_bindings import (
@@ -51,39 +45,51 @@ from .winusb_bindings import (
 )
 
 __all__ = [
-    "VID_OMNIVISION",
-    "PID_BOOTLOADER",
-    "PID_STREAM_LEGACY",
-    "PID_STREAM_FINAL",
-    "PS4_DEVICE_INTERFACE_GUID",
-    "USB_DEVICE_INTERFACE_GUID",
+    "APP_DIR_NAME",
+    "AutoPS4CameraBackend",
+    "COMPATIBLE_INF_FILENAMES",
+    "DATA_DIR_ENV",
+    "DEFAULT_EYE",
+    "DEFAULT_ISP_GEOMETRY",
+    "EYE_BOTH_SBS",
+    "EYE_LEFT",
+    "EYE_RIGHT",
     "FIRMWARE_FILENAME",
-    "FIRMWARE_SIZE",
     "FIRMWARE_SHA1",
     "FIRMWARE_SHA256",
-    "EYE_RIGHT",
-    "EYE_LEFT",
-    "EYE_BOTH_SBS",
-    "DEFAULT_EYE",
-    "IspGeometry",
+    "FIRMWARE_SIZE",
     "ISP_GEOMETRIES",
-    "DEFAULT_ISP_GEOMETRY",
-    "find_isp_geometry",
-    "ps4_log",
-    "set_log_sink",
-    "get_app_data_dir",
-    "get_logs_dir",
-    "hidden_subprocess_kwargs",
-    "open_in_shell",
-    "get_winusb_api",
-    "enumerate_present_device_ids",
-    "enumerate_interface_paths",
-    "find_ps4_device_paths",
+    "IspGeometry",
+    "LPSCamServiceBackend",
+    "LogSink",
+    "OWN_INF_FILENAME",
+    "PID_BOOTLOADER",
+    "PID_STREAM_FINAL",
+    "PID_STREAM_LEGACY",
+    "PS4CameraBackend",
+    "PS4DriverInstaller",
     "PS4FirmwareManager",
     "PS4UsbDevice",
-    "PS4CameraBackend",
-    "depacketize_uvc_packet",
+    "PS4_ALL_PIDS",
+    "PS4_DEVICE_INTERFACE_GUID",
+    "PS4_STREAM_PIDS",
+    "USB_DEVICE_INTERFACE_GUID",
+    "VID_OMNIVISION",
+    "create_camera_backend",
     "demux_stereo_frame_yuy2",
+    "depacketize_uvc_packet",
+    "enumerate_interface_paths",
+    "enumerate_present_device_ids",
+    "find_isp_geometry",
+    "find_lpscam_dll",
+    "find_ps4_device_paths",
+    "get_app_data_dir",
+    "get_logs_dir",
+    "get_winusb_api",
+    "hidden_subprocess_kwargs",
+    "open_in_shell",
+    "ps4_log",
+    "query_service_status",
+    "set_log_sink",
     "yuy2_to_bgr",
-    "PS4DriverInstaller",
 ]
