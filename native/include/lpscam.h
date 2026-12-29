@@ -1,11 +1,20 @@
 /*
- * LPSCam SDK — Public Native C API (LPSCam.dll)
+ * LPSCam SDK — Public Native C API (PSCamera10.dll / PSCamera10.lib)
  *
  * Official native runtime interface for the PlayStation 4 Camera on Windows
- * (CUH-ZEY1 / CUH-ZEY2 — OV580 + Dual OV9713). Zero Kinect20.dll emulation.
+ * (CUH-ZEY1 / CUH-ZEY2 — OV580 + Dual OV9713).
+ *
+ * PSCamera10.dll is a sensor DLL of its own that sits ALONGSIDE Kinect10.dll / Kinect20.dll in a game:
+ * a third sensor option. It does not replace, wrap or emulate the Kinect DLLs or their COM interfaces
+ * (the name only follows their style). LPSCam is the SDK name: functions keep the LPSCam_ prefix and
+ * this header stays lpscam.h.
  *
  * API v1: Stereo YUY2 / BGR24 video capture, LED & mode control
  * API v2: On-demand ONNX Runtime Body Tracking (33 landmarks + 320x240 silhouette)
+ * API v3: LPSCam_ReadKinectBodies (bodies already in Kinect v2 format: 25 JointType joints in camera
+ *         space metres + per-joint TrackingState). Additive: every v1/v2 function, struct and layout is
+ *         unchanged, so a caller written for v2 works unmodified (check LPSCam_GetApiVersion() >= 2 for
+ *         body tracking, >= 3 or GetProcAddress for the Kinect export).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -30,7 +39,7 @@ extern "C" {
   #define LPSCAM_CALL
 #endif
 
-#define LPSCAM_API_VERSION 2u
+#define LPSCAM_API_VERSION 3u
 
 #define LPSCAM_MAX_WIDTH          1280u
 #define LPSCAM_MAX_HEIGHT         800u
@@ -170,6 +179,16 @@ typedef struct LPSCamBodySlot {
  *     (smaller depth_m) wins.
  *   - LPSCam_ReadBodyFrame and LPSCam_ReadSilhouetteMask keep separate "already read" cursors per handle,
  *     so reading one does not consume the other. Both carry the same seq for the same published frame.
+ *
+ * Read semantics of every LPSCam_Read* function (PSCamera10.dll):
+ *   - timeout_ms = 0 checks once and returns LPSCAM_ERR_NO_FRAME when no new frame is published.
+ *     timeout_ms > 0 blocks on the service's frame tick event (no sleep polling) and returns as soon as a
+ *     new frame is published, or LPSCAM_ERR_NO_FRAME at the timeout. LPSCam_Close wakes a blocked read.
+ *   - All-or-nothing: a frame is copied into an internal staging buffer, checked against the seqlock and
+ *     only then copied to the caller. On any status other than LPSCAM_OK the caller's buffers and structs
+ *     are left exactly as they were.
+ *   - Reads on the same handle from several threads are serialized per channel (video / body); a blocked
+ *     read does not hold the lock while it waits.
  */
 typedef struct LPSCamBodyFrame {
     uint32_t       struct_size;         /* Must be sizeof(LPSCamBodyFrame)  */
@@ -196,7 +215,143 @@ typedef struct LPSCamMaskMeta {
     uint64_t source_video_seq; /* Source video frame seq             */
 } LPSCamMaskMeta;
 
-/* Returns LPSCAM_API_VERSION (2). */
+/*
+ * ============================================================================
+ * API v3: bodies in Kinect v2 format (LPSCam_ReadKinectBodies)
+ * ============================================================================
+ * The DLL converts the 33 BlazePose landmarks of every tracked slot into the 25 Kinect v2 joints, so the
+ * game does not implement the mapping or pick TrackingState thresholds itself.
+ *
+ * Coordinates: Kinect camera space in metres: +X towards the sensor's left (= the left of the unmirrored
+ * image), +Y up, +Z away from the camera. "Left" joints are the player's anatomical left (BlazePose LEFT_*).
+ * The skeleton is anchored at the slot's torso centre (center_x_m / center_y_m / depth_m).
+ *
+ * TrackingState per joint, from the published confidence (the service's held BlazePose visibility, which
+ * rises at once and holds 0.25 s through short dips, so a fast swing does not drop a joint to Inferred;
+ * the game zeroes a joint's energy while it is Inferred):
+ *     confidence >= LPSCAM_KINECT_TRACKED_MIN_CONF  (0.30) -> LPSCAM_TRACKING_STATE_TRACKED
+ *     confidence >= LPSCAM_KINECT_INFERRED_MIN_CONF (0.10) -> LPSCAM_TRACKING_STATE_INFERRED
+ *     otherwise (or non-finite position)                    -> LPSCAM_TRACKING_STATE_NOT_TRACKED
+ * The thresholds are tunable in the SDK (this header is the one place they are defined; a new DLL may
+ * retune them). Read tracking_state instead of re-thresholding confidence in the game.
+ */
+#define LPSCAM_KINECT_JOINT_COUNT        25u
+#define LPSCAM_KINECT_BODY_COUNT         6u     /* Kinect BODY_COUNT; only slots < LPSCAM_MAX_BODIES are filled */
+#define LPSCAM_KINECT_TRACKED_MIN_CONF   0.30f  /* Tracked at or above (native PS4CAM uses 0.3 too) */
+#define LPSCAM_KINECT_INFERRED_MIN_CONF  0.10f  /* Inferred at or above, below Tracked */
+
+/* Kinect v2 JointType order (Kinect for Windows SDK 2.0). */
+typedef enum LPSCamKinectJointType {
+    LPSCAM_KJ_SPINE_BASE     = 0,
+    LPSCAM_KJ_SPINE_MID      = 1,
+    LPSCAM_KJ_NECK           = 2,
+    LPSCAM_KJ_HEAD           = 3,
+    LPSCAM_KJ_SHOULDER_LEFT  = 4,
+    LPSCAM_KJ_ELBOW_LEFT     = 5,
+    LPSCAM_KJ_WRIST_LEFT     = 6,
+    LPSCAM_KJ_HAND_LEFT      = 7,
+    LPSCAM_KJ_SHOULDER_RIGHT = 8,
+    LPSCAM_KJ_ELBOW_RIGHT    = 9,
+    LPSCAM_KJ_WRIST_RIGHT    = 10,
+    LPSCAM_KJ_HAND_RIGHT     = 11,
+    LPSCAM_KJ_HIP_LEFT       = 12,
+    LPSCAM_KJ_KNEE_LEFT      = 13,
+    LPSCAM_KJ_ANKLE_LEFT     = 14,
+    LPSCAM_KJ_FOOT_LEFT      = 15,
+    LPSCAM_KJ_HIP_RIGHT      = 16,
+    LPSCAM_KJ_KNEE_RIGHT     = 17,
+    LPSCAM_KJ_ANKLE_RIGHT    = 18,
+    LPSCAM_KJ_FOOT_RIGHT     = 19,
+    LPSCAM_KJ_SPINE_SHOULDER = 20,
+    LPSCAM_KJ_HAND_TIP_LEFT  = 21,
+    LPSCAM_KJ_THUMB_LEFT     = 22,
+    LPSCAM_KJ_HAND_TIP_RIGHT = 23,
+    LPSCAM_KJ_THUMB_RIGHT    = 24
+} LPSCamKinectJointType;
+
+/* Kinect v2 TrackingState values. */
+typedef enum LPSCamTrackingState {
+    LPSCAM_TRACKING_STATE_NOT_TRACKED = 0,
+    LPSCAM_TRACKING_STATE_INFERRED    = 1,
+    LPSCAM_TRACKING_STATE_TRACKED     = 2
+} LPSCamTrackingState;
+
+/* Kinect v2 HandState values. The service does not classify hands yet: a tracked body reports
+ * LPSCAM_HAND_STATE_UNKNOWN while its Hand joint is Tracked or Inferred and LPSCAM_HAND_STATE_NOT_TRACKED
+ * when it is NotTracked, always with LPSCAM_TRACKING_CONFIDENCE_LOW (BlazePose Full has only three hand
+ * points per side, which cannot tell an open hand from a fist reliably). Open / Closed / Lasso are never
+ * reported yet. */
+typedef enum LPSCamHandState {
+    LPSCAM_HAND_STATE_UNKNOWN     = 0,
+    LPSCAM_HAND_STATE_NOT_TRACKED = 1,
+    LPSCAM_HAND_STATE_OPEN        = 2,
+    LPSCAM_HAND_STATE_CLOSED      = 3,
+    LPSCAM_HAND_STATE_LASSO       = 4
+} LPSCamHandState;
+
+/* Kinect v2 TrackingConfidence values (hand state confidence). */
+typedef enum LPSCamTrackingConfidence {
+    LPSCAM_TRACKING_CONFIDENCE_LOW  = 0,
+    LPSCAM_TRACKING_CONFIDENCE_HIGH = 1
+} LPSCamTrackingConfidence;
+
+#define LPSCAM_KINECT_FRAME_FLAG_FLOOR_VALID 0x00000001u /* floor_clip_plane holds a real plane (never set yet) */
+
+#pragma pack(push, 1)
+
+typedef struct LPSCamKinectJoint {
+    float    x;              /* CameraSpacePoint X (m, +X = sensor's left)                    */
+    float    y;              /* CameraSpacePoint Y (m, +Y = up)                               */
+    float    z;              /* CameraSpacePoint Z (m, distance from the camera)              */
+    uint32_t tracking_state; /* LPSCamTrackingState                                           */
+    float    confidence;     /* [0..1] the state was computed from (held visibility)          */
+    float    u;              /* normalized image X [0..1] in the RIGHT eye (unmirrored)       */
+    float    v;              /* normalized image Y [0..1] in the RIGHT eye                    */
+    uint32_t reserved;       /* 0                                                             */
+} LPSCamKinectJoint;         /* 32 bytes */
+
+typedef struct LPSCamKinectOrientation {
+    float x, y, z, w;        /* Kinect JointOrientation quaternion. Identity (0,0,0,1) for now:
+                                the service does not publish bone orientations. */
+} LPSCamKinectOrientation;   /* 16 bytes */
+
+typedef struct LPSCamKinectBody {
+    uint32_t                is_tracked;            /* 1 = tracked body; 0 = every field 0 except slot */
+    uint32_t                slot;                  /* LPSCam body slot = index in bodies[]            */
+    uint64_t                tracking_id;           /* Kinect TrackingId = LPSCamBodySlot.body_id      */
+    uint32_t                hand_left_state;       /* LPSCamHandState                                 */
+    uint32_t                hand_left_confidence;  /* LPSCamTrackingConfidence                        */
+    uint32_t                hand_right_state;      /* LPSCamHandState                                 */
+    uint32_t                hand_right_confidence; /* LPSCamTrackingConfidence                        */
+    uint32_t                depth_source;          /* LPSCamDepthSource                               */
+    float                   presence_score;        /* Overall pose confidence [0..1]                  */
+    float                   energy_raw;            /* Same as LPSCamBodySlot.energy_raw               */
+    float                   energy_norm;           /* Same as LPSCamBodySlot.energy_norm              */
+    uint32_t                reserved[4];           /* 0                                               */
+    LPSCamKinectJoint       joints[LPSCAM_KINECT_JOINT_COUNT];       /* LPSCamKinectJointType order */
+    LPSCamKinectOrientation orientations[LPSCAM_KINECT_JOINT_COUNT]; /* LPSCamKinectJointType order */
+} LPSCamKinectBody;          /* 1264 bytes */
+
+typedef struct LPSCamKinectFrame {
+    uint32_t         struct_size;         /* Must be >= sizeof(LPSCamKinectFrame)                  */
+    uint32_t         flags;               /* LPSCAM_KINECT_FRAME_FLAG_*                            */
+    uint64_t         seq;                 /* Body sequence number (same as LPSCamBodyFrame.seq)     */
+    uint64_t         timestamp_us;        /* Service monotonic timestamp (QPC, microseconds)        */
+    uint64_t         source_video_seq;    /* Source video frame seq                                 */
+    uint32_t         tracked_mask;        /* Bit i == bodies[i].is_tracked                          */
+    uint32_t         body_count;          /* LPSCAM_KINECT_BODY_COUNT (entries in bodies[])         */
+    uint32_t         provider_id;         /* LPSCamBodyProvider                                     */
+    float            inference_ms;        /* Sum of this frame's ONNX runs                          */
+    float            floor_clip_plane[4]; /* Kinect FloorClipPlane (x, y, z, w); zeroes unless
+                                             LPSCAM_KINECT_FRAME_FLAG_FLOOR_VALID (not estimated yet) */
+    uint32_t         body_frame_flags;    /* LPSCamBodyFrame.flags of the source frame              */
+    uint32_t         reserved[3];         /* 0                                                      */
+    LPSCamKinectBody bodies[LPSCAM_KINECT_BODY_COUNT];
+} LPSCamKinectFrame;         /* 7664 bytes */
+
+#pragma pack(pop)
+
+/* Returns LPSCAM_API_VERSION (3). */
 LPSCAM_API uint32_t LPSCAM_CALL LPSCam_GetApiVersion(void);
 
 /* Queries LPSCamService & camera status without starting a USB stream. */
@@ -272,6 +427,19 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadSilhouetteMask(
     uint8_t* dst_mask,
     uint32_t dst_bytes,
     LPSCamMaskMeta* out_meta,
+    uint32_t timeout_ms
+);
+
+/*
+ * API v3. Reads the latest body frame converted to Kinect v2 format (see the API v3 block above):
+ * bodies[i] is LPSCam slot i (i < LPSCAM_MAX_BODIES; entries 4 and 5 are always untracked zeroes).
+ * Same session, waits and cursors as LPSCam_ReadBodyFrame, with a cursor of its own (reading this does
+ * not consume LPSCam_ReadBodyFrame / LPSCam_ReadSilhouetteMask frames, and seq matches theirs for the
+ * same published frame). Body tracking must be enabled (LPSCam_EnableBodyTracking).
+ */
+LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadKinectBodies(
+    LPSCamHandle handle,
+    LPSCamKinectFrame* out_frame,
     uint32_t timeout_ms
 );
 

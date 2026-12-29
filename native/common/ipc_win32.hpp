@@ -34,6 +34,11 @@ struct IpcNames {
     std::wstring ev_body_local;
     std::wstring ev_stop_global;
     std::wstring ev_stop_local;
+    // Frame tick events (PSCamera10.dll waits on these; see LPSCAM_TICK_* in lpscam_ipc.h)
+    std::wstring ev_video_tick_global[2];
+    std::wstring ev_video_tick_local[2];
+    std::wstring ev_body_tick_global[2];
+    std::wstring ev_body_tick_local[2];
     bool custom_namespace = false;
 };
 
@@ -71,6 +76,13 @@ inline IpcNames resolve_ipc_names() {
     names.ev_body_local    = L"Local\\LPSCamBodyReady" + suf;
     names.ev_stop_global   = L"Global\\LPSCamServiceStop" + suf;
     names.ev_stop_local    = L"Local\\LPSCamServiceStop" + suf;
+    for (int i = 0; i < 2; ++i) {
+        const std::wstring idx = (i == 0) ? L"0" : L"1";
+        names.ev_video_tick_global[i] = L"Global\\LPSCamVideoTick" + idx + suf;
+        names.ev_video_tick_local[i]  = L"Local\\LPSCamVideoTick" + idx + suf;
+        names.ev_body_tick_global[i]  = L"Global\\LPSCamBodyTick" + idx + suf;
+        names.ev_body_tick_local[i]   = L"Local\\LPSCamBodyTick" + idx + suf;
+    }
     return names;
 }
 
@@ -108,7 +120,7 @@ private:
 /*
  * Least-privilege SDDL strings for Session 0 (LocalSystem) -> Session N (Authenticated Users):
  *   - Pipe:  SYSTEM + Admins = Full, Authenticated Users = Generic Read/Write. GRGW is kept on
- *            purpose: every LPSCam.dll shipped so far opens the pipe with GENERIC_READ |
+ *            purpose: every client DLL shipped so far (LPSCam.dll, PSCamera10.dll) opens the pipe with GENERIC_READ |
  *            GENERIC_WRITE (which includes FILE_APPEND_DATA / FILE_WRITE_EA), and a narrower ACE
  *            would deny those clients with ERROR_ACCESS_DENIED. Name squatting is blocked instead
  *            by the service itself: it claims the name with FILE_FLAG_FIRST_PIPE_INSTANCE and never
@@ -120,7 +132,7 @@ inline constexpr const wchar_t* SDDL_PIPE_RW        = L"D:(A;;GA;;;SY)(A;;GA;;;B
 inline constexpr const wchar_t* SDDL_SHM_READONLY   = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00020004;;;AU)";
 inline constexpr const wchar_t* SDDL_EVENT_WAITONLY = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;AU)";
 
-// Least-privilege access mask the current LPSCam.dll uses to open the control pipe: read + write
+// Least-privilege access mask PSCamera10.dll uses to open the control pipe: read + write
 // data + write attributes (needed by SetNamedPipeHandleState(PIPE_READMODE_MESSAGE)). It does not
 // request FILE_APPEND_DATA (FILE_CREATE_PIPE_INSTANCE). Older DLLs still open with GENERIC_WRITE,
 // which SDDL_PIPE_RW keeps granting for compatibility.

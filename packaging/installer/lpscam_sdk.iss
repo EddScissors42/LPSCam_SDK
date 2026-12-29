@@ -3,9 +3,9 @@
 ; Direct all-in-one setup (English only, no component selection page):
 ;   - Microsoft Visual C++ x64 Redistributable (needed by onnxruntime.dll; run only when missing/older)
 ;   - PlayStation 4 Camera WinUSB Driver & OV580 Firmware
-;   - LPSCamMonitor Windows Service + LPSCamService + System32\LPSCam.dll
+;   - LPSCamMonitor Windows Service + LPSCamService + System32\PSCamera10.dll
 ;   - LPSCam Preview (fast-launch Qt 6 live 60 FPS preview app)
-;   - Developer SDK (C lpscam.h / LPSCam.lib, Python lpscam_sdk & examples)
+;   - Developer SDK (C lpscam.h / PSCamera10.lib, Python lpscam_sdk & examples)
 ; ============================================================================
 
 ; The Pascal script below uses ExecAndCaptureOutput / TExecOutput, which Inno Setup added in 6.3.0
@@ -111,8 +111,8 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 ; Native Runtime Service (LPSCamMonitor + LPSCamService), Client DLL (Runtime\ + System32\) & ONNX Runtime (DirectML/CPU)
 Source: "{#NativeDir}\LPSCamMonitor.exe"; DestDir: "{app}\Runtime"; Flags: ignoreversion
 Source: "{#NativeDir}\LPSCamService.exe"; DestDir: "{app}\Runtime"; Flags: ignoreversion
-Source: "{#NativeDir}\LPSCam.dll"; DestDir: "{app}\Runtime"; Flags: ignoreversion
-Source: "{#NativeDir}\LPSCam.dll"; DestDir: "{sys}"; Flags: replacesameversion restartreplace
+Source: "{#NativeDir}\PSCamera10.dll"; DestDir: "{app}\Runtime"; Flags: ignoreversion
+Source: "{#NativeDir}\PSCamera10.dll"; DestDir: "{sys}"; Flags: replacesameversion restartreplace
 Source: "{#OnnxRuntimeDir}\onnxruntime.dll"; DestDir: "{app}\Runtime"; Flags: ignoreversion
 Source: "{#OnnxRuntimeDir}\DirectML.dll"; DestDir: "{app}\Runtime"; Flags: ignoreversion
 Source: "{#OnnxRuntimeDir}\LICENSE_onnxruntime.txt"; DestDir: "{app}\Runtime"; Flags: ignoreversion skipifsourcedoesntexist
@@ -127,6 +127,10 @@ Source: "{#ViewerDistDir}\*"; DestDir: "{app}\Viewer"; Flags: ignoreversion recu
 Source: "{#SdkStageDir}\*"; DestDir: "{app}\SDK"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [InstallDelete]
+; The client DLL was LPSCam.dll / LPSCam.lib before it became PSCamera10.dll / PSCamera10.lib
+Type: files; Name: "{sys}\LPSCam.dll"
+Type: files; Name: "{app}\Runtime\LPSCam.dll"
+Type: files; Name: "{app}\SDK\lib\LPSCam.lib"
 ; Shortcuts from the old "LPSCam Camera Viewer" name
 Type: files; Name: "{group}\LPSCam Camera Viewer.lnk"
 Type: files; Name: "{autodesktop}\LPSCam Camera Viewer.lnk"

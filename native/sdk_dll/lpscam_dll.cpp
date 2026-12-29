@@ -1,9 +1,22 @@
 /*
- * LPSCam.dll — Native C Client Library for LPSCamService (API v2)
+ * PSCamera10.dll — Native C Client Library for LPSCamService (LPSCam SDK, API v3)
+ *
+ * A sensor DLL of its own that sits alongside Kinect10.dll / Kinect20.dll in a game; it does not replace or
+ * emulate them. The public C API keeps the LPSCam_ prefix (lpscam.h).
  *
  * Connects to \\.\pipe\LPSCamControl (overlapped, cancel-safe, timeout-bounded)
  * and maps Global\LPSCamVideo ('LPV1') and Global\LPSCamBody ('LPB1') read-only
  * with lock-free atomic acquire seqlock verification.
+ *
+ * Reads:
+ *   - Waits block on the service's frame tick events (Global\LPSCam<Video|Body>Tick0/1, see lpscam_ipc.h)
+ *     together with the handle's cancel event, so a new frame is seen as soon as it is published (no
+ *     Sleep() polling at the 15.6 ms timer resolution). Against a service without tick events the wait
+ *     falls back to a 1 ms high-resolution waitable timer and retries opening the events once a second.
+ *   - All-or-nothing: every read copies the frame into a per-handle staging buffer, validates the seqlock
+ *     and only then copies it to the caller. A torn or failed read never touches the caller's buffers.
+ *   - Per-handle state (cursors, staging buffers) is guarded by one mutex per channel; the lock is never
+ *     held while waiting.
  *
  * Thread-safety & Shutdown Guarantees:
  *   - All pipe transactions are serialized via pipe_mtx and use FILE_FLAG_OVERLAPPED
@@ -13,13 +26,17 @@
  *     whole duration, so a stale or already-closed handle returns LPSCAM_ERR_INVALID_ARG
  *     instead of touching freed memory.
  *   - LPSCam_Close() removes the handle from the table, signals h_cancel_ev + CancelIoEx(h_pipe)
- *     and drops its reference. Views, events and the pipe are released by the destructor, which
- *     runs only after the last in-flight call on that handle has returned (zero UAF / deadlock).
+ *     and drops its reference (a read blocked on a tick event wakes on h_cancel_ev). Views, events
+ *     and the pipe are released by the destructor, which runs only after the last in-flight call on
+ *     that handle has returned (zero UAF / deadlock).
  *
  * SPDX-License-Identifier: MIT
  */
 #define LPSCAM_BUILDING_DLL
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 #include <algorithm>
@@ -28,14 +45,42 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <vector>
 
 #include "../include/lpscam.h"
 #include "../include/lpscam_ipc.h"
 #include "../common/ipc_win32.hpp"
+#include "kinect_body_mapping.hpp"
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 
 using namespace lpscam;
+
+static_assert(sizeof(LPSCamKinectJoint) == 32, "LPSCamKinectJoint must be 32 bytes");
+static_assert(sizeof(LPSCamKinectOrientation) == 16, "LPSCamKinectOrientation must be 16 bytes");
+static_assert(sizeof(LPSCamKinectBody) == 1264, "LPSCamKinectBody must be 1264 bytes");
+static_assert(sizeof(LPSCamKinectFrame) == 7664, "LPSCamKinectFrame must be 7664 bytes");
+static_assert(LPSCAM_KINECT_BODY_COUNT >= LPSCAM_MAX_BODIES, "Kinect body array must hold every LPSCam slot");
+
+// The frame tick pair of one channel (video or body), opened lazily and retried when missing.
+struct TickPair {
+    std::mutex          mtx;
+    std::atomic<HANDLE> ev[2]{ nullptr, nullptr };
+    bool                use_global   = false;
+    bool                is_body      = false;
+    ULONGLONG           last_try_ms  = 0;
+
+    ~TickPair() {
+        for (auto& e : ev) {
+            HANDLE h = e.load();
+            if (h) CloseHandle(h);
+        }
+    }
+};
 
 struct LPSCamClientOpaque {
     HANDLE                   h_pipe          = INVALID_HANDLE_VALUE;
@@ -46,23 +91,30 @@ struct LPSCamClientOpaque {
     std::mutex               pipe_mtx;
     std::mutex               body_open_mtx;
 
-    // Video SHM ('LPV1')
+    // Video SHM ('LPV1'); video_mtx guards last_seq + scratch_left / scratch_right
     HANDLE                   h_map           = nullptr;
     const uint8_t*           shm_base        = nullptr;
     const LPSCamVideoHeader* hdr             = nullptr;
     HANDLE                   h_ev            = nullptr;
+    TickPair                 video_ticks;
+    std::mutex               video_mtx;
     uint64_t                 last_seq        = 0;
+    std::vector<uint8_t>     scratch_left;
+    std::vector<uint8_t>     scratch_right;
 
-    // Body SHM ('LPB1')
+    // Body SHM ('LPB1'); body_mtx guards the three cursors + the staging buffers
+    std::atomic<bool>        body_ready{ false };
     HANDLE                   h_body_map      = nullptr;
     const uint8_t*           body_base       = nullptr;
     const LPSCamBodyHeader*  body_hdr        = nullptr;
     HANDLE                   h_body_ev       = nullptr;
+    TickPair                 body_ticks;
+    std::mutex               body_mtx;
     uint64_t                 last_body_seq   = 0;
     uint64_t                 last_mask_seq   = 0;
-
-    std::vector<uint8_t>     scratch_left;
-    std::vector<uint8_t>     scratch_right;
+    uint64_t                 last_kinect_seq = 0;
+    LPSCamBodySlot           staging_slots[LPSCAM_MAX_BODIES]{};
+    std::vector<uint8_t>     staging_mask;
 
     LPSCamClientOpaque() = default;
     LPSCamClientOpaque(const LPSCamClientOpaque&) = delete;
@@ -241,8 +293,136 @@ static bool pipe_transact(
     return resp.magic == LPSCAM_PIPE_MAGIC && resp.version == LPSCAM_PIPE_VERSION;
 }
 
+// ----------------------------------------------------------------------------------------------------------
+// Frame tick waits
+// ----------------------------------------------------------------------------------------------------------
+
+// One wait never exceeds this, so a lost wake-up (a seq skipped after a service restart, see lpscam_ipc.h)
+// costs at most this long before seq is checked again. Frames normally wake the reader at once.
+constexpr DWORD kMaxTickWaitMs     = 50u;
+// Without tick events (older service), the poll interval of the high-resolution fallback.
+constexpr LONGLONG kFallbackPoll100ns = 10000; // 1 ms
+constexpr ULONGLONG kTickRetryMs   = 1000u;
+// Consecutive torn copies retried at once before waiting for the writer's next tick.
+constexpr unsigned kMaxTornRetries = 8u;
+
+static void try_open_ticks(TickPair& t) {
+    // Caller holds t.mtx.
+    const IpcNames names = resolve_ipc_names();
+    for (int i = 0; i < 2; ++i) {
+        if (t.ev[i].load(std::memory_order_acquire)) continue;
+        const std::wstring& g = t.is_body ? names.ev_body_tick_global[i] : names.ev_video_tick_global[i];
+        const std::wstring& l = t.is_body ? names.ev_body_tick_local[i]  : names.ev_video_tick_local[i];
+        HANDLE h = OpenEventW(SYNCHRONIZE, FALSE, (t.use_global ? g : l).c_str());
+        if (h) t.ev[i].store(h, std::memory_order_release);
+    }
+    t.last_try_ms = GetTickCount64();
+}
+
+static void init_ticks(TickPair& t, bool use_global, bool is_body) {
+    std::lock_guard<std::mutex> lk(t.mtx);
+    t.use_global = use_global;
+    t.is_body    = is_body;
+    try_open_ticks(t);
+}
+
+// Returns the event a reader waits on, or nullptr (fallback polling). It is the tick of the next stable seq,
+// which stays reset until that seq is published: cursor + 2 normally, seen + 1 when the reader saw an odd seq
+// (a write in progress, or a seq parked odd by a service restart). Picking it from the cursor alone, with the
+// reader an odd number of frames behind and seq odd, would wait on the event of the last stable seq, which
+// stays set, and the read would spin.
+static HANDLE tick_for(TickPair& t, uint64_t cursor, uint64_t seen) {
+    const unsigned want = (seen & 1u) != 0u ? LPSCAM_TICK_INDEX(seen + 1u) : 1u - LPSCAM_TICK_INDEX(cursor);
+    HANDLE e0 = t.ev[0].load(std::memory_order_acquire);
+    HANDLE e1 = t.ev[1].load(std::memory_order_acquire);
+    if (!e0 || !e1) {
+        std::lock_guard<std::mutex> lk(t.mtx);
+        if (GetTickCount64() - t.last_try_ms >= kTickRetryMs) try_open_ticks(t);
+        e0 = t.ev[0].load(std::memory_order_acquire);
+        e1 = t.ev[1].load(std::memory_order_acquire);
+        if (!e0 || !e1) return nullptr;
+    }
+    return want ? e1 : e0;
+}
+
+// Blocks until the channel may have published a frame past `cursor` (`seen`: the seq last observed), the
+// handle is closed, or wait_ms.
+static void wait_for_tick(TickPair& t, HANDLE cancel_ev, uint64_t cursor, uint64_t seen, DWORD wait_ms) {
+    if (wait_ms == 0u) return;
+    HANDLE tick = tick_for(t, cursor, seen);
+    if (tick) {
+        HANDLE hs[2] = { tick, cancel_ev };
+        WaitForMultipleObjects(cancel_ev ? 2u : 1u, hs, FALSE, (std::min)(wait_ms, kMaxTickWaitMs));
+        return;
+    }
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!timer) timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    if (!timer) {
+        Sleep(1);
+        return;
+    }
+    LARGE_INTEGER due{};
+    due.QuadPart = -(std::min)(kFallbackPoll100ns, static_cast<LONGLONG>(wait_ms) * 10000);
+    if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+        HANDLE hs[2] = { timer, cancel_ev };
+        WaitForMultipleObjects(cancel_ev ? 2u : 1u, hs, FALSE, wait_ms);
+    } else {
+        Sleep(1);
+    }
+    CloseHandle(timer);
+}
+
+enum class Attempt { Done, NoNew, Torn };
+
+struct AttemptResult {
+    Attempt      kind   = Attempt::NoNew;
+    LPSCamStatus status = LPSCAM_ERR_NO_FRAME;
+    uint64_t     cursor = 0; // the reader's cursor after this attempt (what to wait past)
+    uint64_t     seen   = 0; // the last seq this attempt observed (odd: a write in progress)
+};
+
+// Shared timeout loop of every LPSCam_Read*: try_once() runs under the channel lock, the wait runs outside.
+template <typename TryOnce>
+static LPSCamStatus read_loop(LPSCamClientOpaque* c, TickPair& ticks, uint32_t timeout_ms, TryOnce&& try_once) {
+    const uint64_t deadline_us = monotonic_us() + static_cast<uint64_t>(timeout_ms) * 1000u;
+    unsigned torn = 0;
+    while (!c->closing.load(std::memory_order_acquire)) {
+        AttemptResult r;
+        try {
+            r = try_once();
+        } catch (const std::bad_alloc&) {
+            return LPSCAM_ERR_INTERNAL;
+        }
+        if (r.kind == Attempt::Done) return r.status;
+        if (r.kind == Attempt::Torn && ++torn <= kMaxTornRetries) {
+            YieldProcessor();
+            continue;
+        }
+        torn = 0;
+        if (timeout_ms == 0u) return LPSCAM_ERR_NO_FRAME;
+        const uint64_t now_us = monotonic_us();
+        if (now_us >= deadline_us) return LPSCAM_ERR_NO_FRAME;
+        const uint64_t rem_ms = (deadline_us - now_us + 999u) / 1000u;
+        wait_for_tick(ticks, c->h_cancel_ev, r.cursor, r.seen, static_cast<DWORD>((std::min)(rem_ms, static_cast<uint64_t>(INFINITE - 1u))));
+    }
+    return LPSCAM_ERR_NO_FRAME;
+}
+
+static inline uint64_t load_seq(const uint64_t* p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+
+static inline bool seq_unchanged(const uint64_t* p, uint64_t seq1) {
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE) == seq1;
+}
+
+// ----------------------------------------------------------------------------------------------------------
+// Shared memory
+// ----------------------------------------------------------------------------------------------------------
+
 static bool open_video_shm(LPSCamClientOpaque* c, bool prefer_global, const IpcNames& names) {
-    auto try_open = [&](const std::wstring& map_name, const std::wstring& ev_name) -> bool {
+    auto try_open = [&](const std::wstring& map_name, const std::wstring& ev_name, bool global) -> bool {
         HANDLE hm = OpenFileMappingW(FILE_MAP_READ, FALSE, map_name.c_str());
         if (!hm) return false;
         const uint8_t* view = reinterpret_cast<const uint8_t*>(
@@ -262,23 +442,24 @@ static bool open_video_shm(LPSCamClientOpaque* c, bool prefer_global, const IpcN
         c->shm_base = view;
         c->hdr      = hdr;
         c->h_ev     = OpenEventW(SYNCHRONIZE, FALSE, ev_name.c_str());
+        init_ticks(c->video_ticks, global, false);
         return true;
     };
 
-    if (prefer_global && try_open(names.shm_video_global, names.ev_video_global)) return true;
-    if (try_open(names.shm_video_local, names.ev_video_local)) return true;
-    if (!prefer_global && try_open(names.shm_video_global, names.ev_video_global)) return true;
+    if (prefer_global && try_open(names.shm_video_global, names.ev_video_global, true)) return true;
+    if (try_open(names.shm_video_local, names.ev_video_local, false)) return true;
+    if (!prefer_global && try_open(names.shm_video_global, names.ev_video_global, true)) return true;
     return false;
 }
 
 static bool ensure_body_shm_open(LPSCamClientOpaque* c) {
-    if (c->body_hdr) return true;
+    if (c->body_ready.load(std::memory_order_acquire)) return true;
     std::lock_guard<std::mutex> lk(c->body_open_mtx);
-    if (c->body_hdr) return true;
+    if (c->body_ready.load(std::memory_order_acquire)) return true;
     if (c->closing.load(std::memory_order_acquire)) return false;
 
     IpcNames names = resolve_ipc_names();
-    auto try_open = [&](const std::wstring& map_name, const std::wstring& ev_name) -> bool {
+    auto try_open = [&](const std::wstring& map_name, const std::wstring& ev_name, bool global) -> bool {
         HANDLE hm = OpenFileMappingW(FILE_MAP_READ, FALSE, map_name.c_str());
         if (!hm) return false;
         const uint8_t* view = reinterpret_cast<const uint8_t*>(
@@ -298,76 +479,127 @@ static bool ensure_body_shm_open(LPSCamClientOpaque* c) {
         c->body_base  = view;
         c->body_hdr   = hdr;
         c->h_body_ev  = OpenEventW(SYNCHRONIZE, FALSE, ev_name.c_str());
+        init_ticks(c->body_ticks, global, true);
+        c->body_ready.store(true, std::memory_order_release);
         return true;
     };
 
-    if (c->shm_uses_global && try_open(names.shm_body_global, names.ev_body_global)) return true;
-    if (try_open(names.shm_body_local, names.ev_body_local)) return true;
-    if (!c->shm_uses_global && try_open(names.shm_body_global, names.ev_body_global)) return true;
+    if (c->shm_uses_global && try_open(names.shm_body_global, names.ev_body_global, true)) return true;
+    if (try_open(names.shm_body_local, names.ev_body_local, false)) return true;
+    if (!c->shm_uses_global && try_open(names.shm_body_global, names.ev_body_global, true)) return true;
     return false;
 }
 
-static LPSCamStatus read_seqlock_yuy2_internal(
+// ----------------------------------------------------------------------------------------------------------
+// Video reads
+// ----------------------------------------------------------------------------------------------------------
+
+// Delivery step of a video read, called under video_mtx with a validated frame in the scratch planes.
+// Returns LPSCAM_OK, or an error that leaves the frame unconsumed and the caller's buffers untouched.
+using VideoDeliver = LPSCamStatus (*)(LPSCamClientOpaque* c, const LPSCamVideoHeader& snap, uint64_t seq, void* ctx);
+
+static LPSCamStatus read_video(
     LPSCamClientOpaque* c,
-    uint8_t* left_dst,
-    uint32_t left_cap,
-    uint8_t* right_dst,
-    uint32_t right_cap,
-    LPSCamFrameMeta* out_meta,
-    uint32_t timeout_ms
+    bool want_left,
+    bool want_right,
+    uint32_t timeout_ms,
+    VideoDeliver deliver,
+    void* ctx
 ) {
     if (!c || !c->hdr) return LPSCAM_ERR_INVALID_ARG;
+    return read_loop(c, c->video_ticks, timeout_ms, [&]() -> AttemptResult {
+        std::lock_guard<std::mutex> lk(c->video_mtx);
+        AttemptResult r;
+        r.cursor = c->last_seq;
+        const uint64_t seq1 = load_seq(&c->hdr->seq);
+        r.seen = seq1;
+        if (seq1 == 0u || (seq1 & 1u) != 0u || seq1 == c->last_seq) return r;
 
-    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    while (!c->closing.load(std::memory_order_acquire)) {
-        uint64_t seq1 = __atomic_load_n(&c->hdr->seq, __ATOMIC_ACQUIRE);
-
-        if (seq1 != 0u && (seq1 & 1u) == 0u && seq1 != c->last_seq) {
-            LPSCamVideoHeader snap = *c->hdr;
-            const uint32_t w = snap.width;
-            const uint32_t h = snap.height;
-            if (w == 0u || h == 0u || w > LPSCAM_MAX_WIDTH || h > LPSCAM_MAX_HEIGHT) {
-                return LPSCAM_ERR_INTERNAL;
-            }
-            const uint32_t plane_bytes = w * h * 2u;
-            if ((left_dst && left_cap < plane_bytes) || (right_dst && right_cap < plane_bytes)) {
-                return LPSCAM_ERR_INVALID_ARG;
-            }
-
-            if (left_dst) {
-                std::memcpy(left_dst, c->shm_base + snap.left_offset, plane_bytes);
-            }
-            if (right_dst) {
-                std::memcpy(right_dst, c->shm_base + snap.right_offset, plane_bytes);
-            }
-
-            __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            uint64_t seq2 = __atomic_load_n(&c->hdr->seq, __ATOMIC_ACQUIRE);
-            if (seq1 == seq2) {
-                c->last_seq = seq2;
-                if (out_meta && out_meta->struct_size >= sizeof(LPSCamFrameMeta)) {
-                    out_meta->width        = w;
-                    out_meta->height       = h;
-                    out_meta->stride_bytes = w * 2u;
-                    out_meta->fps          = snap.fps;
-                    out_meta->uvc_pts      = snap.uvc_pts;
-                    out_meta->flags        = snap.flags;
-                    out_meta->seq          = seq2;
-                    out_meta->timestamp_us = snap.timestamp_us;
-                }
-                return LPSCAM_OK;
-            }
-            continue;
+        const LPSCamVideoHeader snap = *c->hdr;
+        if (!seq_unchanged(&c->hdr->seq, seq1)) { r.kind = Attempt::Torn; r.seen = load_seq(&c->hdr->seq); return r; }
+        const uint32_t w = snap.width;
+        const uint32_t h = snap.height;
+        const size_t plane_bytes = static_cast<size_t>(w) * h * 2u;
+        if (w == 0u || h == 0u || w > LPSCAM_MAX_WIDTH || h > LPSCAM_MAX_HEIGHT ||
+            snap.left_offset < LPSCAM_VIDEO_HEADER_SIZE || snap.right_offset < LPSCAM_VIDEO_HEADER_SIZE ||
+            snap.left_offset + plane_bytes > LPSCAM_VIDEO_SHM_BYTES ||
+            snap.right_offset + plane_bytes > LPSCAM_VIDEO_SHM_BYTES) {
+            r.kind = Attempt::Done;
+            r.status = LPSCAM_ERR_INTERNAL;
+            return r;
         }
+        if (want_left && c->scratch_left.size() < LPSCAM_MAX_EYE_YUY2_BYTES) c->scratch_left.resize(LPSCAM_MAX_EYE_YUY2_BYTES);
+        if (want_right && c->scratch_right.size() < LPSCAM_MAX_EYE_YUY2_BYTES) c->scratch_right.resize(LPSCAM_MAX_EYE_YUY2_BYTES);
+        if (want_left)  std::memcpy(c->scratch_left.data(),  c->shm_base + snap.left_offset,  plane_bytes);
+        if (want_right) std::memcpy(c->scratch_right.data(), c->shm_base + snap.right_offset, plane_bytes);
+        if (!seq_unchanged(&c->hdr->seq, seq1)) { r.kind = Attempt::Torn; r.seen = load_seq(&c->hdr->seq); return r; }
 
-        const ULONGLONG now = GetTickCount64();
-        if (timeout_ms == 0u || now >= deadline) {
-            return LPSCAM_ERR_NO_FRAME;
+        r.kind = Attempt::Done;
+        r.status = deliver(c, snap, seq1, ctx);
+        if (r.status == LPSCAM_OK) c->last_seq = seq1;
+        return r;
+    });
+}
+
+static void fill_frame_meta(LPSCamFrameMeta* out_meta, const LPSCamVideoHeader& snap, uint64_t seq,
+                            uint32_t width, uint32_t stride) {
+    if (!out_meta || out_meta->struct_size < sizeof(LPSCamFrameMeta)) return;
+    out_meta->width        = width;
+    out_meta->height       = snap.height;
+    out_meta->stride_bytes = stride;
+    out_meta->fps          = snap.fps;
+    out_meta->uvc_pts      = snap.uvc_pts;
+    out_meta->flags        = snap.flags;
+    out_meta->seq          = seq;
+    out_meta->timestamp_us = snap.timestamp_us;
+}
+
+// ----------------------------------------------------------------------------------------------------------
+// Body reads
+// ----------------------------------------------------------------------------------------------------------
+
+enum class BodyPayload { Slots, Mask };
+
+// Body-channel attempt shared by LPSCam_ReadBodyFrame / ReadSilhouetteMask / ReadKinectBodies. `cursor` is
+// the API's own cursor; deliver(snap, seq) runs under body_mtx with the payload validated in staging.
+template <typename Deliver>
+static LPSCamStatus read_body_channel(
+    LPSCamClientOpaque* c,
+    uint64_t LPSCamClientOpaque::* cursor,
+    BodyPayload payload,
+    uint32_t timeout_ms,
+    Deliver&& deliver
+) {
+    return read_loop(c, c->body_ticks, timeout_ms, [&]() -> AttemptResult {
+        std::lock_guard<std::mutex> lk(c->body_mtx);
+        AttemptResult r;
+        r.cursor = c->*cursor;
+        const uint64_t seq1 = load_seq(&c->body_hdr->seq);
+        r.seen = seq1;
+        if (seq1 == 0u || (seq1 & 1u) != 0u || seq1 == c->*cursor) return r;
+
+        const LPSCamBodyHeader snap = *c->body_hdr;
+        if (snap.provider_id == LPSCAM_PROVIDER_NONE) {
+            // Idle state published by the service: consume this seq and wait for the next one.
+            if (!seq_unchanged(&c->body_hdr->seq, seq1)) { r.kind = Attempt::Torn; r.seen = load_seq(&c->body_hdr->seq); return r; }
+            c->*cursor = seq1;
+            r.cursor = seq1;
+            return r;
         }
-        const DWORD rem = static_cast<DWORD>((std::min)(static_cast<ULONGLONG>(2u), deadline - now));
-        Sleep(rem > 0u ? rem : 1u);
-    }
-    return LPSCAM_ERR_NO_FRAME;
+        if (payload == BodyPayload::Slots) {
+            std::memcpy(c->staging_slots, c->body_base + LPSCAM_BODY_SLOTS_OFFSET, LPSCAM_BODY_SLOTS_BYTES);
+        } else {
+            if (c->staging_mask.size() < LPSCAM_MASK_BYTES) c->staging_mask.resize(LPSCAM_MASK_BYTES);
+            std::memcpy(c->staging_mask.data(), c->body_base + LPSCAM_BODY_MASK_OFFSET, LPSCAM_MASK_BYTES);
+        }
+        if (!seq_unchanged(&c->body_hdr->seq, seq1)) { r.kind = Attempt::Torn; r.seen = load_seq(&c->body_hdr->seq); return r; }
+
+        deliver(snap, seq1);
+        c->*cursor = seq1;
+        r.kind = Attempt::Done;
+        r.status = LPSCAM_OK;
+        return r;
+    });
 }
 
 } // namespace
@@ -501,8 +733,19 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadStereoYuy2(
     std::shared_ptr<LPSCamClientOpaque> ref = lookup_handle(handle);
     if (!ref) return LPSCAM_ERR_INVALID_ARG;
     if (ref->closing.load(std::memory_order_acquire)) return LPSCAM_ERR_NO_FRAME;
-    LPSCamClientOpaque* const c = ref.get();
-    return read_seqlock_yuy2_internal(c, left_yuy2, left_bytes, right_yuy2, right_bytes, out_meta, timeout_ms);
+
+    struct Ctx { uint8_t* l; uint32_t lb; uint8_t* r; uint32_t rb; LPSCamFrameMeta* meta; } ctx{
+        left_yuy2, left_bytes, right_yuy2, right_bytes, out_meta };
+    return read_video(ref.get(), left_yuy2 != nullptr, right_yuy2 != nullptr, timeout_ms,
+        [](LPSCamClientOpaque* c, const LPSCamVideoHeader& snap, uint64_t seq, void* p) -> LPSCamStatus {
+            auto* x = static_cast<Ctx*>(p);
+            const uint32_t plane_bytes = snap.width * snap.height * 2u;
+            if ((x->l && x->lb < plane_bytes) || (x->r && x->rb < plane_bytes)) return LPSCAM_ERR_INVALID_ARG;
+            if (x->l) std::memcpy(x->l, c->scratch_left.data(), plane_bytes);
+            if (x->r) std::memcpy(x->r, c->scratch_right.data(), plane_bytes);
+            fill_frame_meta(x->meta, snap, seq, snap.width, snap.width * 2u);
+            return LPSCAM_OK;
+        }, &ctx);
 }
 
 LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadColorBgr(
@@ -517,52 +760,32 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadColorBgr(
     std::shared_ptr<LPSCamClientOpaque> ref = lookup_handle(handle);
     if (!ref) return LPSCAM_ERR_INVALID_ARG;
     if (ref->closing.load(std::memory_order_acquire)) return LPSCAM_ERR_NO_FRAME;
-    LPSCamClientOpaque* const c = ref.get();
 
     const bool want_left  = (eye == LPSCAM_EYE_LEFT || eye == LPSCAM_EYE_BOTH_SBS);
     const bool want_right = (eye == LPSCAM_EYE_RIGHT || eye == LPSCAM_EYE_BOTH_SBS);
     if (!want_left && !want_right) return LPSCAM_ERR_INVALID_ARG;
 
-    if (want_left && c->scratch_left.size() < LPSCAM_MAX_EYE_YUY2_BYTES) {
-        c->scratch_left.resize(LPSCAM_MAX_EYE_YUY2_BYTES);
-    }
-    if (want_right && c->scratch_right.size() < LPSCAM_MAX_EYE_YUY2_BYTES) {
-        c->scratch_right.resize(LPSCAM_MAX_EYE_YUY2_BYTES);
-    }
-
-    LPSCamFrameMeta meta{};
-    meta.struct_size = sizeof(meta);
-    LPSCamStatus rc = read_seqlock_yuy2_internal(
-        c,
-        want_left  ? c->scratch_left.data()  : nullptr,
-        want_left  ? static_cast<uint32_t>(c->scratch_left.size())  : 0u,
-        want_right ? c->scratch_right.data() : nullptr,
-        want_right ? static_cast<uint32_t>(c->scratch_right.size()) : 0u,
-        &meta,
-        timeout_ms
-    );
-    if (rc != LPSCAM_OK) return rc;
-
-    const uint32_t out_w      = (eye == LPSCAM_EYE_BOTH_SBS) ? (meta.width * 2u) : meta.width;
-    const uint32_t out_stride = out_w * 3u;
-    const uint32_t need_bytes = out_stride * meta.height;
-    if (dst_bytes < need_bytes) return LPSCAM_ERR_INVALID_ARG;
-
-    if (eye == LPSCAM_EYE_RIGHT) {
-        yuy2_to_bgr24_plane(c->scratch_right.data(), dst_bgr, meta.width, meta.height, out_stride);
-    } else if (eye == LPSCAM_EYE_LEFT) {
-        yuy2_to_bgr24_plane(c->scratch_left.data(), dst_bgr, meta.width, meta.height, out_stride);
-    } else {
-        yuy2_to_bgr24_plane(c->scratch_left.data(),  dst_bgr,                     meta.width, meta.height, out_stride);
-        yuy2_to_bgr24_plane(c->scratch_right.data(), dst_bgr + (meta.width * 3u), meta.width, meta.height, out_stride);
-    }
-
-    if (out_meta && out_meta->struct_size >= sizeof(LPSCamFrameMeta)) {
-        *out_meta = meta;
-        out_meta->width        = out_w;
-        out_meta->stride_bytes = out_stride;
-    }
-    return LPSCAM_OK;
+    struct Ctx { LPSCamEye eye; uint8_t* dst; uint32_t dst_bytes; LPSCamFrameMeta* meta; } ctx{
+        eye, dst_bgr, dst_bytes, out_meta };
+    return read_video(ref.get(), want_left, want_right, timeout_ms,
+        [](LPSCamClientOpaque* c, const LPSCamVideoHeader& snap, uint64_t seq, void* p) -> LPSCamStatus {
+            auto* x = static_cast<Ctx*>(p);
+            const uint32_t w = snap.width;
+            const uint32_t h = snap.height;
+            const uint32_t out_w      = (x->eye == LPSCAM_EYE_BOTH_SBS) ? (w * 2u) : w;
+            const uint32_t out_stride = out_w * 3u;
+            if (x->dst_bytes < out_stride * h) return LPSCAM_ERR_INVALID_ARG; // frame stays unconsumed
+            if (x->eye == LPSCAM_EYE_RIGHT) {
+                yuy2_to_bgr24_plane(c->scratch_right.data(), x->dst, w, h, out_stride);
+            } else if (x->eye == LPSCAM_EYE_LEFT) {
+                yuy2_to_bgr24_plane(c->scratch_left.data(), x->dst, w, h, out_stride);
+            } else {
+                yuy2_to_bgr24_plane(c->scratch_left.data(),  x->dst,          w, h, out_stride);
+                yuy2_to_bgr24_plane(c->scratch_right.data(), x->dst + w * 3u, w, h, out_stride);
+            }
+            fill_frame_meta(x->meta, snap, seq, out_w, out_stride);
+            return LPSCAM_OK;
+        }, &ctx);
 }
 
 LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_SetLed(LPSCamHandle handle, uint32_t enabled) {
@@ -664,47 +887,18 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadBodyFrame(
     LPSCamClientOpaque* const c = ref.get();
     if (!ensure_body_shm_open(c)) return LPSCAM_ERR_NO_FRAME;
 
-    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    while (!c->closing.load(std::memory_order_acquire)) {
-        uint64_t seq1 = __atomic_load_n(&c->body_hdr->seq, __ATOMIC_ACQUIRE);
-
-        if (seq1 != 0u && (seq1 & 1u) == 0u && seq1 != c->last_body_seq) {
-            LPSCamBodyHeader snap = *c->body_hdr;
-            if (snap.provider_id == LPSCAM_PROVIDER_NONE) {
-                // Idle state published by the service: consume this seq and fall through to
-                // the timeout / sleep path instead of returning immediately (no busy-spin).
-                c->last_body_seq = seq1;
-            } else {
-                const uint32_t sz = out_body->struct_size;
-                out_body->struct_size         = sz;
-                out_body->flags               = snap.flags;
-                out_body->seq                 = seq1;
-                out_body->timestamp_us        = snap.timestamp_us;
-                out_body->source_video_seq    = snap.source_video_seq;
-                out_body->tracked_mask        = snap.tracked_mask;
-                out_body->active_body_clients = snap.active_body_clients;
-                out_body->provider_id         = snap.provider_id;
-                out_body->inference_ms        = snap.inference_ms;
-                std::memcpy(out_body->bodies, c->body_base + LPSCAM_BODY_SLOTS_OFFSET, LPSCAM_BODY_SLOTS_BYTES);
-
-                __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                uint64_t seq2 = __atomic_load_n(&c->body_hdr->seq, __ATOMIC_ACQUIRE);
-                if (seq1 == seq2) {
-                    c->last_body_seq = seq2;
-                    return LPSCAM_OK;
-                }
-                continue;
-            }
-        }
-
-        const ULONGLONG now = GetTickCount64();
-        if (timeout_ms == 0u || now >= deadline) {
-            return LPSCAM_ERR_NO_FRAME;
-        }
-        const DWORD rem = static_cast<DWORD>((std::min)(static_cast<ULONGLONG>(2u), deadline - now));
-        Sleep(rem > 0u ? rem : 1u);
-    }
-    return LPSCAM_ERR_NO_FRAME;
+    return read_body_channel(c, &LPSCamClientOpaque::last_body_seq, BodyPayload::Slots, timeout_ms,
+        [&](const LPSCamBodyHeader& snap, uint64_t seq) {
+            out_body->flags               = snap.flags;
+            out_body->seq                 = seq;
+            out_body->timestamp_us        = snap.timestamp_us;
+            out_body->source_video_seq    = snap.source_video_seq;
+            out_body->tracked_mask        = snap.tracked_mask;
+            out_body->active_body_clients = snap.active_body_clients;
+            out_body->provider_id         = snap.provider_id;
+            out_body->inference_ms        = snap.inference_ms;
+            std::memcpy(out_body->bodies, c->staging_slots, LPSCAM_BODY_SLOTS_BYTES);
+        });
 }
 
 LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadSilhouetteMask(
@@ -723,47 +917,61 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadSilhouetteMask(
     LPSCamClientOpaque* const c = ref.get();
     if (!ensure_body_shm_open(c)) return LPSCAM_ERR_NO_FRAME;
 
-    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-    while (!c->closing.load(std::memory_order_acquire)) {
-        uint64_t seq1 = __atomic_load_n(&c->body_hdr->seq, __ATOMIC_ACQUIRE);
-
-        if (seq1 != 0u && (seq1 & 1u) == 0u && seq1 != c->last_mask_seq) {
-            LPSCamBodyHeader snap = *c->body_hdr;
-            if (snap.provider_id == LPSCAM_PROVIDER_NONE) {
-                // Idle state published by the service: consume this seq and fall through to
-                // the timeout / sleep path instead of returning immediately (no busy-spin).
-                c->last_mask_seq = seq1;
-            } else {
-                std::memcpy(dst_mask, c->body_base + LPSCAM_BODY_MASK_OFFSET, LPSCAM_MASK_BYTES);
-
-                __atomic_thread_fence(__ATOMIC_ACQUIRE);
-                uint64_t seq2 = __atomic_load_n(&c->body_hdr->seq, __ATOMIC_ACQUIRE);
-                if (seq1 == seq2) {
-                    c->last_mask_seq = seq2;
-                    if (out_meta && out_meta->struct_size >= sizeof(LPSCamMaskMeta)) {
-                        out_meta->width            = snap.mask_width;
-                        out_meta->height           = snap.mask_height;
-                        out_meta->tracked_mask     = snap.tracked_mask;
-                        out_meta->provider_id      = snap.provider_id;
-                        out_meta->flags            = snap.flags;
-                        out_meta->seq              = seq2;
-                        out_meta->timestamp_us     = snap.timestamp_us;
-                        out_meta->source_video_seq = snap.source_video_seq;
-                    }
-                    return LPSCAM_OK;
-                }
-                continue;
+    return read_body_channel(c, &LPSCamClientOpaque::last_mask_seq, BodyPayload::Mask, timeout_ms,
+        [&](const LPSCamBodyHeader& snap, uint64_t seq) {
+            std::memcpy(dst_mask, c->staging_mask.data(), LPSCAM_MASK_BYTES);
+            if (out_meta && out_meta->struct_size >= sizeof(LPSCamMaskMeta)) {
+                out_meta->width            = snap.mask_width;
+                out_meta->height           = snap.mask_height;
+                out_meta->tracked_mask     = snap.tracked_mask;
+                out_meta->provider_id      = snap.provider_id;
+                out_meta->flags            = snap.flags;
+                out_meta->seq              = seq;
+                out_meta->timestamp_us     = snap.timestamp_us;
+                out_meta->source_video_seq = snap.source_video_seq;
             }
-        }
+        });
+}
 
-        const ULONGLONG now = GetTickCount64();
-        if (timeout_ms == 0u || now >= deadline) {
-            return LPSCAM_ERR_NO_FRAME;
-        }
-        const DWORD rem = static_cast<DWORD>((std::min)(static_cast<ULONGLONG>(2u), deadline - now));
-        Sleep(rem > 0u ? rem : 1u);
+LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadKinectBodies(
+    LPSCamHandle handle,
+    LPSCamKinectFrame* out_frame,
+    uint32_t timeout_ms
+) {
+    if (!handle || !out_frame || out_frame->struct_size < sizeof(LPSCamKinectFrame)) {
+        return LPSCAM_ERR_INVALID_ARG;
     }
-    return LPSCAM_ERR_NO_FRAME;
+    std::shared_ptr<LPSCamClientOpaque> ref = lookup_handle(handle);
+    if (!ref) return LPSCAM_ERR_INVALID_ARG;
+    if (ref->closing.load(std::memory_order_acquire)) return LPSCAM_ERR_NO_FRAME;
+    LPSCamClientOpaque* const c = ref.get();
+    if (!ensure_body_shm_open(c)) return LPSCAM_ERR_NO_FRAME;
+
+    return read_body_channel(c, &LPSCamClientOpaque::last_kinect_seq, BodyPayload::Slots, timeout_ms,
+        [&](const LPSCamBodyHeader& snap, uint64_t seq) {
+            const uint32_t sz = out_frame->struct_size;
+            std::memset(out_frame, 0, sizeof(LPSCamKinectFrame));
+            out_frame->struct_size      = sz;
+            out_frame->flags            = 0u; // no floor plane estimate yet
+            out_frame->seq              = seq;
+            out_frame->timestamp_us     = snap.timestamp_us;
+            out_frame->source_video_seq = snap.source_video_seq;
+            out_frame->body_count       = LPSCAM_KINECT_BODY_COUNT;
+            out_frame->provider_id      = snap.provider_id;
+            out_frame->inference_ms     = snap.inference_ms;
+            out_frame->body_frame_flags = snap.flags;
+            uint32_t mask = 0u;
+            for (uint32_t i = 0; i < LPSCAM_KINECT_BODY_COUNT; ++i) {
+                LPSCamKinectBody& kb = out_frame->bodies[i];
+                kb.slot = i;
+                if (i >= LPSCAM_MAX_BODIES) continue;
+                const LPSCamBodySlot& s = c->staging_slots[i];
+                if (!s.tracked || (snap.tracked_mask & (1u << i)) == 0u) continue;
+                pscamera10::convert_slot_to_kinect(s, i, kb);
+                mask |= 1u << i;
+            }
+            out_frame->tracked_mask = mask;
+        });
 }
 
 } // extern "C"

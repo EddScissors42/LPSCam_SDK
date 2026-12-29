@@ -1,7 +1,7 @@
 """
 LPSCam SDK Example — Live On-Demand ONNX Runtime Body Tracking & Silhouette Preview.
 
-Connects to `LPSCamService` via `LPSCam.dll`, enables on-demand BlazePose Full
+Connects to `LPSCamService` via `PSCamera10.dll`, enables on-demand BlazePose Full
 inference (DirectML GPU or CPU), and renders the 33-landmark skeleton + 320x240
 silhouette mask on top of the live 60 FPS PlayStation 4 Camera video.
 

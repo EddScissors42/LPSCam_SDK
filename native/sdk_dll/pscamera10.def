@@ -1,4 +1,4 @@
-LIBRARY LPSCam
+LIBRARY PSCamera10
 EXPORTS
     LPSCam_GetApiVersion
     LPSCam_GetStatus
@@ -11,3 +11,4 @@ EXPORTS
     LPSCam_EnableBodyTracking
     LPSCam_ReadBodyFrame
     LPSCam_ReadSilhouetteMask
+    LPSCam_ReadKinectBodies

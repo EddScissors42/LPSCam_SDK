@@ -70,10 +70,25 @@ uint8_t*              g_body_base = nullptr;
 LPSCamBodyHeader*     g_body_hdr = nullptr;
 HANDLE                g_ev_body_ready = nullptr;
 
+// Frame tick events (two manual-reset events per channel, LPSCAM_TICK_INDEX in lpscam_ipc.h): the wait
+// objects PSCamera10.dll blocks on for a NEW frame. The older *Ready events are kept unchanged.
+HANDLE                g_ev_video_tick[2] = { nullptr, nullptr };
+HANDLE                g_ev_body_tick[2]  = { nullptr, nullptr };
+
+// Called after the closing seq store of the stable seq `stable_seq` (see lpscam_ipc.h for the protocol).
+static void signal_frame_ticks(HANDLE* ticks, uint64_t stable_seq) {
+    const unsigned b = LPSCAM_TICK_INDEX(stable_seq);
+    if (ticks[1u - b]) {
+        SetEvent(ticks[1u - b]);   // wake readers that are behind (also covers a skipped seq after a restart)
+        ResetEvent(ticks[1u - b]); // readers of stable_seq wait on this one
+    }
+    if (ticks[b]) SetEvent(ticks[b]);
+}
+
 std::mutex            g_state_mtx;
 uint32_t              g_active_clients = 0;
 uint32_t              g_body_clients = 0;
-// Restart recovery ("orphan" readers): LPSCam.dll handles opened against a previous service
+// Restart recovery ("orphan" readers): client DLL handles opened against a previous service
 // instance keep their LPV1 / LPB1 mappings but lost their pipe, so they can never HELLO again.
 // g_orphan_video counts them (from the section handle count); g_orphan_body_hold keeps the body
 // worker alive for them. Both are guarded by g_state_mtx and only ever shrink after startup.
@@ -212,10 +227,11 @@ static void reset_body_shm_idle() {
 
     MemoryBarrier();
     InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_body_hdr->seq), static_cast<LONG64>(next_seq + 1u));
+    signal_frame_ticks(g_ev_body_tick, next_seq + 1u);
 }
 
 // Creates or reopens a named section and reports whether it already existed. A section survives
-// a service crash/restart for as long as any LPSCam.dll handle still holds it (the DLL keeps its
+// a service crash/restart for as long as any client DLL handle still holds it (the DLL keeps its
 // mapping handle open until LPSCam_Close), so reopening the SAME name lets those readers resume.
 static HANDLE create_or_open_section(LPSECURITY_ATTRIBUTES sa, uint32_t bytes, const std::wstring& name, bool& existed) {
     SetLastError(ERROR_SUCCESS);
@@ -252,6 +268,10 @@ static bool init_shared_memory() {
             g_h_body_map = create_or_open_section(sa_shm.get(), LPSCAM_BODY_SHM_BYTES, g_names.shm_body_global,
                                                   body_existed);
             g_ev_body_ready = CreateEventW(sa_ev.get(), TRUE, FALSE, g_names.ev_body_global.c_str());
+            for (int i = 0; i < 2; ++i) {
+                g_ev_video_tick[i] = CreateEventW(sa_ev.get(), TRUE, FALSE, g_names.ev_video_tick_global[i].c_str());
+                g_ev_body_tick[i]  = CreateEventW(sa_ev.get(), TRUE, FALSE, g_names.ev_body_tick_global[i].c_str());
+            }
         }
     }
     if (!g_h_map) {
@@ -261,9 +281,18 @@ static bool init_shared_memory() {
         g_ev_video_ready = CreateEventW(nullptr, TRUE, FALSE, g_names.ev_video_local.c_str());
         g_h_body_map = create_or_open_section(nullptr, LPSCAM_BODY_SHM_BYTES, g_names.shm_body_local, body_existed);
         g_ev_body_ready = CreateEventW(nullptr, TRUE, FALSE, g_names.ev_body_local.c_str());
+        for (int i = 0; i < 2; ++i) {
+            g_ev_video_tick[i] = CreateEventW(nullptr, TRUE, FALSE, g_names.ev_video_tick_local[i].c_str());
+            g_ev_body_tick[i]  = CreateEventW(nullptr, TRUE, FALSE, g_names.ev_body_tick_local[i].c_str());
+        }
     }
     if (!g_ev_video_ready || !g_h_body_map || !g_ev_body_ready) {
         return false;
+    }
+    if (!g_ev_video_tick[0] || !g_ev_video_tick[1] || !g_ev_body_tick[0] || !g_ev_body_tick[1]) {
+        // Not fatal: PSCamera10.dll falls back to a 1 ms high-resolution poll without the tick events.
+        service_log("[WARN] frame tick events unavailable (err=%lu); readers fall back to polling",
+                    static_cast<unsigned long>(GetLastError()));
     }
 
     g_shm_base = reinterpret_cast<uint8_t*>(
@@ -353,6 +382,11 @@ static void cleanup_shared_memory() {
     if (g_shm_base)       { UnmapViewOfFile(g_shm_base);  g_shm_base = nullptr; g_hdr = nullptr; }
     if (g_ev_video_ready) { CloseHandle(g_ev_video_ready); g_ev_video_ready = nullptr; }
     if (g_h_map)          { CloseHandle(g_h_map);         g_h_map = nullptr; }
+
+    for (int i = 0; i < 2; ++i) {
+        if (g_ev_video_tick[i]) { CloseHandle(g_ev_video_tick[i]); g_ev_video_tick[i] = nullptr; }
+        if (g_ev_body_tick[i])  { CloseHandle(g_ev_body_tick[i]);  g_ev_body_tick[i] = nullptr; }
+    }
 }
 
 // ============================================================================
@@ -418,6 +452,7 @@ static void run_synthetic_capture_loop() {
         MemoryBarrier();
         InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_hdr->seq), static_cast<LONG64>(next_seq + 1u));
         SetEvent(g_ev_video_ready);
+        signal_frame_ticks(g_ev_video_tick, next_seq + 1u);
 
         ++frame_idx;
         DWORD sleep_ms = fps > 0 ? static_cast<DWORD>((std::max)(8u, 1000u / (std::min)(fps, 60u))) : 16u;
@@ -492,6 +527,7 @@ static void publish_bodies_to_shm(
     MemoryBarrier();
     InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_body_hdr->seq), static_cast<LONG64>(next_seq + 1u));
     SetEvent(g_ev_body_ready);
+    signal_frame_ticks(g_ev_body_tick, next_seq + 1u);
 }
 
 static void fill_synthetic_body(uint32_t tick, LPSCamBodySlot& slot, uint8_t* mask_320x240) {
@@ -1196,6 +1232,7 @@ static void publish_ov580_frame_to_shm(const uint8_t* raw_buf, const IspGeometry
     MemoryBarrier();
     InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_hdr->seq), static_cast<LONG64>(next_seq + 1u));
     SetEvent(g_ev_video_ready);
+    signal_frame_ticks(g_ev_video_tick, next_seq + 1u);
 }
 
 static void run_real_ov580_capture_loop() {
@@ -1430,8 +1467,8 @@ static void release_body_client() {
 // Restart Recovery: readers left by a previous service instance ("orphans")
 // ============================================================================
 /*
- * LPSCam.dll (frozen, API v2) opens the pipe and the sections once in LPSCam_Open and never
- * reconnects. When the service crashes or is restarted, such a handle keeps its mapped views
+ * The client DLL (PSCamera10.dll, and the older LPSCam.dll API v2) opens the pipe and the sections once
+ * in LPSCam_Open and never reconnects. When the service crashes or is restarted, such a handle keeps its mapped views
  * (its mapping handle keeps the section alive) but its pipe is broken, so it can never send
  * HELLO / ENABLE_BODY again. The new instance reopens the same section names (see
  * init_shared_memory) and, when the old header says clients were attached and other handles to
@@ -1441,7 +1478,7 @@ static void release_body_client() {
  * LPSCam_Open (counted, not mapped yet) or LPSCam_Close (unmapped, not yet released) reads low
  * for a moment and must not end the hold.
  * The body hold is released on its own, before the video count reaches 0, once the body section
- * has no handle left beyond the service's and the pipe body clients' (same debounce). LPSCam.dll
+ * has no handle left beyond the service's and the pipe body clients' (same debounce). The DLL
  * maps LPB1 in LPSCam_EnableBodyTracking(1) / the first body read and keeps it until LPSCam_Close,
  * so the estimate can only read high (a client that turned body tracking off still maps it),
  * which keeps the hold longer, never shorter.

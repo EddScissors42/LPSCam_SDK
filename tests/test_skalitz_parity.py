@@ -762,8 +762,9 @@ class TestSkalitzCppParity(unittest.TestCase):
 
     # ------------------------------------------------------------------------------- published confidence hold
     # No Python counterpart (the reference publishes the raw value), so these are invariant tests. The game maps
-    # confidence to a Kinect TrackingState (Tracked at >= 0.3 natively, >= 0.5 in the kit example) and zeroes a
-    # joint's energy when it drops out of Tracked, so a short dip must stay above 0.5.
+    # confidence to a Kinect TrackingState (Tracked at >= 0.3 natively and in PSCamera10.dll's
+    # LPSCam_ReadKinectBodies) and zeroes a joint's energy when it drops out of Tracked, so a short dip must stay
+    # well above that (these tests keep it above 0.5).
 
     def _hold(self, frames):
         """frames: (dt, x, y, raw) tuples -> published LEFT_WRIST confidence per frame."""

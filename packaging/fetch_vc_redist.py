@@ -5,7 +5,7 @@ Fetches and SHA-256 verifies the official Microsoft Visual C++ v14 x64 Redistrib
 
 Why: `onnxruntime.dll` (ONNX Runtime 1.24.4, linked with MSVC 14.44) imports MSVCP140.dll,
 MSVCP140_1.dll, VCRUNTIME140.dll and VCRUNTIME140_1.dll from the system. Our own binaries
-(LPSCamService.exe, LPSCamMonitor.exe, LPSCam.dll) only import the in-box UCRT
+(LPSCamService.exe, LPSCamMonitor.exe, PSCamera10.dll) only import the in-box UCRT
 (api-ms-win-crt-*), and the PyInstaller Viewer carries its own app-local copies, so the
 redistributable is needed only for body tracking.
 

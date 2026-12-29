@@ -104,8 +104,8 @@ def stage_sdk_tree(stage_dir: Path, native_dir: Path | None = None) -> None:
     shutil.copy2(ROOT_DIR / "native" / "include" / "lpscam.h", inc_dir / "lpscam.h")
 
     lib_dir.mkdir(parents=True, exist_ok=True)
-    if native_dir is not None and (native_dir / "LPSCam.lib").is_file():
-        shutil.copy2(native_dir / "LPSCam.lib", lib_dir / "LPSCam.lib")
+    if native_dir is not None and (native_dir / "PSCamera10.lib").is_file():
+        shutil.copy2(native_dir / "PSCamera10.lib", lib_dir / "PSCamera10.lib")
 
     shutil.copytree(ROOT_DIR / "examples", ex_dir, ignore=ignore)
     print(f"[OK] Staged Developer SDK at {stage_dir}")
@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         vc_redist_mod.fetch_vc_redist(vc_redist_dir)
 
     if not args.skip_native:
-        print("[STEP] Compiling native C++20 runtime (LPSCamMonitor, LPSCamService, LPSCam.dll)...")
+        print("[STEP] Compiling native C++20 runtime (LPSCamMonitor, LPSCamService, PSCamera10.dll)...")
         build_native = _load_script_fn(ROOT_DIR / "native" / "build_native.py", "build_all")
         build_native(native_dir)
 

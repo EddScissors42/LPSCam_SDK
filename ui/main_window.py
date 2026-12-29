@@ -891,7 +891,7 @@ class LPSCamSDKWindow(QMainWindow):
                 stack.stop_animation()
             except Exception:
                 pass
-        # Cancels any in-flight overlapped pipe I/O in LPSCam.dll (<1ms) before closing
+        # Cancels any in-flight overlapped pipe I/O in PSCamera10.dll (<1ms) before closing
         self.stop_preview(closing=True)
         self._body_cmd_queue.put(None)
         for th in (self._body_worker, self._preview_worker):

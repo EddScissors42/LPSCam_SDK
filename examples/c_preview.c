@@ -1,8 +1,8 @@
 /*
- * LPSCam SDK — Minimal C Example using LPSCam.dll (zero Kinect emulation)
+ * LPSCam SDK — Minimal C Example using PSCamera10.dll (its own sensor DLL, no Kinect emulation)
  *
  * Compile with zig / clang / MSVC against %LPSCAM_SDK_DIR%\SDK\include\lpscam.h
- * and %LPSCAM_SDK_DIR%\SDK\lib\LPSCam.lib (or load System32\LPSCam.dll dynamically).
+ * and %LPSCAM_SDK_DIR%\SDK\lib\PSCamera10.lib (or load System32\PSCamera10.dll dynamically).
  */
 #include <stdio.h>
 #include <stdlib.h>

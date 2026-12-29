@@ -1,7 +1,7 @@
 r"""
 Restart / reconnect recovery of the native runtime (synthetic mode only, isolated IPC namespace):
 
-- A reader that opened LPSCam.dll against a service that then dies keeps its mapped LPV1 / LPB1
+- A reader that opened PSCamera10.dll against a service that then dies keeps its mapped LPV1 / LPB1
   views. A new LPSCamService in the same namespace reopens the same sections and resumes capture
   (and body tracking) for it, without a new LPSCam_Open; seq stays monotonic.
 - A seqlock left odd by a writer that died mid-write is repaired by the new writer's first publish.
@@ -160,7 +160,7 @@ class TestRestartRecovery(unittest.TestCase):
         ns = f"rr_{secrets.token_hex(4)}"
         env = dict(os.environ)
         env["LPSCAM_IPC_NAMESPACE"] = ns
-        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "LPSCam.dll")
+        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "PSCamera10.dll")
 
         svc1 = self._spawn_service(env)
         svc2 = None
@@ -250,7 +250,7 @@ class TestRestartRecovery(unittest.TestCase):
         ns = f"ri_{secrets.token_hex(4)}"
         env = dict(os.environ)
         env["LPSCAM_IPC_NAMESPACE"] = ns
-        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "LPSCam.dll")
+        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "PSCamera10.dll")
         from lpscam_sdk import LPSCamServiceBackend
 
         svc1 = self._spawn_service(env)
@@ -285,7 +285,7 @@ class TestRestartRecovery(unittest.TestCase):
         ns = f"rb_{secrets.token_hex(4)}"
         env = dict(os.environ)
         env["LPSCAM_IPC_NAMESPACE"] = ns
-        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "LPSCam.dll")
+        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "PSCamera10.dll")
         body_name = f"Local\\LPSCamBody_{ns}"
         svc1 = self._spawn_service(env)
         svc2 = None

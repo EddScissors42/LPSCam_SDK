@@ -5,8 +5,9 @@ Unified Native Runtime Compiler & PE Verifier for LPSCam SDK (via `ziglang`).
 Compiles 64-bit Windows C++20 zero-dependency binaries:
   - LPSCamMonitor.exe  (Windows Service SCM supervisor + PnP auto-firmware)
   - LPSCamService.exe  (Multi-client OV580 8-URB WinUSB frame broker)
-  - LPSCam.dll         (Public C API client library, installed to Runtime/ & System32/)
-  - LPSCam.lib         (Import library for C/C++ developers)
+  - PSCamera10.dll     (Public LPSCam C API client library, installed to Runtime/ & System32/;
+                        a sensor DLL that sits alongside Kinect10.dll / Kinect20.dll, it does not replace them)
+  - PSCamera10.lib     (Import library for C/C++ developers)
 
 Usage:
   py native/build_native.py                 # Build into build/native/
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -24,6 +26,9 @@ import tempfile
 
 NATIVE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = NATIVE_DIR.parent
+
+DLL_NAME = "PSCamera10.dll"
+LIB_NAME = "PSCamera10.lib"
 
 REQUIRED_DLL_EXPORTS = (
     "LPSCam_GetApiVersion",
@@ -37,7 +42,26 @@ REQUIRED_DLL_EXPORTS = (
     "LPSCam_EnableBodyTracking",
     "LPSCam_ReadBodyFrame",
     "LPSCam_ReadSilhouetteMask",
+    "LPSCam_ReadKinectBodies",  # API v3
 )
+
+
+def product_version() -> str:
+    """The product version from version.py (`__version__ = "X.Y.Z"`)."""
+    text = (ROOT_DIR / "version.py").read_text(encoding="utf-8")
+    m = re.search(r'^__version__\s*=\s*"(\d+)\.(\d+)\.(\d+)"', text, re.MULTILINE)
+    if not m:
+        raise ValueError("version.py: __version__ not found")
+    return ".".join(m.groups())
+
+
+def write_dll_version_rc(dest: Path) -> Path:
+    """Fills native/sdk_dll/pscamera10.rc.in with the product version into `dest` (a .rc file)."""
+    ver = product_version()
+    template = (NATIVE_DIR / "sdk_dll" / "pscamera10.rc.in").read_text(encoding="utf-8")
+    rc = template.replace("@FILEVERSION@", ",".join([*ver.split("."), "0"])).replace("@VERSION@", ver)
+    dest.write_text(rc, encoding="utf-8")
+    return dest
 
 
 def inspect_pe_exports(pe_path: Path) -> tuple[int, list[str]]:
@@ -139,27 +163,30 @@ def build_all(out_dir: Path) -> dict[str, Path]:
         "-ladvapi32",
     ])
 
-    # 3. LPSCam.dll + LPSCam.lib (import library)
-    dll_path = out_dir / "LPSCam.dll"
-    lib_path = out_dir / "LPSCam.lib"
-    _run_zig([
-        "c++",
-        "-target", "x86_64-windows-gnu",
-        "-std=c++20",
-        "-O2",
-        "-Wall",
-        "-Wextra",
-        "-shared",
-        "-static-libgcc",
-        "-static-libstdc++",
-        f"-I{NATIVE_DIR / 'include'}",
-        f"-I{NATIVE_DIR / 'common'}",
-        str(NATIVE_DIR / "sdk_dll" / "lpscam_dll.cpp"),
-        str(NATIVE_DIR / "sdk_dll" / "lpscam.def"),
-        "-o", str(dll_path),
-        f"-Wl,--out-implib,{lib_path}",
-        "-ladvapi32",
-    ])
+    # 3. PSCamera10.dll + PSCamera10.lib (import library) + version resource
+    dll_path = out_dir / DLL_NAME
+    lib_path = out_dir / LIB_NAME
+    with tempfile.TemporaryDirectory(prefix="pscamera10_rc_") as rc_tmp:
+        rc_path = write_dll_version_rc(Path(rc_tmp) / "pscamera10.rc")
+        _run_zig([
+            "c++",
+            "-target", "x86_64-windows-gnu",
+            "-std=c++20",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-shared",
+            "-static-libgcc",
+            "-static-libstdc++",
+            f"-I{NATIVE_DIR / 'include'}",
+            f"-I{NATIVE_DIR / 'common'}",
+            str(NATIVE_DIR / "sdk_dll" / "lpscam_dll.cpp"),
+            str(NATIVE_DIR / "sdk_dll" / "pscamera10.def"),
+            str(rc_path),
+            "-o", str(dll_path),
+            f"-Wl,--out-implib,{lib_path}",
+            "-ladvapi32",
+        ])
 
     # Verify PE32+ headers and exact DLL export table
     for exe in (svc_exe, mon_exe):
@@ -178,8 +205,8 @@ def build_all(out_dir: Path) -> dict[str, Path]:
         f"[OK] Built native runtime in {out_dir}:\n"
         f"     LPSCamMonitor.exe ({mon_exe.stat().st_size / 1024:.1f} KB)\n"
         f"     LPSCamService.exe ({svc_exe.stat().st_size / 1024:.1f} KB)\n"
-        f"     LPSCam.dll        ({dll_path.stat().st_size / 1024:.1f} KB, {len(exports)} exports)\n"
-        f"     LPSCam.lib        ({lib_path.stat().st_size / 1024:.1f} KB)"
+        f"     {DLL_NAME}    ({dll_path.stat().st_size / 1024:.1f} KB, {len(exports)} exports)\n"
+        f"     {LIB_NAME}    ({lib_path.stat().st_size / 1024:.1f} KB)"
     )
     return {
         "monitor": mon_exe,

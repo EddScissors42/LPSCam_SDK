@@ -295,7 +295,7 @@ class SettingsPage(QWidget):
             ("Version", VERSION_STRING),
             (
                 "Description",
-                "Live preview and body tracking viewer for the PlayStation 4 Camera, built on LPSCam.dll "
+                "Live preview and body tracking viewer for the PlayStation 4 Camera, built on PSCamera10.dll "
                 "and LPSCamService.",
             ),
             ("Components", "Camera Preview (instant live video) and Body Tracking (skeleton & silhouette)."),

@@ -1,5 +1,5 @@
 /*
- * LPSCam SDK — Internal Binary IPC Contracts (LPSCamService <-> LPSCam.dll)
+ * LPSCam SDK — Internal Binary IPC Contracts (LPSCamService <-> PSCamera10.dll)
  *
  * Defines:
  *   - Global\LPSCamVideo ('LPV1') seqlock shared memory layout
@@ -53,6 +53,32 @@ extern "C" {
 #define LPSCAM_BODY_SLOTS_BYTES  (LPSCAM_MAX_BODIES * sizeof(LPSCamBodySlot))
 #define LPSCAM_BODY_MASK_OFFSET  (LPSCAM_BODY_SLOTS_OFFSET + LPSCAM_BODY_SLOTS_BYTES)
 #define LPSCAM_BODY_SHM_BYTES    (LPSCAM_BODY_MASK_OFFSET + LPSCAM_MASK_BYTES)
+
+/* ============================================================================
+ * Frame tick events (wait objects for readers, no layout change)
+ * ============================================================================
+ * Each channel (video, body) has two named manual-reset events, <Channel>Tick0 / <Channel>Tick1
+ * (Global\LPSCamVideoTick0, Global\LPSCamBodyTick1, ... + the LPSCAM_IPC_NAMESPACE suffix), next to the
+ * older <Channel>Ready event, which stays as it was (set while a stable frame is published, so it cannot
+ * tell a reader that a NEW frame arrived).
+ *
+ * Tick index of a stable (even) seq S: LPSCAM_TICK_INDEX(S) = (S >> 1) & 1.
+ * Writer, after the closing seq store of S (b = LPSCAM_TICK_INDEX(S)):
+ *     SetEvent(tick[1 - b]); ResetEvent(tick[1 - b]);   // wakes readers that are behind
+ *     SetEvent(tick[b]);                                // stays set until S + 2 is published
+ * Reader that last consumed L, seeing no new stable seq: waits on tick[1 - LPSCAM_TICK_INDEX(L)], then
+ * re-checks seq (a wake-up is a hint, never a frame). A reader that sees an odd seq O (a write in progress, or a
+ * seq left odd by a service restart or a writer killed mid-write) waits on tick[LPSCAM_TICK_INDEX(O + 1)]
+ * instead, which stays reset until O + 1 is published: tick[1 - LPSCAM_TICK_INDEX(L)] is the event of the
+ * last stable seq when the reader is an odd number of frames behind it, and that one stays set. With consecutive publishes (S = L + 2) the reader's
+ * event is reset when L is published and set when L + 2 is. After a service restart the first stable seq
+ * can skip one value (L + 4); the pulse above wakes a reader already waiting, and a reader that enters its
+ * wait after the pulse is woken by the next frame. PSCamera10.dll also caps each wait at 50 ms and then
+ * re-checks seq, so a lost wake-up costs at most one frame (or 50 ms when no further frame comes).
+ * Without the tick events (a service older than PSCamera10.dll) the DLL polls with a 1 ms high-resolution
+ * waitable timer and retries opening them once a second.
+ */
+#define LPSCAM_TICK_INDEX(seq) ((unsigned)(((seq) >> 1) & 1u))
 
 /* ============================================================================
  * Named Pipe Control Channel ('LPC1')

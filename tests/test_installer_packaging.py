@@ -118,7 +118,7 @@ class TestInstallerPackaging(unittest.TestCase):
             "uninstall_driver.ps1",
             "LPSCamMonitor.exe",
             "LPSCamService.exe",
-            "LPSCam.dll",
+            "PSCamera10.dll",
             "onnxruntime.dll",
             "DirectML.dll",
             "pose_landmark_full.onnx",
@@ -136,6 +136,15 @@ class TestInstallerPackaging(unittest.TestCase):
         ):
             self.assertIn(required, text, f"Missing expected entry in lpscam_sdk.iss: {required}")
 
+        # The client DLL is PSCamera10.dll: the old LPSCam.dll / LPSCam.lib are only ever deleted on upgrade
+        files = text[text.index("[Files]"):text.index("[InstallDelete]")]
+        self.assertNotIn("LPSCam.dll", files)
+        self.assertIn('Source: "{#NativeDir}\\PSCamera10.dll"; DestDir: "{sys}"', files)
+        self.assertIn('Source: "{#NativeDir}\\PSCamera10.dll"; DestDir: "{app}\\Runtime"', files)
+        deletes = text[text.index("[InstallDelete]"):text.index("[Icons]")]
+        for old in ("{sys}\\LPSCam.dll", "{app}\\Runtime\\LPSCam.dll", "{app}\\SDK\\lib\\LPSCam.lib"):
+            self.assertIn(f'Type: files; Name: "{old}"', deletes)
+
         # Zero references to external games (e.g. Legacy Lab) in UI or installer files
         for folder in (ROOT_DIR / "ui", ROOT_DIR / "packaging" / "installer"):
             for path in folder.rglob("*"):
@@ -150,7 +159,12 @@ class TestInstallerPackaging(unittest.TestCase):
         builder_mod = _load_module_from_path("_test_builder", ROOT_DIR / "packaging" / "build_installer.py")
         with tempfile.TemporaryDirectory() as td:
             stage = Path(td) / "sdk_stage"
-            builder_mod.stage_sdk_tree(stage)
+            fake_native = Path(td) / "native"
+            fake_native.mkdir()
+            (fake_native / "PSCamera10.lib").write_bytes(b"!<arch>\n")
+            builder_mod.stage_sdk_tree(stage, native_dir=fake_native)
+            self.assertTrue((stage / "lib" / "PSCamera10.lib").is_file())
+            self.assertFalse((stage / "lib" / "LPSCam.lib").exists())
 
             self.assertTrue((stage / "python" / "lpscam_sdk" / "__init__.py").is_file())
             self.assertTrue((stage / "python" / "assets" / "driver" / OWN_INF_FILENAME).is_file())
@@ -294,7 +308,7 @@ class TestVcRedistPackaging(unittest.TestCase):
         # An ORT bump that needs another VC DLL (msvcp140_2, concrt140, ...) must update the installer check.
         self.assertTrue(vc_imports(ort) <= self.VC_DLLS, vc_imports(ort))
         native_dir = ROOT_DIR / "build" / "native"
-        for name in ("LPSCamService.exe", "LPSCamMonitor.exe", "LPSCam.dll"):
+        for name in ("LPSCamService.exe", "LPSCamMonitor.exe", "PSCamera10.dll"):
             if (native_dir / name).is_file():
                 self.assertEqual(vc_imports(native_dir / name), set(), f"{name} must only need the in-box UCRT")
 

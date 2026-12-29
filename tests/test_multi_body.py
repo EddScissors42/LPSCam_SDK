@@ -2,7 +2,7 @@ r"""
 Multi-body tracking in LPSCamService (native/service/multi_body_tracker.hpp), end to end and piece by piece.
 
 - The built LPSCamService.exe in synthetic mode (`--test-synthetic --test-synthetic-bodies=N`), on an ISOLATED IPC
-  namespace (LPSCAM_IPC_NAMESPACE), read through the current LPSCam.dll (API v2, unchanged ABI) with the Python
+  namespace (LPSCAM_IPC_NAMESPACE), read through PSCamera10.dll (API v2 calls, unchanged ABI) with the Python
   client: N=2 -> tracked_mask 0b11, mask values {0, 1, 2}, stable slots and body ids; N=4 path; N=1 under phase
   limit 1 (fallback) and under the shipping limit 2 (multi path); 3 people under limit 2 (at most 2 tracked, the
   detector stops at the limit); `--test-synthetic` (no tracker) unchanged; a body that leaves frees its slot.
@@ -60,7 +60,7 @@ class _SyntheticService:
         self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LPSCAM_ENERGY_")}
         self.env.update(extra_env or {})
         self.env["LPSCAM_IPC_NAMESPACE"] = self.ns
-        self.env["LPSCAM_DLL_PATH"] = str(native_dir / "LPSCam.dll")
+        self.env["LPSCAM_DLL_PATH"] = str(native_dir / "PSCamera10.dll")
         self.proc = None
         self.patch = None
         self.cam = None
