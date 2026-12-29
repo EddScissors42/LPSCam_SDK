@@ -695,7 +695,66 @@ private:
     uint64_t t0_us_ = 0u;
 };
 
-static void run_synthetic_multi_body_loop() {
+// ----------------------------------------------------------------------------------------------------------------
+// Limb energy shaping profile ("open range"): every SkalitzPipelineCpp the service runs gets it.
+// Slow limb swing (<= 0.6 m/s chain speed) is scaled x0.5 around its 0.8 s mean direction, easing smoothly to
+// x1.0 (untouched) at >= 2.0 m/s (fast_keep 0). Hypothesis to be confirmed in game: the camera inflates slow hand
+// motion ~2x and the only Just Sweat data came out compressed (light read high, strong read low); cutting only the
+// slow swing lowers the stillness / light energy floor without taking force from strong moves.
+// ----------------------------------------------------------------------------------------------------------------
+struct EnergyShapingProfile {
+    double scale = 1.0;        // slow-swing scale (1.0 = shaping off)
+    double fast_keep = 0.4;    // 0 = fast limbs untouched; 0.4 = Python FAST_KEEP
+    double z_scale = 1.0;      // extra scale of the swing's Z part
+    double deadzone_deg = 0.0; // angular step deadzone
+    bool   from_env = false;
+};
+constexpr EnergyShapingProfile kEnergyOpenRange{ 0.5, 0.0, 1.0, 0.0, false };
+
+// Reads one LPSCAM_ENERGY_* override: true + `out` when set, finite and in [lo, hi]; logs and ignores otherwise.
+static bool read_energy_env(const wchar_t* name, double lo, double hi, double& out) {
+    wchar_t buf[64] = {};
+    const DWORD n = GetEnvironmentVariableW(name, buf, 64);
+    if (n == 0) return false;
+    if (n >= 64) {
+        service_log("[LPSCamBody] energy shaping: ignoring %ls (value too long)", name);
+        return false;
+    }
+    wchar_t* end = nullptr;
+    const double v = std::wcstod(buf, &end);
+    while (end && (*end == L' ' || *end == L'\t')) ++end;
+    if (end == buf || (end && *end != L'\0') || !std::isfinite(v) || v < lo || v > hi) {
+        service_log("[LPSCamBody] energy shaping: ignoring %ls='%ls' (expected %g..%g)", name, buf, lo, hi);
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+// The active profile: kEnergyOpenRange plus valid env overrides, read once per body-tracking start and logged.
+static EnergyShapingProfile load_energy_shaping_profile() {
+    EnergyShapingProfile p = kEnergyOpenRange;
+    double v = 0.0;
+    if (read_energy_env(L"LPSCAM_ENERGY_SCALE", 0.3, 1.0, v))       { p.scale = v;        p.from_env = true; }
+    if (read_energy_env(L"LPSCAM_ENERGY_FAST_KEEP", 0.0, 1.0, v))   { p.fast_keep = v;    p.from_env = true; }
+    if (read_energy_env(L"LPSCAM_ENERGY_Z_SCALE", 0.3, 1.0, v))     { p.z_scale = v;      p.from_env = true; }
+    if (read_energy_env(L"LPSCAM_ENERGY_DEADZONE_DEG", 0.0, 12.0, v)) { p.deadzone_deg = v; p.from_env = true; }
+    service_log("[LPSCamBody] energy shaping: scale=%g fast_keep=%g z=%g deadzone=%gdeg (%s)", p.scale, p.fast_keep,
+                p.z_scale, p.deadzone_deg, p.from_env ? "env" : "default");
+    return p;
+}
+
+static constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+
+static void apply_energy_shaping(mbt::MultiBodyTracker& tracker, const EnergyShapingProfile& p) {
+    tracker.set_energy_shaping(p.scale, p.z_scale, p.deadzone_deg * kDegToRad, p.fast_keep);
+}
+
+static void apply_energy_shaping(skalitz::SkalitzPipelineCpp& pipeline, const EnergyShapingProfile& p) {
+    pipeline.set_energy_shaping(p.scale, p.z_scale, p.deadzone_deg * kDegToRad, p.fast_keep);
+}
+
+static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping) {
     std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
     SyntheticBodyBackend be(g_synthetic_bodies);
     // The synthetic path proves the N-body path end to end, so it runs with the phase limit at N unless
@@ -703,6 +762,7 @@ static void run_synthetic_multi_body_loop() {
     const int limit = g_synthetic_phase_limit > 0u ? static_cast<int>(g_synthetic_phase_limit)
                                                    : static_cast<int>(be.count());
     auto tracker = std::make_unique<mbt::MultiBodyTracker>(limit);
+    apply_energy_shaping(*tracker, shaping);
     service_log("[LPSCamBody] Synthetic multi-body tracking: %u bodies (phase limit %d).", be.count(),
                 tracker->phase_limit());
     g_body_init_state.store(1);
@@ -754,14 +814,16 @@ static bool detector_dml_requested() {
 
 static void run_body_tracking_loop() {
     std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
+    const EnergyShapingProfile shaping = load_energy_shaping_profile();
 
     if (g_synthetic_mode && !g_force_real_onnx && g_synthetic_bodies > 0u) {
-        run_synthetic_multi_body_loop();
+        run_synthetic_multi_body_loop(shaping);
         return;
     }
     if (g_synthetic_mode && !g_force_real_onnx) {
         // Legacy single-body synthetic loop (the only path that still runs a pipeline outside the tracker).
         auto skalitz_engine = std::make_unique<skalitz::SkalitzPipelineCpp>();
+        apply_energy_shaping(*skalitz_engine, shaping);
         g_body_init_state.store(1);
         uint32_t tick = 0;
         uint64_t last_vseq = 0;
@@ -800,6 +862,7 @@ static void run_body_tracking_loop() {
                         backend.provider_id() == LPSCAM_PROVIDER_DIRECTML && detector_dml_requested());
     OnnxBodyBackend be(backend, detector);
     auto tracker = std::make_unique<mbt::MultiBodyTracker>();
+    apply_energy_shaping(*tracker, shaping);
     service_log("[LPSCamBody] Body tracking: %s (phase limit %d of %u).",
                 detector.available() ? "multi-body" : "single-body (no person detector)",
                 detector.available() ? tracker->phase_limit() : 1, static_cast<unsigned>(LPSCAM_MAX_BODIES));

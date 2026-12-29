@@ -205,6 +205,21 @@ inline double adaptive_energy_scale(double speed_mps, double slow_scale) {
 }
 
 /*
+ * Same curve with an explicit fast_keep (the 2-argument form above is fast_keep 0.4, the Python FAST_KEEP):
+ * s_fast = 1 - (1 - s) * fast_keep, same smoothstep between 0.6 and 2.0 m/s. fast_keep 0 => a fast limb
+ * (>= 2.0 m/s chain speed) gets scale 1.0 (untouched) and only slow swing is cut.
+ */
+inline double adaptive_energy_scale(double speed_mps, double slow_scale, double fast_keep) {
+    constexpr double kVSlow = 0.6;
+    constexpr double kVFast = 2.0;
+    const double s = std::clamp(slow_scale, 0.0, 1.0);
+    const double keep = std::isfinite(fast_keep) ? std::clamp(fast_keep, 0.0, 1.0) : 0.4;
+    const double s_fast = 1.0 - (1.0 - s) * keep;
+    const double t = std::clamp((speed_mps - kVSlow) / (kVFast - kVSlow), 0.0, 1.0);
+    return s + (s_fast - s) * t * t * (3.0 - 2.0 * t);
+}
+
+/*
  * LimbEnergyScalerCpp: scales limb swings around their 0.8s average direction while
  * preserving exact bone lengths & torso placement.
  */
@@ -224,7 +239,8 @@ public:
         double dt_sec,
         double scale,
         double z_scale = 1.0,
-        double deadzone_rad = 0.0
+        double deadzone_rad = 0.0,
+        double fast_keep = 0.4
     ) {
         const double s_xy = (std::max)(0.0, scale);
         const double s_z_rel = (std::max)(0.0, z_scale);
@@ -297,7 +313,7 @@ public:
         }
 
         double chain_scale[4];
-        for (int c = 0; c < 4; ++c) chain_scale[c] = adaptive_energy_scale(chain_speed_[c], s_xy);
+        for (int c = 0; c < 4; ++c) chain_scale[c] = adaptive_energy_scale(chain_speed_[c], s_xy, fast_keep);
 
         for (int b = 0; b < kBoneCount; ++b) {
             if (lens[b] <= 1e-6) continue;

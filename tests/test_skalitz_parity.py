@@ -564,6 +564,95 @@ class TestSkalitzCppParity(unittest.TestCase):
                 for k in range(3):
                     self.assertAlmostEqual(cpp[t][lm_id][k], want[k], places=9, msg=f"t={t} kinect {k_id} -> lm {lm_id}")
 
+    # ---------------------------------------------------------------------------- service energy profile (open range)
+
+    def test_adaptive_scale_two_arg_matches_python_and_fast_keep_variant(self):
+        speeds = [0.0, 0.3, 0.6, 0.9, 1.3, 1.7, 2.0, 2.5, 3.0]
+        nums = [len(speeds) * 3]
+        for v in speeds:
+            nums += [v, 0.5, -1.0]                  # 2-argument form (FAST_KEEP 0.4)
+        for v in speeds:
+            nums += [v, 0.5, 0.4]                   # explicit 0.4 == the 2-argument form, bit for bit
+        for v in speeds:
+            nums += [v, 0.5, 0.0]                   # service profile: fast limbs untouched
+        out = _run_cli_feed(self.cli, "--feed-adaptive-scale", nums)["scale"]
+        n = len(speeds)
+        two_arg, keep04, keep0 = out[:n], out[n:2 * n], out[2 * n:]
+        self.assertEqual(two_arg, keep04)
+        self.assertAlmostEqual(keep0[speeds.index(0.3)], 0.5, places=12)
+        self.assertAlmostEqual(keep0[speeds.index(2.0)], 1.0, places=12)
+        self.assertAlmostEqual(keep0[speeds.index(3.0)], 1.0, places=12)
+        for a, b in zip(keep0, keep0[1:], strict=False):
+            self.assertLessEqual(a, b + 1e-15)
+        self.assertGreater(keep0[speeds.index(1.3)], 0.5)
+        self.assertLess(keep0[speeds.index(1.3)], 1.0)
+        energy_scale = _legacy_module("skalitz.kinematics.energy_scale")
+        if energy_scale is None:
+            self.skipTest("LegacyPSCam_Sensor skalitz.kinematics.energy_scale not importable")
+        for v, c in zip(speeds, two_arg, strict=True):
+            self.assertAlmostEqual(c, energy_scale.adaptive_energy_scale(v, 0.5), places=12, msg=f"speed={v}")
+
+    @staticmethod
+    def _right_arm_oscillation(mean_speed: float, seconds: float = 4.0, fps: float = 60.0, freq: float = 2.0):
+        """Right arm (12, 14, 16, 18, 20, 22) swung rigidly about the right shoulder, in the image plane.
+
+        Amplitude chosen so the shoulder -> index chain moves at `mean_speed` m/s on average (4 r A f).
+        """
+        base = _base_pose33()
+        sh = base[12]
+        r_xy = math.hypot(base[20][0] - sh[0], base[20][1] - sh[1])
+        amp = mean_speed / (4.0 * r_xy * freq)
+        frames = []
+        for t in range(int(seconds * fps)):
+            ang = amp * math.sin(2.0 * math.pi * freq * t / fps)
+            c, s = math.cos(ang), math.sin(ang)
+            pose = [list(j) for j in base]
+            for j in (14, 16, 18, 20, 22):
+                dx, dy = base[j][0] - sh[0], base[j][1] - sh[1]
+                pose[j][0] = sh[0] + c * dx - s * dy
+                pose[j][1] = sh[1] + s * dx + c * dy
+            frames.append(pose)
+        return frames, 1.0 / fps
+
+    def _open_range_swing_ratio(self, mean_speed: float) -> float:
+        seq, dt = self._right_arm_oscillation(mean_speed)
+        nums = [len(seq), 0.5, 1.0, 0.0, 0.0]       # service profile kEnergyOpenRange
+        for pose in seq:
+            nums += [dt] + _pose_numbers(pose)
+        out = _run_cli_feed(self.cli, "--feed-limb-scaler-fk", nums)["frames"]
+        self.assertEqual(len(out), len(seq))
+        for t in range(len(seq)):
+            # The scaler's bones (pinky / thumb ride with the index by translation, as in Python)
+            for a, b in ((12, 14), (14, 16), (16, 20), (11, 13), (13, 15), (24, 26), (26, 28), (28, 32)):
+                self.assertAlmostEqual(math.dist(seq[t][a][:3], seq[t][b][:3]), math.dist(out[t][a], out[t][b]),
+                                       delta=1e-6, msg=f"bone {a}-{b} t={t}")
+
+        def angle(p):
+            return math.atan2(p[20][1] - p[12][1], p[20][0] - p[12][0])
+
+        tail = range(len(seq) // 2, len(seq))       # after the speed EMA / mean direction settle
+        a_in = [angle(seq[t]) for t in tail]
+        a_out = [angle(out[t]) for t in tail]
+
+        def swing(v):
+            m = sum(v) / len(v)
+            return math.sqrt(sum((x - m) ** 2 for x in v) / len(v))
+
+        return swing(a_out) / swing(a_in)
+
+    def test_tracker_energy_shaping_reaches_every_pipeline(self):
+        cpp = _run_cli(self.cli, "--test-tracker-energy-shaping")
+        self.assertTrue(cpp["default_identity"])           # tracker default: parity runs unchanged
+        self.assertTrue(cpp["all_shaped_after_reset"])     # the service profile survives tracker / pipeline resets
+
+    def test_open_range_profile_halves_slow_swing_keeps_fast(self):
+        slow = self._open_range_swing_ratio(0.4)
+        self.assertGreater(slow, 0.45)
+        self.assertLess(slow, 0.58)
+        fast = self._open_range_swing_ratio(3.0)
+        self.assertGreaterEqual(fast, 0.97)
+        self.assertLessEqual(fast, 1.03)
+
     # ------------------------------------------------------------------------------------------------ F11: noise
 
     def test_estimator_noise_statistic_matches_python(self):

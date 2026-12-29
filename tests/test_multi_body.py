@@ -53,11 +53,12 @@ def _run_feed(exe: Path, flag: str, numbers) -> dict:
 class _SyntheticService:
     """Starts LPSCamService.exe with a private IPC namespace and opens one body-tracking client."""
 
-    def __init__(self, native_dir: Path, args: list[str]):
+    def __init__(self, native_dir: Path, args: list[str], extra_env: dict[str, str] | None = None):
         self.native_dir = native_dir
         self.args = args
         self.ns = f"mb_{secrets.token_hex(4)}"
-        self.env = dict(os.environ)
+        self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith("LPSCAM_ENERGY_")}
+        self.env.update(extra_env or {})
         self.env["LPSCAM_IPC_NAMESPACE"] = self.ns
         self.env["LPSCAM_DLL_PATH"] = str(native_dir / "LPSCam.dll")
         self.proc = None
@@ -255,6 +256,22 @@ class TestSyntheticMultiBodyService(unittest.TestCase):
         m = next(m for _, m in reversed(steady) if m is not None)
         self.assertEqual(set(int(v) for v in set(m.ravel().tolist())), {0, 1})
         self.assertGreater(int((m == 1).sum()), 1000)
+
+    def test_energy_shaping_default_profile_logged(self):
+        """Every service pipeline gets the open-range profile (x0.5 slow -> x1.0 fast) unless env overrides it."""
+        with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=2"]) as svc:
+            self._steady(svc.frames(3.0, until=lambda bf: bf["tracked_mask"] == 0b11), 0b11, n_min=1)
+        lines = [ln for ln in svc.stderr.splitlines() if "energy shaping:" in ln]
+        self.assertEqual(len(lines), 1, svc.stderr)
+        self.assertIn("[LPSCamBody] energy shaping: scale=0.5 fast_keep=0 z=1 deadzone=0deg (default)", lines[0])
+
+    def test_energy_shaping_env_override_logged(self):
+        env = {"LPSCAM_ENERGY_SCALE": "1.0", "LPSCAM_ENERGY_Z_SCALE": "7", "LPSCAM_ENERGY_DEADZONE_DEG": "abc"}
+        with _SyntheticService(self.native_dir, ["--test-synthetic"], extra_env=env) as svc:
+            self._steady(svc.frames(3.0, until=lambda bf: bf["tracked_mask"] == 0b1), 0b1, n_min=1)
+        self.assertIn("[LPSCamBody] energy shaping: scale=1 fast_keep=0 z=1 deadzone=0deg (env)", svc.stderr)
+        self.assertIn("ignoring LPSCAM_ENERGY_Z_SCALE='7'", svc.stderr)
+        self.assertIn("ignoring LPSCAM_ENERGY_DEADZONE_DEG='abc'", svc.stderr)
 
     def test_body_leaving_frees_and_zeroes_its_slot(self):
         with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=2", "--test-synthetic-drop-after=1.5"]) as svc:

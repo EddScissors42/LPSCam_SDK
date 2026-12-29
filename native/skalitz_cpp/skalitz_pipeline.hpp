@@ -9,7 +9,7 @@
  *   3. LimbDepthFusionCpp: gated per-joint stereo bias on elbows/wrists/hands (network Z stays the measurement)
  *   4. HandAnchorFilterCpp: hand extrapolation / length guards (index, pinky, thumb)
  *   5. UnifiedSkeletonEstimatorCpp: 3-model IMM Kalman + torso-carried hidden limbs + hidden-arm limits + 2D smoother
- *   6. LimbEnergyScalerCpp (identity at energy_scale 1.0) + ArticulationEnergyMeterCpp (8 articulations)
+ *   6. LimbEnergyScalerCpp (identity at energy_scale 1.0, the pipeline default; LPSCamService sets x0.5 slow -> x1.0 fast) + ArticulationEnergyMeterCpp (8 articulations)
  *   7. InertialCoastingFilterCpp: Velocity-damped dropout bridging + YUY2 torso ID signature
  *   8. SilhouetteMaskRefinerCpp: 3x3 morph close/open + anatomical fallback + temporal hysteresis
  *
@@ -68,12 +68,21 @@ public:
     double stereo_vertical_offset_px() const { return stereo_.vertical_offset_px(); }
     void set_stereo_vertical_offset_px(double v) { stereo_.set_vertical_offset_px(v); }
 
-    /* Energy shaping (Python energy_scale / energy_z_scale / energy_deadzone_rad). 1, 1, 0 = untouched. */
-    void set_energy_shaping(double scale, double z_scale = 1.0, double deadzone_rad = 0.0) {
+    /*
+     * Energy shaping (Python energy_scale / energy_z_scale / energy_deadzone_rad, plus the adaptive curve's
+     * fast_keep: 0.4 = Python FAST_KEEP, 0 = fast limbs untouched). 1, 1, 0 = untouched (the pipeline default).
+     * Kept across reset(): the owner sets it once.
+     */
+    void set_energy_shaping(double scale, double z_scale = 1.0, double deadzone_rad = 0.0, double fast_keep = 0.4) {
         energy_scale_ = std::isfinite(scale) ? std::clamp(scale, 0.0, 1.0) : 1.0;
         energy_z_scale_ = std::isfinite(z_scale) ? std::clamp(z_scale, 0.0, 1.0) : 1.0;
         energy_deadzone_rad_ = std::isfinite(deadzone_rad) ? (std::max)(0.0, deadzone_rad) : 0.0;
+        energy_fast_keep_ = std::isfinite(fast_keep) ? std::clamp(fast_keep, 0.0, 1.0) : 0.4;
     }
+    double energy_scale() const { return energy_scale_; }
+    double energy_z_scale() const { return energy_z_scale_; }
+    double energy_deadzone_rad() const { return energy_deadzone_rad_; }
+    double energy_fast_keep() const { return energy_fast_keep_; }
     void set_root_sway_enabled(bool on) { root_sway_enabled_ = on; if (!on) root_sway_.reset(); }
     void set_identity_lock_enabled(bool on) { identity_enabled_ = on; if (!on) identity_.reset(); }
 
@@ -177,7 +186,8 @@ public:
         world = estimator_.apply_3d(world, dt, has_depth_sigma ? &depth_sigma : nullptr);
 
         // 6. Energy shaping (identity at 1.0) + 8-Articulation Just Sweat / Camera Scoring Energy Meter
-        limb_scaler_.apply_blazepose_33(world, dt, energy_scale_, energy_z_scale_, energy_deadzone_rad_);
+        limb_scaler_.apply_blazepose_33(world, dt, energy_scale_, energy_z_scale_, energy_deadzone_rad_,
+                                        energy_fast_keep_);
         const auto energy = energy_meter_.update_blazepose_33(world, dt);
         slot.energy_raw  = static_cast<float>(energy.mean_rad_s);
         slot.energy_norm = static_cast<float>(std::clamp(energy.energy_factor, 0.0, 1.0));
@@ -305,6 +315,7 @@ private:
     double energy_scale_ = 1.0;
     double energy_z_scale_ = 1.0;
     double energy_deadzone_rad_ = 0.0;
+    double energy_fast_keep_ = 0.4;
 
     bool   has_smooth_root_ = false;
     Vec3   smooth_root_{ 0.0, 0.0, 2.0 };

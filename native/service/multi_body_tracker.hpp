@@ -645,9 +645,23 @@ public:
         : phase_limit_(std::clamp(phase_limit, 1, kMaxBodies)) {
         for (auto& t : tracks_) {
             t.pipeline = std::make_unique<skalitz::SkalitzPipelineCpp>();
+            apply_energy_shaping(t);
             t.mask.assign(LPSCAM_MASK_BYTES, 0u);
         }
         reset();
+    }
+
+    /*
+     * Limb energy shaping for every slot's pipeline (SkalitzPipelineCpp::set_energy_shaping). The tracker
+     * default is identity (1, 1, 0): parity runs and other users are unchanged; LPSCamService sets its profile.
+     * Stored here and applied to every pipeline the tracker owns, and kept across reset() / slot release.
+     */
+    void set_energy_shaping(double scale, double z_scale, double deadzone_rad, double fast_keep) {
+        energy_scale_ = scale;
+        energy_z_scale_ = z_scale;
+        energy_deadzone_rad_ = deadzone_rad;
+        energy_fast_keep_ = fast_keep;
+        for (auto& t : tracks_) apply_energy_shaping(t);
     }
 
     int phase_limit() const { return phase_limit_; }
@@ -713,6 +727,10 @@ private:
     using Clock = std::chrono::steady_clock;
     static double ms_since(Clock::time_point t0) {
         return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    }
+
+    void apply_energy_shaping(Track& t) {
+        if (t.pipeline) t.pipeline->set_energy_shaping(energy_scale_, energy_z_scale_, energy_deadzone_rad_, energy_fast_keep_);
     }
 
     void free_track(Track& t) {
@@ -1154,6 +1172,11 @@ private:
     bool     fallback_ = false;
     bool     fallback_init_ = false;
     uint32_t last_released_ = 0u;
+    // Limb energy shaping applied to every pipeline (identity by default; see set_energy_shaping)
+    double   energy_scale_ = 1.0;
+    double   energy_z_scale_ = 1.0;
+    double   energy_deadzone_rad_ = 0.0;
+    double   energy_fast_keep_ = 0.4;
 };
 
 } // namespace mbt

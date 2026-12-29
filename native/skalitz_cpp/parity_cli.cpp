@@ -521,20 +521,37 @@ static int energy() {
     return 0;
 }
 
-// Input: n scale z_scale deadzone, then per frame: dt, 33 x (x y z conf)
-static int limb_scaler() {
+// Input: n, then per sample: speed slow_scale fast_keep (fast_keep < 0 => the 2-argument Python-parity form)
+static int adaptive_scale() {
+    Reader r{ read_numbers() };
+    const int n = r.next_int();
+    std::printf("{\"scale\":[");
+    for (int i = 0; i < n; ++i) {
+        const double speed = r.next();
+        const double slow = r.next();
+        const double keep = r.next();
+        const double v = keep < 0.0 ? adaptive_energy_scale(speed, slow) : adaptive_energy_scale(speed, slow, keep);
+        std::printf(i ? ",%.17g" : "%.17g", v);
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
+// Input: n scale z_scale deadzone, then per frame: dt, 33 x (x y z conf). `with_fast_keep`: fast_keep after deadzone.
+static int limb_scaler(bool with_fast_keep = false) {
     Reader r{ read_numbers() };
     const int n = r.next_int();
     const double scale = r.next();
     const double z_scale = r.next();
     const double dz = r.next();
+    const double fast_keep = with_fast_keep ? r.next() : 0.4;
     LimbEnergyScalerCpp sc;
     std::printf("{\"frames\":[");
     for (int t = 0; t < n; ++t) {
         const double dt = r.next();
         std::array<Joint3D, lm::COUNT> j{};
         read_pose33(r, j);
-        sc.apply_blazepose_33(j, dt, scale, z_scale, dz);
+        sc.apply_blazepose_33(j, dt, scale, z_scale, dz, fast_keep);
         std::printf(t ? ",[" : "[");
         for (int k = 0; k < lm::COUNT; ++k) {
             if (k) std::printf(",");
@@ -1388,6 +1405,30 @@ static int run_derived_joints() {
     return 0;
 }
 
+// MultiBodyTracker energy shaping: identity by default, applied to every slot's pipeline, kept across reset().
+static int run_tracker_energy_shaping() {
+    namespace mbt = lpscam::mbt;
+    mbt::MultiBodyTracker tr(4);
+    bool default_identity = true;
+    for (int s = 0; s < mbt::kMaxBodies; ++s) {
+        const auto& p = *tr.track(s).pipeline;
+        default_identity = default_identity && p.energy_scale() == 1.0 && p.energy_z_scale() == 1.0 &&
+                           p.energy_deadzone_rad() == 0.0 && p.energy_fast_keep() == 0.4;
+    }
+    tr.set_energy_shaping(0.5, 1.0, 0.0, 0.0);
+    tr.reset();
+    bool all_shaped = true;
+    for (int s = 0; s < mbt::kMaxBodies; ++s) {
+        auto& p = *tr.track(s).pipeline;
+        p.reset();
+        all_shaped = all_shaped && p.energy_scale() == 0.5 && p.energy_z_scale() == 1.0 &&
+                     p.energy_deadzone_rad() == 0.0 && p.energy_fast_keep() == 0.0;
+    }
+    std::printf("{\"default_identity\":%s,\"all_shaped_after_reset\":%s}\n", default_identity ? "true" : "false",
+                all_shaped ? "true" : "false");
+    return 0;
+}
+
 /* F4: a clearly seen hyper-flexed arm is left alone; the same arm hidden is opened to ~150 deg. */
 static int run_arm_limit_visibility() {
     LPSCamBodySlot base{};
@@ -1438,8 +1479,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
             "Usage: skalitz_parity_cli --test-hand-anchor|--test-energy|--test-stereo|--test-stereo-swapped|"
             "--test-imm|--test-coasting|--test-pipeline-stereo-arm|--test-identity-texture|--test-turn-carry|"
-            "--test-nan|--test-2d-smoother|--test-derived|--test-arm-limit-visibility|"
-            "--feed-limb-fusion|--feed-energy|--feed-limb-scaler|--feed-noise|--feed-arm-limit|"
+            "--test-nan|--test-2d-smoother|--test-derived|--test-arm-limit-visibility|--test-tracker-energy-shaping|"
+            "--feed-limb-fusion|--feed-energy|--feed-limb-scaler|--feed-limb-scaler-fk|--feed-adaptive-scale|"
+            "--feed-noise|--feed-arm-limit|"
             "--feed-torso-frame|--feed-identity|--test-ssd-anchors|--feed-detector-decode|"
             "--feed-plausibility|--feed-dup-release|--feed-mask-compose|--feed-assign|--feed-fallback|--feed-solo-detector\n");
         return 1;
@@ -1461,6 +1503,9 @@ int main(int argc, char** argv) {
     if (mode == "--feed-limb-fusion")  return feed::limb_fusion();
     if (mode == "--feed-energy")       return feed::energy();
     if (mode == "--feed-limb-scaler")  return feed::limb_scaler();
+    if (mode == "--feed-limb-scaler-fk") return feed::limb_scaler(true);
+    if (mode == "--feed-adaptive-scale") return feed::adaptive_scale();
+    if (mode == "--test-tracker-energy-shaping") return run_tracker_energy_shaping();
     if (mode == "--feed-noise")        return feed::noise();
     if (mode == "--feed-arm-limit")    return feed::arm_limit();
     if (mode == "--feed-torso-frame")  return feed::torso_frame();
