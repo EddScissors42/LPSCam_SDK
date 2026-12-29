@@ -3,7 +3,7 @@
 ; Direct all-in-one setup (English only, no component selection page):
 ;   - PlayStation 4 Camera WinUSB Driver & OV580 Firmware
 ;   - LPSCamMonitor Windows Service + LPSCamService + System32\LPSCam.dll
-;   - LPSCam Camera Viewer (fast-launch Qt 6 live 60 FPS preview app)
+;   - LPSCam Preview (fast-launch Qt 6 live 60 FPS preview app)
 ;   - Developer SDK (C lpscam.h / LPSCam.lib, Python lpscam_sdk & examples)
 ; ============================================================================
 
@@ -73,7 +73,7 @@ MinVersion=10.0
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a Desktop shortcut for LPSCam Camera Viewer"; GroupDescription: "Additional Shortcuts:"; Flags: unchecked
+Name: "desktopicon"; Description: "Create a Desktop shortcut for LPSCam Preview"; GroupDescription: "Additional Shortcuts:"; Flags: unchecked
 
 [Files]
 ; Core Driver & Firmware Scripts
@@ -95,17 +95,22 @@ Source: "{#OnnxRuntimeDir}\models\pose_landmark_full.onnx"; DestDir: "{app}\Runt
 Source: "{#OnnxRuntimeDir}\models\pose_detection.onnx"; DestDir: "{app}\Runtime\models"; Flags: ignoreversion
 Source: "NOTICE_models.txt"; DestDir: "{app}\Runtime\models"; DestName: "NOTICE.txt"; Flags: ignoreversion
 
-; LPSCam Camera Viewer (--onedir fast-launch build)
+; LPSCam Preview (--onedir fast-launch build)
 Source: "{#ViewerDistDir}\*"; DestDir: "{app}\Viewer"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; Developer SDK (C headers/lib + Python lpscam_sdk + Examples)
 Source: "{#SdkStageDir}\*"; DestDir: "{app}\SDK"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[InstallDelete]
+; Shortcuts from the old "LPSCam Camera Viewer" name
+Type: files; Name: "{group}\LPSCam Camera Viewer.lnk"
+Type: files; Name: "{autodesktop}\LPSCam Camera Viewer.lnk"
+
 [Icons]
-Name: "{group}\LPSCam Camera Viewer"; Filename: "{app}\Viewer\{#MyViewerExe}"; WorkingDir: "{app}\Viewer"
+Name: "{group}\LPSCam Preview"; Filename: "{app}\Viewer\{#MyViewerExe}"; WorkingDir: "{app}\Viewer"
 Name: "{group}\LPSCam SDK Folder"; Filename: "{app}\SDK"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\LPSCam Camera Viewer"; Filename: "{app}\Viewer\{#MyViewerExe}"; WorkingDir: "{app}\Viewer"; Tasks: desktopicon
+Name: "{autodesktop}\LPSCam Preview"; Filename: "{app}\Viewer\{#MyViewerExe}"; WorkingDir: "{app}\Viewer"; Tasks: desktopicon
 
 [Registry]
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: string; ValueName: "LPSCAM_SDK_DIR"; ValueData: "{app}"; Flags: preservestringtype uninsdeletevalue
@@ -117,8 +122,8 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile
 ; 2. Register and start LPSCamMonitor Windows Service (supervises LPSCamService when camera is connected)
 Filename: "{app}\Runtime\LPSCamMonitor.exe"; Parameters: "--install-service"; StatusMsg: "Starting LPSCam background monitor service..."; Flags: runhidden waituntilterminated
 
-; 3. Optional post-install launch of LPSCam Camera Viewer directly on live Camera Preview (non-elevated user token)
-Filename: "{app}\Viewer\{#MyViewerExe}"; Parameters: "--preview"; Description: "Open LPSCam Camera Preview now"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; 3. Optional post-install launch of LPSCam Preview directly on live Camera Preview (non-elevated user token)
+Filename: "{app}\Viewer\{#MyViewerExe}"; Parameters: "--preview"; Description: "Open LPSCam Preview now"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 var

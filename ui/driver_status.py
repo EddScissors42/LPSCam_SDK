@@ -1,5 +1,5 @@
 """
-Read-only PlayStation 4 Camera driver status texts for LPSCam Camera Viewer.
+Read-only PlayStation 4 Camera driver status texts for LPSCam Preview.
 Pure helper (no Qt): maps the hardware probe and driver info dicts to the titles, pills and
 row texts shown in Settings > General. Driver install, repair and removal are handled only by
 LPSCam SDK Setup (the installer), never from the app.

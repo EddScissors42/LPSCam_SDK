@@ -1,5 +1,5 @@
 """
-Main PlayStation-Themed Qt 6 Window for LPSCam Camera Viewer (LPSCam SDK).
+Main PlayStation-Themed Qt 6 Window for LPSCam Preview (LPSCam SDK).
 Features:
 - Tab 0: Camera Preview (instant 60 FPS video, 0% AI/ONNX)
 - Tab 1: Body Tracking (on-demand ONNX Runtime skeleton & silhouette via LPSCamService)
@@ -68,7 +68,7 @@ _PAGE_INDEX = {
 
 
 class LPSCamSDKWindow(QMainWindow):
-    """Primary window for LPSCam Camera Viewer (Camera Preview + Body Tracking components)."""
+    """Primary window for LPSCam Preview (Camera Preview + Body Tracking components)."""
 
     status_ready_signal = Signal(dict, dict)
     # (generation, ok, error, backend): the backend object is handed to the UI thread, which owns self._backend

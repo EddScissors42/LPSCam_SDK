@@ -1,5 +1,5 @@
 """
-Offscreen Qt 6 smoke & behavioral tests for LPSCam Camera Viewer UI:
+Offscreen Qt 6 smoke & behavioral tests for LPSCam Preview UI:
 - "Components" sidebar with 2 tabs: Camera Preview (default, index 0) and Body Tracking (index 1)
 - Brand subtitle "for PlayStation©Camera" and no Dark Mode toggle in sidebar
 - Instant auto-starting PreviewPage (0% AI/ONNX) and dedicated on-demand BodyPage
@@ -276,7 +276,7 @@ class TestLPSCamSDKUI(unittest.TestCase):
                 pop.btn_tab_about.click()
                 self.assertTrue(_pump_events_until(lambda: pop.tab_stack.currentIndex() == 1))
                 self.assertEqual(pop.active_tab, "about")
-                self.assertEqual(pop.about_header.lbl_title.text(), "LPSCam Camera Viewer")
+                self.assertEqual(pop.about_header.lbl_title.text(), "LPSCam Preview")
                 self.assertIn(VERSION_STRING, pop.about_header.lbl_subtitle.text())
 
                 # Back button slides back to the shell on the same component page

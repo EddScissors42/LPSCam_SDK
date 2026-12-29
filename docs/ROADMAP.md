@@ -30,7 +30,7 @@ O **LPSCam SDK** é uma plataforma nativa e independente para a **PlayStation 4 
 - **`LPSCam.dll` + `lpscam.h`:**
   - Instalada em `C:\Program Files\LPSCam SDK\Runtime\LPSCam.dll` e em `C:\Windows\System32\LPSCam.dll` para carregamento imediato via `LoadLibraryW(L"LPSCam.dll")`.
   - API C estável (`LPSCAM_API_VERSION = 1` no Marco 1; `2` desde o Marco 2) consumida pelo Python SDK (`lpscam_sdk`), `LPSCamViewer`, exemplos C/C++ e jogos integrados.
-- **`LPSCamViewer` (LPSCam Camera Viewer):** dois componentes na barra lateral, **Camera Preview** e **Body Tracking**, e uma página **Settings** em tela cheia (botão "..." ao lado da versão; "<" ou Esc volta) com as abas **General** (status do driver/firmware somente leitura) e **About**. O Viewer não instala, repara nem remove o driver: isso é feito apenas pelo assistente **LPSCam SDK Setup** (rodar o Setup de novo repara; o desinstalador pergunta se também remove o driver).
+- **`LPSCamViewer` (LPSCam Preview):** dois componentes na barra lateral, **Camera Preview** e **Body Tracking**, e uma página **Settings** em tela cheia (botão "..." ao lado da versão; "<" ou Esc volta) com as abas **General** (status do driver/firmware somente leitura) e **About**. O Viewer não instala, repara nem remove o driver: isso é feito apenas pelo assistente **LPSCam SDK Setup** (rodar o Setup de novo repara; o desinstalador pergunta se também remove o driver).
 
 ### Marco 2 — Contrato `LPSCamBody` (`LPB1`) + ONNX Runtime Dinâmico
 - Carregamento dinâmico de `onnxruntime.dll` **apenas quando um cliente ativa body tracking** (`LPSCam_EnableBodyTracking`), evitando consumo de memória/GPU quando apenas vídeo estiver em uso.

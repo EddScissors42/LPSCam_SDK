@@ -1,5 +1,5 @@
 """
-Dedicated On-Demand ONNX Runtime Body Tracking Page for LPSCam Camera Viewer (Qt 6).
+Dedicated On-Demand ONNX Runtime Body Tracking Page for LPSCam Preview (Qt 6).
 Automatically activates `LPSCam_EnableBodyTracking(True)` when entered and disables it
 immediately when leaving the tab so AI/GPU/CPU AI usage is 0% outside this page.
 

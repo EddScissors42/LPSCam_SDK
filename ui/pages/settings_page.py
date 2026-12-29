@@ -1,5 +1,5 @@
 """
-Full-Window Settings View for LPSCam Camera Viewer (Qt 6).
+Full-Window Settings View for LPSCam Preview (Qt 6).
 Lives at index 1 of the main window's root stack, so it covers the whole window (sidebar
 included), like the Settings page of Legacy PSCam Sensor. Top tab navigation:
   - General: read-only PlayStation 4 Camera driver status (camera state, driver package,
@@ -29,7 +29,7 @@ from ui.theme import PALETTE
 from ui.widgets import CardSectionHeader, SettingRow, SlidingStackedWidget, StatusPill
 from version import VERSION_STRING
 
-VIEWER_NAME = "LPSCam Camera Viewer"
+VIEWER_NAME = "LPSCam Preview"
 
 
 class SettingsPage(QWidget):

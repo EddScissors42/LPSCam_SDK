@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-PyInstaller --onedir specification for LPSCam Camera Viewer (`LPSCamViewer.exe`).
+PyInstaller --onedir specification for LPSCam Preview (`LPSCamViewer.exe`).
 Packaged into `C:\\Program Files\\LPSCam SDK\\Viewer\\` by the Inno Setup installer
 for instant (<1s) startup without %TEMP% re-extraction.
 """
@@ -44,7 +44,7 @@ pe_version_info = VSVersionInfo(
                     "040904B0",
                     [
                         StringStruct("CompanyName", "LegacyPSCam"),
-                        StringStruct("FileDescription", "LPSCam Camera Viewer"),
+                        StringStruct("FileDescription", "LPSCam Preview"),
                         StringStruct("FileVersion", f"{__version__}.0"),
                         StringStruct("InternalName", "LPSCamViewer"),
                         StringStruct("LegalCopyright", "MIT License — LegacyPSCam Contributors"),

@@ -1,8 +1,8 @@
 # LPSCam SDK
 
-Standalone Windows runtime for the **PlayStation 4 Camera (CUH-ZEY1 / CUH-ZEY2 — OV580 + Dual OV9713)**: WinUSB driver and OV580 firmware setup, a native multi-client service (`LPSCamMonitor` + `LPSCamService`), the `LPSCam.dll` C API, a 60 FPS stereo Python SDK (`lpscam_sdk`), and the **LPSCam Camera Viewer** (`LPSCamViewer.exe`).
+Standalone Windows runtime for the **PlayStation 4 Camera (CUH-ZEY1 / CUH-ZEY2 — OV580 + Dual OV9713)**: WinUSB driver and OV580 firmware setup, a native multi-client service (`LPSCamMonitor` + `LPSCamService`), the `LPSCam.dll` C API, a 60 FPS stereo Python SDK (`lpscam_sdk`), and the **LPSCam Preview** (`LPSCamViewer.exe`).
 
-## LPSCam Camera Viewer
+## LPSCam Preview
 
 The sidebar lists two **Components**:
 

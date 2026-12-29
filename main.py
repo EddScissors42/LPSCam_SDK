@@ -1,6 +1,6 @@
 """
 LPSCam SDK — Entry Point & CLI Utility.
-Launches LPSCam Camera Viewer directly on the instant Camera Preview tab by default.
+Launches LPSCam Preview directly on the instant Camera Preview tab by default.
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from version import WINDOW_TITLE  # noqa: E402
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="lpscam-viewer",
-        description="LPSCam SDK — PlayStation 4 Camera Viewer & Driver Utility",
+        description="LPSCam SDK — LPSCam Preview & Driver Utility",
     )
     p.add_argument("--version", action="store_true", help="Print version and exit")
     p.add_argument("--preview", action="store_true", help="Open directly on Camera Preview (default)")
