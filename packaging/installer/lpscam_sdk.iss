@@ -124,6 +124,26 @@ Filename: "{app}\Viewer\{#MyViewerExe}"; Parameters: "--preview"; Description: "
 var
   ShouldRemoveDriverOnUninstall: Boolean;
 
+{ The finish page shows no sidebar art: hide the bitmap and let the text use the full page width. }
+procedure CurPageChanged(CurPageID: Integer);
+var
+  Margin: Integer;
+begin
+  if CurPageID = wpFinished then
+  begin
+    WizardForm.WizardBitmapImage2.Visible := False;
+    Margin := ScaleX(24);
+    WizardForm.FinishedHeadingLabel.Left := Margin;
+    WizardForm.FinishedHeadingLabel.Width := WizardForm.FinishedPage.ClientWidth - 2 * Margin;
+    WizardForm.FinishedLabel.Left := Margin;
+    WizardForm.FinishedLabel.Width := WizardForm.FinishedPage.ClientWidth - 2 * Margin;
+    WizardForm.RunList.Left := Margin;
+    WizardForm.RunList.Width := WizardForm.FinishedPage.ClientWidth - 2 * Margin;
+    WizardForm.YesRadio.Left := Margin;
+    WizardForm.NoRadio.Left := Margin;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   MonitorExe: String;

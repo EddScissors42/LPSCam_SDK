@@ -43,7 +43,13 @@ def _load_font(filename: str, size_px: int) -> ImageFont.FreeTypeFont | ImageFon
 def _load_white_camera_icon(target_w: int, target_h: int) -> Image.Image:
     icon_path = ROOT_DIR / "assets" / "icons" / "device_pscamera.png"
     src = Image.open(icon_path).convert("RGBA")
-    bbox = src.getbbox()
+    # The PNG is a white glyph on an opaque near-black background: use its luminance as the mask,
+    # otherwise the whole canvas turns into a solid white block.
+    if src.getchannel("A").getextrema()[0] == 255:
+        lum = src.convert("L").point(lambda v: 0 if v < 60 else min(255, (v - 60) * 255 // 140))
+        src = Image.new("RGBA", src.size, (255, 255, 255, 0))
+        src.putalpha(lum)
+    bbox = src.getchannel("A").getbbox()
     if bbox:
         src = src.crop(bbox)
     ratio = min(target_w / max(1, src.width), target_h / max(1, src.height))
@@ -139,18 +145,17 @@ def render_sidebar_bmp(width: int, height: int) -> Image.Image:
 
 
 def render_small_bmp(width: int, height: int) -> Image.Image:
-    """Renders the compact PlayStation Blue camera badge for Inno Setup inner headers."""
-    scale = min(width, height) / 55.0
+    """Renders the inner-page header badge from the real LPSCam app icon on the white header."""
     canvas = Image.new("RGBA", (width, height), (255, 255, 255, 255))
-    draw = ImageDraw.Draw(canvas)
-    pad = max(2, int(round(4 * scale)))
-    radius = max(6, int(round(11 * scale)))
-    draw.rounded_rectangle([pad, pad, width - pad - 1, height - pad - 1], radius=radius, fill=(0, 82, 180, 255))
-
-    cam = _load_white_camera_icon(int((width - pad * 2) * 0.72), int((height - pad * 2) * 0.56))
-    cx = (width - cam.width) // 2
-    cy = (height - cam.height) // 2
-    canvas.alpha_composite(cam, (cx, cy))
+    icon = Image.open(ROOT_DIR / "assets" / "icons" / "app_icon.ico")
+    icon.size = max(icon.info.get("sizes", {(256, 256)}))
+    src = icon.convert("RGBA")
+    bbox = src.getchannel("A").getbbox()
+    if bbox:
+        src = src.crop(bbox)
+    side = max(1, int(min(width, height) * 0.86))
+    src = src.resize((side, side), Image.Resampling.LANCZOS)
+    canvas.alpha_composite(src, ((width - side) // 2, (height - side) // 2))
     return canvas.convert("RGB")
 
 
