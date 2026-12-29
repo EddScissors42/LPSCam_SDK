@@ -15,7 +15,7 @@
  *     falls back to a 1 ms high-resolution waitable timer and retries opening the events once a second.
  *   - All-or-nothing: every read copies the frame into a per-handle staging buffer, validates the seqlock
  *     and only then copies it to the caller. A torn or failed read never touches the caller's buffers.
- *   - Per-handle state (cursors, staging buffers) is guarded by one mutex per channel; the lock is never
+ *   - Per-handle state (cursors, staging buffers, hand orientation filters) is guarded by one mutex per channel; the lock is never
  *     held while waiting.
  *
  * Thread-safety & Shutdown Guarantees:
@@ -102,7 +102,7 @@ struct LPSCamClientOpaque {
     std::vector<uint8_t>     scratch_left;
     std::vector<uint8_t>     scratch_right;
 
-    // Body SHM ('LPB1'); body_mtx guards the three cursors + the staging buffers
+    // Body SHM ('LPB1'); body_mtx guards the three cursors, the staging buffers and the orientation filters
     std::atomic<bool>        body_ready{ false };
     HANDLE                   h_body_map      = nullptr;
     const uint8_t*           body_base       = nullptr;
@@ -115,6 +115,7 @@ struct LPSCamClientOpaque {
     uint64_t                 last_kinect_seq = 0;
     LPSCamBodySlot           staging_slots[LPSCAM_MAX_BODIES]{};
     std::vector<uint8_t>     staging_mask;
+    pscamera10::HandOrientationState hand_orient[LPSCAM_MAX_BODIES]{}; // LPSCam_ReadKinectBodies, per slot
 
     LPSCamClientOpaque() = default;
     LPSCamClientOpaque(const LPSCamClientOpaque&) = delete;
@@ -582,6 +583,9 @@ static LPSCamStatus read_body_channel(
         if (snap.provider_id == LPSCAM_PROVIDER_NONE) {
             // Idle state published by the service: consume this seq and wait for the next one.
             if (!seq_unchanged(&c->body_hdr->seq, seq1)) { r.kind = Attempt::Torn; r.seen = load_seq(&c->body_hdr->seq); return r; }
+            if (cursor == &LPSCamClientOpaque::last_kinect_seq) {
+                for (auto& h : c->hand_orient) h.reset(); // no body is tracked any more
+            }
             c->*cursor = seq1;
             r.cursor = seq1;
             return r;
@@ -952,7 +956,10 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadKinectBodies(
             const uint32_t sz = out_frame->struct_size;
             std::memset(out_frame, 0, sizeof(LPSCamKinectFrame));
             out_frame->struct_size      = sz;
-            out_frame->flags            = 0u; // no floor plane estimate yet
+            // Assumed level floor, 1.05 m below the camera (Legacy20.dll get_FloorClipPlane default). Not measured.
+            out_frame->flags               = LPSCAM_KINECT_FRAME_FLAG_FLOOR_ASSUMED;
+            out_frame->floor_clip_plane[1] = 1.0f;
+            out_frame->floor_clip_plane[3] = LPSCAM_KINECT_ASSUMED_FLOOR_DISTANCE_M;
             out_frame->seq              = seq;
             out_frame->timestamp_us     = snap.timestamp_us;
             out_frame->source_video_seq = snap.source_video_seq;
@@ -966,8 +973,11 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadKinectBodies(
                 kb.slot = i;
                 if (i >= LPSCAM_MAX_BODIES) continue;
                 const LPSCamBodySlot& s = c->staging_slots[i];
-                if (!s.tracked || (snap.tracked_mask & (1u << i)) == 0u) continue;
-                pscamera10::convert_slot_to_kinect(s, i, kb);
+                if (!s.tracked || (snap.tracked_mask & (1u << i)) == 0u) {
+                    c->hand_orient[i].reset();
+                    continue;
+                }
+                pscamera10::convert_slot_to_kinect(s, i, snap.timestamp_us, c->hand_orient[i], kb);
                 mask |= 1u << i;
             }
             out_frame->tracked_mask = mask;

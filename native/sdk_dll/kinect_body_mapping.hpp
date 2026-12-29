@@ -17,6 +17,7 @@
  * Confidence of a joint = the published (held) BlazePose visibility; a derived joint takes the minimum of
  * the points it is built from (the palm: the best weighted point). TrackingState comes from that value with
  * LPSCAM_KINECT_TRACKED_MIN_CONF / LPSCAM_KINECT_INFERRED_MIN_CONF (lpscam.h).
+ * Joint orientations are computed from these joints in kinect_orientation.hpp.
  *
  * Pure functions, no Win32.
  *
@@ -31,6 +32,7 @@
 #include <cstring>
 
 #include "lpscam.h"
+#include "kinect_orientation.hpp"
 
 namespace pscamera10 {
 
@@ -40,8 +42,10 @@ inline uint32_t kinect_tracking_state(float confidence) {
     return LPSCAM_TRACKING_STATE_INFERRED;
 }
 
-// Converts one tracked LPSCam slot. `out` is fully overwritten.
-inline void convert_slot_to_kinect(const LPSCamBodySlot& s, uint32_t slot_index, LPSCamKinectBody& out) {
+// Converts one tracked LPSCam slot of the frame stamped `timestamp_us`. `out` is fully overwritten; `hands` is
+// the slot's orientation filter state (one per handle and slot, guarded by the caller).
+inline void convert_slot_to_kinect(const LPSCamBodySlot& s, uint32_t slot_index, uint64_t timestamp_us,
+                                   HandOrientationState& hands, LPSCamKinectBody& out) {
     std::memset(&out, 0, sizeof(out));
 
     struct P { float x, y, z, c, u, v; };
@@ -141,6 +145,7 @@ inline void convert_slot_to_kinect(const LPSCamBodySlot& s, uint32_t slot_index,
     const float ref_y = (sh_l.y + sh_r.y + hip_l.y + hip_r.y) * 0.25f;
     const float ref_z = (sh_l.z + sh_r.z + hip_l.z + hip_r.z) * 0.25f;
 
+    uint32_t finite_joints = 0u;
     for (uint32_t j = 0; j < LPSCAM_KINECT_JOINT_COUNT; ++j) {
         const P& p = k[j];
         LPSCamKinectJoint& o = out.joints[j];
@@ -154,9 +159,10 @@ inline void convert_slot_to_kinect(const LPSCamBodySlot& s, uint32_t slot_index,
         if (!std::isfinite(o.x) || !std::isfinite(o.y) || !std::isfinite(o.z)) {
             o.x = o.y = o.z = 0.0f;
             o.confidence = 0.0f;
+        } else {
+            finite_joints |= 1u << j;
         }
         o.tracking_state = kinect_tracking_state(o.confidence);
-        out.orientations[j] = LPSCamKinectOrientation{ 0.0f, 0.0f, 0.0f, 1.0f };
     }
 
     out.is_tracked     = 1u;
@@ -173,6 +179,8 @@ inline void convert_slot_to_kinect(const LPSCamBodySlot& s, uint32_t slot_index,
     out.hand_right_state      = hr ? LPSCAM_HAND_STATE_UNKNOWN : LPSCAM_HAND_STATE_NOT_TRACKED;
     out.hand_left_confidence  = LPSCAM_TRACKING_CONFIDENCE_LOW;
     out.hand_right_confidence = LPSCAM_TRACKING_CONFIDENCE_LOW;
+
+    compute_kinect_orientations(s, finite_joints, timestamp_us, hands, out);
 }
 
 } // namespace pscamera10

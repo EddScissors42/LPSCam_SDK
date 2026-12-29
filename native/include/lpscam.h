@@ -234,6 +234,24 @@ typedef struct LPSCamMaskMeta {
  *     otherwise (or non-finite position)                    -> LPSCAM_TRACKING_STATE_NOT_TRACKED
  * The thresholds are tunable in the SDK (this header is the one place they are defined; a new DLL may
  * retune them). Read tracking_state instead of re-thresholding confidence in the game.
+ *
+ * Joint orientations: orientations[j] is the rotation of the bone that ends in joint j (parent -> j) in the same
+ * camera space: local +Y runs along the bone, local +Z stays close to the torso forward vector (wrist, hand and
+ * hand tip: the palm normal), local +X = Y x Z. SpineBase uses SpineBase -> SpineMid. Port of the Legacy PSCam
+ * Sensor rule; a person who faces the camera reads close to identity. Not compared with a real Kinect v2.
+ *   - Always a finite unit quaternion on a tracked body. A joint's TrackingState does not change its orientation (it follows the
+ *     published positions), so check tracking_state of both ends of the bone. Identity (0, 0, 0, 1) when the
+ *     bone has no length (a filtered joint eases towards it) or one of its ends has no finite position.
+ *   - Wrist, Hand and HandTip (both sides) are low-pass filtered over time (18..55 ms, from the frame
+ *     timestamps). The filter is kept per handle and slot and starts over when the tracking_id changes, the slot
+ *     is lost or no frame was read for 1 s. The other joints are computed from the current frame only.
+ *   - q and -q are the same rotation; the sign may change from one frame to the next.
+ *
+ * Floor: floor_clip_plane (x, y, z, w) means x*X + y*Y + z*Z + w = 0. The service does not measure the floor, so
+ * every frame reports a default level floor LPSCAM_KINECT_ASSUMED_FLOOR_DISTANCE_M below the camera,
+ * (0, 1, 0, 1.05), with LPSCAM_KINECT_FRAME_FLAG_FLOOR_ASSUMED set and LPSCAM_KINECT_FRAME_FLAG_FLOOR_VALID
+ * clear. Camera tilt and height are not measured either: the joints are not levelled and the feet do not
+ * necessarily lie on this plane.
  */
 #define LPSCAM_KINECT_JOINT_COUNT        25u
 #define LPSCAM_KINECT_BODY_COUNT         6u     /* Kinect BODY_COUNT; only slots < LPSCAM_MAX_BODIES are filled */
@@ -295,7 +313,10 @@ typedef enum LPSCamTrackingConfidence {
     LPSCAM_TRACKING_CONFIDENCE_HIGH = 1
 } LPSCamTrackingConfidence;
 
-#define LPSCAM_KINECT_FRAME_FLAG_FLOOR_VALID 0x00000001u /* floor_clip_plane holds a real plane (never set yet) */
+#define LPSCAM_KINECT_FRAME_FLAG_FLOOR_VALID   0x00000001u /* floor_clip_plane was measured (never set yet) */
+#define LPSCAM_KINECT_FRAME_FLAG_FLOOR_ASSUMED 0x00000002u /* floor_clip_plane is the default level floor */
+
+#define LPSCAM_KINECT_ASSUMED_FLOOR_DISTANCE_M 1.05f /* camera height of the default floor (m) */
 
 #pragma pack(push, 1)
 
@@ -311,8 +332,7 @@ typedef struct LPSCamKinectJoint {
 } LPSCamKinectJoint;         /* 32 bytes */
 
 typedef struct LPSCamKinectOrientation {
-    float x, y, z, w;        /* Kinect JointOrientation quaternion. Identity (0,0,0,1) for now:
-                                the service does not publish bone orientations. */
+    float x, y, z, w;        /* Kinect JointOrientation: unit quaternion of the bone parent -> joint */
 } LPSCamKinectOrientation;   /* 16 bytes */
 
 typedef struct LPSCamKinectBody {
@@ -342,8 +362,8 @@ typedef struct LPSCamKinectFrame {
     uint32_t         body_count;          /* LPSCAM_KINECT_BODY_COUNT (entries in bodies[])         */
     uint32_t         provider_id;         /* LPSCamBodyProvider                                     */
     float            inference_ms;        /* Sum of this frame's ONNX runs                          */
-    float            floor_clip_plane[4]; /* Kinect FloorClipPlane (x, y, z, w); zeroes unless
-                                             LPSCAM_KINECT_FRAME_FLAG_FLOOR_VALID (not estimated yet) */
+    float            floor_clip_plane[4]; /* Kinect FloorClipPlane (x, y, z, w): measured when FLOOR_VALID,
+                                             the default (0, 1, 0, 1.05) when FLOOR_ASSUMED                */
     uint32_t         body_frame_flags;    /* LPSCamBodyFrame.flags of the source frame              */
     uint32_t         reserved[3];         /* 0                                                      */
     LPSCamKinectBody bodies[LPSCAM_KINECT_BODY_COUNT];

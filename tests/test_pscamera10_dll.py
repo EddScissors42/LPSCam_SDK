@@ -6,6 +6,8 @@ PSCamera10.dll (LPSCam C API v3) through ctypes, never against the real camera o
   TrackingState thresholds (0.30 / 0.10), body ids, untracked / extra slots, hand state values, all-or-nothing
   reads (odd seq, torn copies under a writer that keeps rewriting), event-based wake-up latency, the polling
   fallback without tick events, and LPSCam_Close waking a blocked read.
+- Joint orientations against the Python reference (LegacyPSCam_Sensor durango_body25.py) on several poses, their
+  hand filter state (per handle and slot, frame timestamps, resets) and the assumed floor plane.
 - The confidence hold of the real C++ engine (skalitz_parity_cli --feed-confidence-hold) fed through the fake
   service: a held joint stays Tracked through a 200 ms dip that would read Inferred raw.
 - The real LPSCamService.exe in synthetic mode: LPSCam_ReadKinectBodies matches a Python port of the 33 -> 25
@@ -28,6 +30,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -53,6 +56,7 @@ KINECT_JOINTS = 25
 KINECT_BODIES = 6
 TRACKED_MIN = 0.30
 INFERRED_MIN = 0.10
+FLAG_FLOOR_VALID, FLAG_FLOOR_ASSUMED = 0x1, 0x2
 NOT_TRACKED, INFERRED, TRACKED = 0, 1, 2
 HAND_UNKNOWN, HAND_NOT_TRACKED, HAND_OPEN, HAND_CLOSED, HAND_LASSO = 0, 1, 2, 3, 4
 (SPINE_BASE, SPINE_MID, NECK, HEAD, SHOULDER_L, ELBOW_L, WRIST_L, HAND_L, SHOULDER_R, ELBOW_R, WRIST_R, HAND_R,
@@ -266,7 +270,7 @@ class FakeService:
         return self._end("video", self.vseq, nxt)
 
     def publish_bodies(self, slots: list, tracked_mask: int | None = None, provider: int = 3,
-                       mask_value: int = 0) -> int:
+                       mask_value: int = 0, timestamp_us: int | None = None) -> int:
         """slots: up to 4 _LPSCamBodySlot (or None). Returns the stable seq."""
         nxt = self._begin(self.bseq)
         mask_bits = 0
@@ -279,7 +283,8 @@ class FakeService:
                 mask_bits |= 1 << i
         self.body[SLOTS_OFF:SLOTS_OFF + len(raw)] = bytes(raw)
         self.body[MASK_OFF:MASK_OFF + 320 * 240] = bytes([mask_value]) * (320 * 240)
-        struct.pack_into("<QQIIIf", self.body, 24, _qpc_us(), self.vseq.value,
+        struct.pack_into("<QQIIIf", self.body, 24, _qpc_us() if timestamp_us is None else timestamp_us,
+                         self.vseq.value,
                          mask_bits if tracked_mask is None else tracked_mask, 1, provider, 1.5)
         struct.pack_into("<I", self.body, 12, 0x2 | 0x1)
         return self._end("body", self.bseq, nxt)
@@ -397,6 +402,72 @@ def reference_kinect25(s) -> list[tuple[float, float, float, float]]:
             for p in k]
 
 
+# Standing person who faces the camera, BlazePose world landmarks (x = image right, so the anatomical left is
+# positive; y up; z away from the camera), metres.
+FRONTAL_POSE = {
+    0: (0.0, 0.70, -0.12), 7: (0.08, 0.70, 0.0), 8: (-0.08, 0.70, 0.0),
+    11: (0.19, 0.50, 0.01), 12: (-0.18, 0.51, -0.01), 13: (0.25, 0.22, 0.02), 14: (-0.24, 0.23, 0.01),
+    15: (0.27, -0.03, -0.05), 16: (-0.26, -0.02, -0.06), 17: (0.27, -0.11, -0.04), 18: (-0.26, -0.10, -0.05),
+    19: (0.26, -0.12, -0.08), 20: (-0.25, -0.11, -0.09), 21: (0.24, -0.07, -0.09), 22: (-0.23, -0.06, -0.10),
+    23: (0.10, 0.0, 0.0), 24: (-0.10, 0.0, 0.0), 25: (0.11, -0.42, -0.02), 26: (-0.11, -0.42, -0.02),
+    27: (0.11, -0.82, 0.03), 28: (-0.11, -0.82, 0.03), 31: (0.13, -0.88, -0.10), 32: (-0.13, -0.88, -0.10),
+}
+
+
+def pose_slot(changes: dict | None = None, body_id: int = 1, low: tuple = (), low_vis: float = 0.05):
+    """FRONTAL_POSE with some landmarks moved; `low` landmarks get a low visibility and presence."""
+    s = make_slot(body_id=body_id)
+    pose = {**{i: FRONTAL_POSE[0] for i in range(33)}, **FRONTAL_POSE, **(changes or {})}
+    for i, (x, y, z) in pose.items():
+        s.world_landmarks[i].x, s.world_landmarks[i].y, s.world_landmarks[i].z = x, y, z
+    for i in low:
+        s.landmarks[i].visibility = s.landmarks[i].presence = low_vis
+    return s
+
+
+def _twisted_left_hand(deg: float) -> dict:
+    """Left index / pinky turned by `deg` around the vertical through the wrist (forearm roll)."""
+    wx, wy, wz = FRONTAL_POSE[15]
+    c, si = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return {19: (wx + 0.04 * c, wy - 0.09, wz + 0.04 * si), 17: (wx - 0.03 * c, wy - 0.08, wz - 0.03 * si)}
+
+
+NAN = float("nan")
+ORIENTATION_POSES = {
+    "arms_down": {},
+    "t_pose": {13: (0.47, 0.50, 0.0), 15: (0.72, 0.50, -0.01), 17: (0.80, 0.48, 0.0), 19: (0.81, 0.51, -0.02),
+               21: (0.76, 0.52, -0.05),
+               14: (-0.46, 0.51, 0.0), 16: (-0.71, 0.51, -0.01), 18: (-0.79, 0.49, 0.0), 20: (-0.80, 0.52, -0.02),
+               22: (-0.75, 0.53, -0.05)},
+    "right_arm_raised": {14: (-0.22, 0.79, 0.0), 16: (-0.20, 1.04, -0.03), 18: (-0.17, 1.12, -0.02),
+                         20: (-0.21, 1.13, -0.04), 22: (-0.24, 1.08, -0.05)},
+    "arms_crossed": {13: (0.20, 0.25, -0.12), 15: (-0.06, 0.32, -0.27), 17: (-0.13, 0.31, -0.26),
+                     19: (-0.14, 0.35, -0.28), 21: (-0.10, 0.37, -0.29),
+                     14: (-0.20, 0.24, -0.10), 16: (0.07, 0.28, -0.22), 18: (0.14, 0.26, -0.21),
+                     20: (0.15, 0.30, -0.23), 22: (0.11, 0.32, -0.24)},
+    "bent_knees": {25: (0.20, -0.18, -0.36), 26: (-0.20, -0.18, -0.36), 27: (0.16, -0.55, -0.12),
+                   28: (-0.16, -0.55, -0.12), 31: (0.20, -0.60, -0.26), 32: (-0.20, -0.60, -0.26)},
+    "turned_to_the_side": {11: (0.02, 0.50, 0.19), 12: (-0.02, 0.50, -0.19), 23: (0.01, 0.0, 0.10),
+                           24: (-0.01, 0.0, -0.10), 0: (-0.12, 0.70, 0.0), 7: (0.0, 0.70, 0.08),
+                           8: (0.0, 0.70, -0.08)},
+    "arm_towards_the_camera": {13: (0.19, 0.50, -0.27), 15: (0.19, 0.50, -0.52), 17: (0.17, 0.50, -0.60),
+                               19: (0.21, 0.50, -0.61), 21: (0.22, 0.52, -0.56)},
+    "palm_flipped": _twisted_left_hand(180.0),       # past the 85 degree twist limit
+    "zero_length_bones": {15: FRONTAL_POSE[13], 27: FRONTAL_POSE[25]},
+}
+
+
+def reference_orientations(module, slot, joints, smoother=None, dt=None) -> list[tuple[float, float, float, float]]:
+    """build_durango_body25 on the joints the DLL returned (its own derived-joint step is bypassed)."""
+    world = [SimpleNamespace(x=w.x, y=-w.y, z=w.z) for w in slot.world_landmarks]  # MediaPipe: y down
+    norm = [SimpleNamespace(visibility=lm.visibility, presence=lm.presence) for lm in slot.landmarks]
+    j25 = [(j.x, j.y, j.z, j.confidence) for j in joints]
+    with mock.patch.object(module, "refresh_derived_joints", return_value=j25):
+        body = module.build_durango_body25(j25, world, norm, scale=1.0, depth_gain=1.0,
+                                           hand_quat_smoother=smoother, dt=dt)
+    return body["orientations"]
+
+
 def expected_state(conf: float) -> int:
     if not conf >= INFERRED_MIN:
         return NOT_TRACKED
@@ -434,6 +505,8 @@ class TestPSCamera10FakeService(unittest.TestCase):
         self.assertEqual(self.dll.LPSCam_GetApiVersion(), 3)
         self.assertEqual(ctypes.sizeof(KinectFrame), 7664)
         self.assertEqual(ctypes.sizeof(KinectBody), 1264)
+        self.assertEqual(ctypes.sizeof(KinectJoint), 32)
+        self.assertEqual(ctypes.sizeof(KinectOrientation), 16)
 
     def test_joint_order_states_thresholds_and_ids(self):
         svc = self._service()
@@ -455,8 +528,10 @@ class TestPSCamera10FakeService(unittest.TestCase):
         self.assertEqual(f.body_count, 6)
         self.assertEqual(f.tracked_mask, 0b0101)
         self.assertEqual(f.provider_id, 3)
-        self.assertEqual(f.flags, 0)
-        self.assertEqual(list(f.floor_clip_plane), [0.0] * 4)
+        self.assertEqual(f.flags, FLAG_FLOOR_ASSUMED)  # the default floor, never reported as measured
+        self.assertFalse(f.flags & FLAG_FLOOR_VALID)
+        for got, want in zip(f.floor_clip_plane, (0.0, 1.0, 0.0, 1.05), strict=True):
+            self.assertAlmostEqual(got, want, places=6)
         self.assertEqual([f.bodies[i].is_tracked for i in range(6)], [1, 0, 1, 0, 0, 0])
         self.assertEqual([f.bodies[i].slot for i in range(6)], list(range(6)))
         self.assertEqual(f.bodies[0].tracking_id, 7)
@@ -477,7 +552,6 @@ class TestPSCamera10FakeService(unittest.TestCase):
                 self.assertAlmostEqual(jt.y, ry, places=5, msg=f"joint {j}")
                 self.assertAlmostEqual(jt.z, rz, places=5, msg=f"joint {j}")
             self.assertEqual(jt.tracking_state, expected_state(jt.confidence), f"joint {j}")
-            self.assertEqual((body.orientations[j].x, body.orientations[j].w), (0.0, 1.0))
         self.assertEqual(body.joints[ELBOW_L].tracking_state, TRACKED)        # 0.30
         self.assertEqual(body.joints[ELBOW_R].tracking_state, INFERRED)       # 0.2999
         self.assertEqual(body.joints[KNEE_L].tracking_state, INFERRED)        # 0.10
@@ -517,6 +591,158 @@ class TestPSCamera10FakeService(unittest.TestCase):
         small = KinectFrame()
         small.struct_size = ctypes.sizeof(KinectFrame) - 1
         self.assertEqual(self.dll.LPSCam_ReadKinectBodies(h, ctypes.byref(small), 0), LPSCAM_ERR_INVALID_ARG)
+
+    # ---- joint orientations
+    def _reference_module(self):
+        from tests.test_skalitz_parity import _legacy_module
+
+        mod = _legacy_module("skalitz.kinematics.durango_body25")
+        if mod is None:
+            self.skipTest("LegacyPSCam_Sensor reference not available")
+        return mod
+
+    def _read(self, h, svc, slots, **kw) -> KinectFrame:
+        svc.publish_bodies(slots, **kw)
+        f = _new_kinect_frame()
+        self.assertEqual(self.dll.LPSCam_ReadKinectBodies(h, ctypes.byref(f), 500), LPSCAM_OK)
+        for i in range(4):
+            if f.bodies[i].is_tracked:
+                for j, q in enumerate(f.bodies[i].orientations):
+                    self.assertAlmostEqual(math.sqrt(q.x ** 2 + q.y ** 2 + q.z ** 2 + q.w ** 2), 1.0, places=5,
+                                           msg=f"slot {i} joint {j}")  # NaN fails too
+        return f
+
+    def _assert_quats(self, got, want, msg: str, tol: float = 1e-4) -> None:
+        for j, (a, b) in enumerate(zip(got, want, strict=True)):
+            q = (a.x, a.y, a.z, a.w)
+            err = min(max(abs(u - v) for u, v in zip(q, b, strict=True)),
+                      max(abs(u + v) for u, v in zip(q, b, strict=True)))
+            self.assertLess(err, tol, f"{msg} joint {j}: dll={q} ref={b}")
+
+    def test_orientations_match_python_reference(self):
+        ref = self._reference_module()
+        svc = self._service()
+        cases = {name: pose_slot(ch) for name, ch in ORIENTATION_POSES.items()}
+        cases["low_confidence_joints"] = pose_slot(low=(13, 17, 19, 21, 26, 28, 32))  # still follow the geometry
+        cases["one_finger_point"] = pose_slot(_twisted_left_hand(60.0), low=(17,))
+        cases["fingers_just_below"] = pose_slot(_twisted_left_hand(60.0), low=(17, 19), low_vis=0.349)
+        cases["fingers_just_above"] = pose_slot(_twisted_left_hand(60.0), low=(17, 19), low_vis=0.351)
+        cases["synthetic_body"] = make_slot()
+        for name, slot in cases.items():
+            with self.subTest(pose=name):
+                h = self._open(svc)  # a fresh handle: no filter history
+                body = self._read(h, svc, [slot]).bodies[0]
+                self._assert_quats(body.orientations, reference_orientations(ref, slot, body.joints), name)
+
+    def test_orientation_axes_of_a_person_facing_the_camera(self):
+        svc = self._service()
+        h = self._open(svc)
+        body = self._read(h, svc, [pose_slot()]).bodies[0]
+        # Same axes as the reference's NEUTRAL_POSE: facing the camera, the anatomical left is at -X
+        self.assertLess(body.joints[SHOULDER_L].x, body.joints[SHOULDER_R].x)
+        q = body.orientations[SPINE_MID]
+        self.assertGreater(abs(q.w), 0.99)
+
+        def bone_axis(q):  # rotates (0, 1, 0)
+            return (2 * (q.x * q.y - q.w * q.z), 1 - 2 * (q.x ** 2 + q.z ** 2), 2 * (q.y * q.z + q.w * q.x))
+
+        for parent, child in ((SPINE_BASE, SPINE_MID), (SHOULDER_L, ELBOW_L), (HIP_R, KNEE_R), (HAND_R, HAND_TIP_R)):
+            a, b = body.joints[parent], body.joints[child]
+            d = (b.x - a.x, b.y - a.y, b.z - a.z)
+            n = math.sqrt(sum(v * v for v in d))
+            for got, want in zip(bone_axis(body.orientations[child]), d, strict=True):
+                self.assertAlmostEqual(got, want / n, places=4)
+
+    def test_orientations_with_non_finite_joints_are_identity(self):
+        svc = self._service()
+        h = self._open(svc)
+        body = self._read(h, svc, [pose_slot({25: (NAN, 0.0, 0.0), 15: (0.0, float("inf"), 0.0)})]).bodies[0]
+
+        def is_identity(j):
+            q = body.orientations[j]
+            return (q.x, q.y, q.z, q.w) == (0.0, 0.0, 0.0, 1.0)
+
+        for j in (KNEE_L, ANKLE_L, WRIST_L, HAND_L, THUMB_L):
+            self.assertTrue(is_identity(j), j)
+        for j in (KNEE_R, WRIST_R, HAND_R):
+            self.assertFalse(is_identity(j), j)
+        # Every joint lost (no finite anchor): all identity, nothing NaN
+        s = pose_slot()
+        s.depth_m = NAN
+        body = self._read(h, svc, [s]).bodies[0]
+        self.assertTrue(all(is_identity(j) for j in range(25)))
+
+    def test_hand_orientation_filter_follows_reference_and_resets(self):
+        ref = self._reference_module()
+        svc = self._service()
+        h = self._open(svc)
+        smoothers = [ref.HandQuaternionSmoother(), ref.HandQuaternionSmoother()]
+        t = 5_000_000
+        prev_t = None
+        # Frame steps in us: 60 / 30 fps, a duplicate stamp (dt falls back to 1/30), below and above the dt clamps
+        steps = [16_667] * 6 + [33_333] * 4 + [0, 1_000, 400_000, 16_667]
+        filtered = 0
+        for n, step in enumerate(steps):
+            t += step
+            dt = None if prev_t is None else (t - prev_t) / 1e6
+            prev_t = t
+            slots = [pose_slot(_twisted_left_hand(35.0 * (n % 3)), body_id=4),
+                     pose_slot(_twisted_left_hand(-6.0 * n), body_id=9)]
+            f = self._read(h, svc, slots, timestamp_us=t)
+            for i in range(2):
+                body = f.bodies[i]
+                want = reference_orientations(ref, slots[i], body.joints, smoothers[i], dt)
+                self._assert_quats(body.orientations, want, f"frame {n} slot {i}")
+                raw = reference_orientations(ref, slots[i], body.joints)
+                filtered += max(abs(a - b) for a, b in zip(raw[HAND_L], want[HAND_L], strict=True)) > 0.01
+        self.assertGreater(filtered, 5, "the poses must exercise the filter")
+
+        turned = pose_slot(_twisted_left_hand(70.0), body_id=4)
+
+        def frame(slots, step=16_667, handle=h, **kw):
+            nonlocal t
+            t += step
+            return self._read(handle, svc, slots, timestamp_us=t, **kw).bodies
+
+        def assert_filtered(body, slot, expected: bool, msg: str):
+            raw = reference_orientations(ref, slot, body.joints)
+            q = body.orientations[HAND_L]
+            dot = abs(sum(a * b for a, b in zip((q.x, q.y, q.z, q.w), raw[HAND_L], strict=True)))
+            if expected:
+                self.assertLess(dot, 0.9999, msg)
+            else:
+                self._assert_quats(body.orientations, raw, msg)
+
+        base = pose_slot(_twisted_left_hand(0.0), body_id=4)
+        frame([base, base])
+        assert_filtered(frame([turned, base])[0], turned, True, "same id keeps the filter")
+        frame([base, base])
+        other = pose_slot(_twisted_left_hand(70.0), body_id=5)
+        b = frame([other, turned])
+        assert_filtered(b[0], other, False, "a new tracking id starts over")
+        assert_filtered(b[1], turned, True, "the other slot keeps its own state")
+        frame([base])
+        frame([None, base])
+        assert_filtered(frame([turned])[0], turned, False, "slot loss starts over")
+        frame([base])
+        assert_filtered(frame([turned], step=1_200_000)[0], turned, False, "a gap over 1 s starts over")
+        # Another handle has its own state
+        frame([base])
+        h2 = self._open(svc)
+        f2 = _new_kinect_frame()
+        self.assertEqual(self.dll.LPSCam_ReadKinectBodies(h2, ctypes.byref(f2), 500), LPSCAM_OK)
+        svc.publish_bodies([base], timestamp_us=t + 1000)
+        self.assertEqual(self.dll.LPSCam_ReadKinectBodies(h2, ctypes.byref(f2), 500), LPSCAM_OK)
+        h3 = self._open(svc)
+        assert_filtered(frame([turned], handle=h3)[0], turned, False, "a new handle has no history")
+        self.assertEqual(self.dll.LPSCam_ReadKinectBodies(h2, ctypes.byref(f2), 500), LPSCAM_OK)
+        assert_filtered(f2.bodies[0], turned, True, "the older handle keeps its history")
+        # Idle state (provider NONE: tracking switched off) drops the history
+        frame([base])
+        svc.publish_bodies([], provider=0)
+        idle = _new_kinect_frame()
+        self.assertEqual(self.dll.LPSCam_ReadKinectBodies(h, ctypes.byref(idle), 0), LPSCAM_ERR_NO_FRAME)
+        assert_filtered(frame([turned])[0], turned, False, "idle starts over")
 
     def test_held_confidence_keeps_joint_tracked_through_dip(self):
         """Real ConfidenceHoldCpp output (parity_cli) through the DLL threshold: raw 0.2 dip, published held."""
