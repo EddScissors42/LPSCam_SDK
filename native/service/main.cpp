@@ -73,6 +73,13 @@ HANDLE                g_ev_body_ready = nullptr;
 std::mutex            g_state_mtx;
 uint32_t              g_active_clients = 0;
 uint32_t              g_body_clients = 0;
+// Restart recovery ("orphan" readers): LPSCam.dll handles opened against a previous service
+// instance keep their LPV1 / LPB1 mappings but lost their pipe, so they can never HELLO again.
+// g_orphan_video counts them (from the section handle count); g_orphan_body_hold keeps the body
+// worker alive for them. Both are guarded by g_state_mtx and only ever shrink after startup.
+uint32_t              g_orphan_video = 0;
+bool                  g_orphan_body_hold = false;
+std::thread           g_orphan_thread;
 uint32_t              g_req_w = 1280;
 uint32_t              g_req_h = 800;
 uint32_t              g_req_fps = 60;
@@ -117,6 +124,23 @@ std::mutex                g_client_threads_mtx;
 std::vector<ClientThread> g_client_threads;
 // Pipe instances currently owned by client threads (each closes its handle before decrementing).
 std::atomic<uint32_t>     g_live_client_pipes{ 0 };
+
+// What a previous service instance left in the named sections (read by init_shared_memory).
+struct PreviousInstanceState {
+    bool     video_existed       = false; // LPV1 section already existed with a valid header
+    bool     body_existed        = false; // LPB1 section already existed with a valid header
+    uint32_t video_clients       = 0;     // header active_clients the old writer last published
+    uint32_t body_clients        = 0;     // header active_body_clients the old writer last published
+    uint32_t width = 0, height = 0, fps = 0;
+    uint64_t video_seq           = 0;
+    bool     video_seq_was_odd   = false; // old writer died inside a seqlock write
+    bool     body_seq_was_odd    = false;
+};
+PreviousInstanceState g_prev;
+
+// Both require g_state_mtx held.
+static uint32_t video_clients_locked() { return g_active_clients + g_orphan_video; }
+static uint32_t body_clients_locked()  { return g_body_clients + (g_orphan_body_hold ? 1u : 0u); }
 
 static void write_u16_le(uint8_t* dst, uint16_t v) {
     dst[0] = static_cast<uint8_t>(v & 0xFFu);
@@ -190,38 +214,52 @@ static void reset_body_shm_idle() {
     InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&g_body_hdr->seq), static_cast<LONG64>(next_seq + 1u));
 }
 
+// Creates or reopens a named section and reports whether it already existed. A section survives
+// a service crash/restart for as long as any LPSCam.dll handle still holds it (the DLL keeps its
+// mapping handle open until LPSCam_Close), so reopening the SAME name lets those readers resume.
+static HANDLE create_or_open_section(LPSECURITY_ATTRIBUTES sa, uint32_t bytes, const std::wstring& name, bool& existed) {
+    SetLastError(ERROR_SUCCESS);
+    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, sa, PAGE_READWRITE, 0, bytes, name.c_str());
+    existed = (h != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
+    return h;
+}
+
+// Marks a reopened seqlock as "write in progress" without exposing anything: an even seq is
+// bumped to odd (readers then wait), an odd seq (the previous writer died between its two
+// stores) is left odd. Every publisher computes next = seq + 1, rounded up to odd, then stores
+// next + 1, so the first publish after a restart repairs the lock and keeps seq monotonic
+// (an already-open reader's last_seq can never match a reused value).
+static void park_seqlock_odd(uint64_t* seq_ptr) {
+    const uint64_t s = __atomic_load_n(seq_ptr, __ATOMIC_ACQUIRE);
+    if ((s & 1u) == 0u) {
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(seq_ptr), static_cast<LONG64>(s + 1u));
+    }
+    MemoryBarrier();
+}
+
 static bool init_shared_memory() {
     SecurityAttributesGuard sa_shm(SDDL_SHM_READONLY);
     SecurityAttributesGuard sa_ev(SDDL_EVENT_WAITONLY);
 
+    bool video_existed = false;
+    bool body_existed  = false;
     bool try_global = !g_names.custom_namespace;
     if (try_global) {
-        g_h_map = CreateFileMappingW(
-            INVALID_HANDLE_VALUE, sa_shm.get(), PAGE_READWRITE, 0,
-            LPSCAM_VIDEO_SHM_BYTES, g_names.shm_video_global.c_str()
-        );
+        g_h_map = create_or_open_section(sa_shm.get(), LPSCAM_VIDEO_SHM_BYTES, g_names.shm_video_global, video_existed);
         if (g_h_map) {
             g_shm_uses_global = true;
             g_ev_video_ready = CreateEventW(sa_ev.get(), TRUE, FALSE, g_names.ev_video_global.c_str());
-            g_h_body_map = CreateFileMappingW(
-                INVALID_HANDLE_VALUE, sa_shm.get(), PAGE_READWRITE, 0,
-                LPSCAM_BODY_SHM_BYTES, g_names.shm_body_global.c_str()
-            );
+            g_h_body_map = create_or_open_section(sa_shm.get(), LPSCAM_BODY_SHM_BYTES, g_names.shm_body_global,
+                                                  body_existed);
             g_ev_body_ready = CreateEventW(sa_ev.get(), TRUE, FALSE, g_names.ev_body_global.c_str());
         }
     }
     if (!g_h_map) {
         g_shm_uses_global = false;
-        g_h_map = CreateFileMappingW(
-            INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-            LPSCAM_VIDEO_SHM_BYTES, g_names.shm_video_local.c_str()
-        );
+        g_h_map = create_or_open_section(nullptr, LPSCAM_VIDEO_SHM_BYTES, g_names.shm_video_local, video_existed);
         if (!g_h_map) return false;
         g_ev_video_ready = CreateEventW(nullptr, TRUE, FALSE, g_names.ev_video_local.c_str());
-        g_h_body_map = CreateFileMappingW(
-            INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-            LPSCAM_BODY_SHM_BYTES, g_names.shm_body_local.c_str()
-        );
+        g_h_body_map = create_or_open_section(nullptr, LPSCAM_BODY_SHM_BYTES, g_names.shm_body_local, body_existed);
         g_ev_body_ready = CreateEventW(nullptr, TRUE, FALSE, g_names.ev_body_local.c_str());
     }
     if (!g_ev_video_ready || !g_h_body_map || !g_ev_body_ready) {
@@ -238,38 +276,69 @@ static bool init_shared_memory() {
         return false;
     }
 
-    std::memset(g_shm_base, 0, LPSCAM_VIDEO_HEADER_SIZE);
     g_hdr = reinterpret_cast<LPSCamVideoHeader*>(g_shm_base);
-    g_hdr->magic          = LPSCAM_VIDEO_MAGIC;
-    g_hdr->version        = LPSCAM_VIDEO_VERSION;
-    g_hdr->header_size    = LPSCAM_VIDEO_HEADER_SIZE;
-    g_hdr->flags          = g_synthetic_mode ? LPSCAM_VIDEO_FLAG_SYNTHETIC : 0u;
-    g_hdr->seq            = 0;
-    g_hdr->timestamp_us   = monotonic_us();
-    g_hdr->uvc_pts        = 0;
-    g_hdr->device_state   = probe_current_device_state();
-    g_hdr->width          = g_req_w;
-    g_hdr->height         = g_req_h;
-    g_hdr->fps            = g_req_fps;
-    g_hdr->active_clients = 0;
-    g_hdr->left_offset    = LPSCAM_VIDEO_LEFT_OFFSET;
-    g_hdr->right_offset   = LPSCAM_VIDEO_RIGHT_OFFSET;
+    g_prev = PreviousInstanceState{};
+    if (video_existed && g_hdr->magic == LPSCAM_VIDEO_MAGIC && g_hdr->version == LPSCAM_VIDEO_VERSION) {
+        // Restart with readers still attached: keep the header (magic, geometry, seq) in place so
+        // their mapped views stay valid, park the seqlock odd and let the first publish repair it.
+        g_prev.video_existed     = true;
+        g_prev.video_clients     = g_hdr->active_clients;
+        g_prev.width             = g_hdr->width;
+        g_prev.height            = g_hdr->height;
+        g_prev.fps               = g_hdr->fps;
+        g_prev.video_seq         = g_hdr->seq;
+        g_prev.video_seq_was_odd = (g_hdr->seq & 1u) != 0u;
+        park_seqlock_odd(&g_hdr->seq);
+        g_hdr->header_size    = LPSCAM_VIDEO_HEADER_SIZE;
+        g_hdr->left_offset    = LPSCAM_VIDEO_LEFT_OFFSET;
+        g_hdr->right_offset   = LPSCAM_VIDEO_RIGHT_OFFSET;
+        g_hdr->timestamp_us   = monotonic_us();
+        g_hdr->device_state   = probe_current_device_state();
+        g_hdr->active_clients = 0;
+        g_hdr->flags          = g_synthetic_mode ? LPSCAM_VIDEO_FLAG_SYNTHETIC : 0u;
+    } else {
+        std::memset(g_shm_base, 0, LPSCAM_VIDEO_HEADER_SIZE);
+        g_hdr->magic          = LPSCAM_VIDEO_MAGIC;
+        g_hdr->version        = LPSCAM_VIDEO_VERSION;
+        g_hdr->header_size    = LPSCAM_VIDEO_HEADER_SIZE;
+        g_hdr->flags          = g_synthetic_mode ? LPSCAM_VIDEO_FLAG_SYNTHETIC : 0u;
+        g_hdr->seq            = 0;
+        g_hdr->timestamp_us   = monotonic_us();
+        g_hdr->uvc_pts        = 0;
+        g_hdr->device_state   = probe_current_device_state();
+        g_hdr->width          = g_req_w;
+        g_hdr->height         = g_req_h;
+        g_hdr->fps            = g_req_fps;
+        g_hdr->active_clients = 0;
+        g_hdr->left_offset    = LPSCAM_VIDEO_LEFT_OFFSET;
+        g_hdr->right_offset   = LPSCAM_VIDEO_RIGHT_OFFSET;
+    }
 
-    std::memset(g_body_base, 0, LPSCAM_BODY_SHM_BYTES);
     g_body_hdr = reinterpret_cast<LPSCamBodyHeader*>(g_body_base);
-    g_body_hdr->magic               = LPSCAM_BODY_MAGIC;
-    g_body_hdr->version             = LPSCAM_BODY_VERSION;
-    g_body_hdr->header_size         = LPSCAM_BODY_HEADER_SIZE;
-    g_body_hdr->flags               = 0u;
-    g_body_hdr->seq                 = 0u;
-    g_body_hdr->timestamp_us        = monotonic_us();
-    g_body_hdr->source_video_seq    = 0u;
-    g_body_hdr->tracked_mask        = 0u;
-    g_body_hdr->active_body_clients = 0u;
-    g_body_hdr->provider_id         = LPSCAM_PROVIDER_NONE;
-    g_body_hdr->inference_ms        = 0.0f;
-    g_body_hdr->mask_width          = LPSCAM_MASK_WIDTH;
-    g_body_hdr->mask_height         = LPSCAM_MASK_HEIGHT;
+    if (body_existed && g_body_hdr->magic == LPSCAM_BODY_MAGIC && g_body_hdr->version == LPSCAM_BODY_VERSION) {
+        g_prev.body_existed     = true;
+        g_prev.body_clients     = g_body_hdr->active_body_clients;
+        g_prev.body_seq_was_odd = (g_body_hdr->seq & 1u) != 0u;
+        g_body_hdr->header_size = LPSCAM_BODY_HEADER_SIZE;
+        // Publishes the idle state (provider NONE, zeroed slots) through the seqlock; an odd seq
+        // left by a crashed writer is repaired by the same odd -> even sequence.
+        reset_body_shm_idle();
+    } else {
+        std::memset(g_body_base, 0, LPSCAM_BODY_SHM_BYTES);
+        g_body_hdr->magic               = LPSCAM_BODY_MAGIC;
+        g_body_hdr->version             = LPSCAM_BODY_VERSION;
+        g_body_hdr->header_size         = LPSCAM_BODY_HEADER_SIZE;
+        g_body_hdr->flags               = 0u;
+        g_body_hdr->seq                 = 0u;
+        g_body_hdr->timestamp_us        = monotonic_us();
+        g_body_hdr->source_video_seq    = 0u;
+        g_body_hdr->tracked_mask        = 0u;
+        g_body_hdr->active_body_clients = 0u;
+        g_body_hdr->provider_id         = LPSCAM_PROVIDER_NONE;
+        g_body_hdr->inference_ms        = 0.0f;
+        g_body_hdr->mask_width          = LPSCAM_MASK_WIDTH;
+        g_body_hdr->mask_height         = LPSCAM_MASK_HEIGHT;
+    }
     return true;
 }
 
@@ -322,7 +391,7 @@ static void run_synthetic_capture_loop() {
             w = g.eye_w;
             h = g.eye_h;
             fps = g.fps;
-            clients = g_active_clients;
+            clients = video_clients_locked();
         }
 
         uint8_t* left_dst  = g_shm_base + LPSCAM_VIDEO_LEFT_OFFSET;
@@ -381,7 +450,7 @@ static void publish_bodies_to_shm(
     uint32_t body_clients = 0;
     {
         std::lock_guard<std::mutex> lk(g_state_mtx);
-        body_clients = g_body_clients;
+        body_clients = body_clients_locked();
     }
 
     ResetEvent(g_ev_body_ready);
@@ -1100,7 +1169,7 @@ static void publish_ov580_frame_to_shm(const uint8_t* raw_buf, const IspGeometry
     uint32_t clients = 0;
     {
         std::lock_guard<std::mutex> lk(g_state_mtx);
-        clients = g_active_clients;
+        clients = video_clients_locked();
     }
 
     ResetEvent(g_ev_video_ready);
@@ -1153,7 +1222,7 @@ static void run_real_ov580_capture_loop() {
             uint32_t clients = 0;
             {
                 std::lock_guard<std::mutex> lk(g_state_mtx);
-                clients = g_active_clients;
+                clients = video_clients_locked();
             }
             publish_metadata_only(st, clients, false);
             for (int i = 0; i < 10 && !g_capture_stop.load() && !g_shutdown.load(); ++i) Sleep(50);
@@ -1339,8 +1408,8 @@ static void release_video_client() {
     {
         std::lock_guard<std::mutex> lk(g_state_mtx);
         if (g_active_clients > 0u) --g_active_clients;
-        if (g_hdr) g_hdr->active_clients = g_active_clients;
-        should_stop = (g_active_clients == 0u);
+        if (g_hdr) g_hdr->active_clients = video_clients_locked();
+        should_stop = (video_clients_locked() == 0u);
     }
     if (should_stop) stop_capture_life_locked();
 }
@@ -1351,10 +1420,205 @@ static void release_body_client() {
     {
         std::lock_guard<std::mutex> lk(g_state_mtx);
         if (g_body_clients > 0u) --g_body_clients;
-        if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients;
-        should_stop = (g_body_clients == 0u);
+        if (g_body_hdr) g_body_hdr->active_body_clients = body_clients_locked();
+        should_stop = (body_clients_locked() == 0u);
     }
     if (should_stop) stop_body_life_locked();
+}
+
+// ============================================================================
+// Restart Recovery: readers left by a previous service instance ("orphans")
+// ============================================================================
+/*
+ * LPSCam.dll (frozen, API v2) opens the pipe and the sections once in LPSCam_Open and never
+ * reconnects. When the service crashes or is restarted, such a handle keeps its mapped views
+ * (its mapping handle keeps the section alive) but its pipe is broken, so it can never send
+ * HELLO / ENABLE_BODY again. The new instance reopens the same section names (see
+ * init_shared_memory) and, when the old header says clients were attached and other handles to
+ * the section still exist, keeps capture (and body tracking, if it was on) running for them.
+ * Orphans are counted as (section handle count - 1 own handle - pipe video clients). The count
+ * only ever shrinks, and only after it read lower for kOrphanShrinkMs: a client inside
+ * LPSCam_Open (counted, not mapped yet) or LPSCam_Close (unmapped, not yet released) reads low
+ * for a moment and must not end the hold.
+ * The body hold is released on its own, before the video count reaches 0, once the body section
+ * has no handle left beyond the service's and the pipe body clients' (same debounce). LPSCam.dll
+ * maps LPB1 in LPSCam_EnableBodyTracking(1) / the first body read and keeps it until LPSCam_Close,
+ * so the estimate can only read high (a client that turned body tracking off still maps it),
+ * which keeps the hold longer, never shorter.
+ */
+constexpr DWORD     kOrphanPollMs   = 250u;
+constexpr ULONGLONG kOrphanShrinkMs = 1500u;
+
+struct PublicObjectBasicInformation { // PUBLIC_OBJECT_BASIC_INFORMATION (winternl.h)
+    ULONG       Attributes;
+    ACCESS_MASK GrantedAccess;
+    ULONG       HandleCount;
+    ULONG       PointerCount;
+    ULONG       Reserved[10];
+};
+using FnNtQueryObject = LONG(NTAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
+
+// Open handles to the kernel object behind h (all processes), or -1 if it cannot be queried.
+static long section_handle_count(HANDLE h) {
+    static FnNtQueryObject fn = []() -> FnNtQueryObject {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? reinterpret_cast<FnNtQueryObject>(GetProcAddress(ntdll, "NtQueryObject")) : nullptr;
+    }();
+    if (!fn || !h) return -1;
+    PublicObjectBasicInformation info{};
+    ULONG ret = 0;
+    if (fn(h, 0 /* ObjectBasicInformation */, &info, sizeof(info), &ret) < 0) return -1;
+    return static_cast<long>(info.HandleCount);
+}
+
+// Body-section readers not explained by a live pipe body client (1 if it cannot be queried: keep the hold).
+static uint32_t estimate_orphan_body_readers() {
+    const long hc = section_handle_count(g_h_body_map);
+    if (hc < 0) return 1u;   // unknown: keep the hold
+    uint32_t body_clients = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mtx);
+        body_clients = g_body_clients;
+    }
+    const long orphans = hc - 1L - static_cast<long>(body_clients);
+    return orphans > 0L ? static_cast<uint32_t>(orphans) : 0u;
+}
+
+static uint32_t estimate_orphan_video_readers() {
+    const long hc = section_handle_count(g_h_map);
+    if (hc < 0) return 0u;
+    uint32_t pipe_clients = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mtx);
+        pipe_clients = g_active_clients;
+    }
+    const long orphans = hc - 1L - static_cast<long>(pipe_clients);
+    return orphans > 0L ? static_cast<uint32_t>(orphans) : 0u;
+}
+
+static void release_orphan_body_hold();
+
+// Applies a smaller orphan count; at 0 the capture / body holds are released like a last client.
+static void shrink_orphans(uint32_t n) {
+    bool video_idle = false;
+    {
+        std::lock_guard<std::mutex> life(g_capture_life_mtx);
+        {
+            std::lock_guard<std::mutex> lk(g_state_mtx);
+            g_orphan_video = n;
+            if (g_hdr) g_hdr->active_clients = video_clients_locked();
+            video_idle = (video_clients_locked() == 0u);
+        }
+        if (video_idle) stop_capture_life_locked();
+    }
+    if (n != 0u) return;
+    release_orphan_body_hold();
+}
+
+// Ends the body hold (no orphan body reader left); body tracking stops if no pipe client wants it.
+static void release_orphan_body_hold() {
+    std::lock_guard<std::mutex> life(g_body_life_mtx);
+    bool body_idle = false;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mtx);
+        if (!g_orphan_body_hold) return;
+        g_orphan_body_hold = false;
+        if (g_body_hdr) g_body_hdr->active_body_clients = body_clients_locked();
+        body_idle = (body_clients_locked() == 0u);
+    }
+    if (body_idle) stop_body_life_locked();
+}
+
+static void run_orphan_watchdog() {
+    ULONGLONG low_since = 0;
+    uint32_t  low_max   = 0;
+    ULONGLONG body_free_since = 0;
+    while (!g_shutdown.load()) {
+        if (WaitForSingleObject(g_stop_event, kOrphanPollMs) == WAIT_OBJECT_0) break;
+        uint32_t cur = 0;
+        bool body_hold = false;
+        {
+            std::lock_guard<std::mutex> lk(g_state_mtx);
+            cur = g_orphan_video;
+            body_hold = g_orphan_body_hold;
+        }
+        if (cur == 0u) break;
+        const ULONGLONG now = GetTickCount64();
+        if (body_hold) {
+            if (estimate_orphan_body_readers() != 0u) {
+                body_free_since = 0;
+            } else if (body_free_since == 0) {
+                body_free_since = now;
+            } else if (now - body_free_since >= kOrphanShrinkMs) {
+                service_log("[LPSCamService] Restart recovery: no orphan body reader left; body hold released.");
+                release_orphan_body_hold();
+                body_free_since = 0;
+            }
+        }
+        const uint32_t est = estimate_orphan_video_readers();
+        if (est >= cur) {
+            low_since = 0;
+            low_max = 0;
+            continue;
+        }
+        if (low_since == 0) {
+            low_since = now;
+            low_max = est;
+        } else {
+            low_max = (std::max)(low_max, est);
+        }
+        if (now - low_since >= kOrphanShrinkMs) {
+            service_log("[LPSCamService] Restart recovery: orphan readers %u -> %u.", cur, low_max);
+            shrink_orphans(low_max);
+            low_since = 0;
+            low_max = 0;
+        }
+    }
+}
+
+// Called once at startup, before the pipe loop accepts clients.
+static void start_orphan_recovery_if_needed() {
+    if (g_prev.video_seq_was_odd || g_prev.body_seq_was_odd) {
+        service_log("[LPSCamService] Previous writer died mid-write (video_odd=%d body_odd=%d); seqlock parked for repair.",
+                    g_prev.video_seq_was_odd ? 1 : 0, g_prev.body_seq_was_odd ? 1 : 0);
+    }
+    if (!g_prev.video_existed || g_prev.video_clients == 0u) return;
+    const uint32_t orphans = estimate_orphan_video_readers();
+    if (orphans == 0u) return;
+
+    {
+        std::lock_guard<std::mutex> life(g_capture_life_mtx);
+        {
+            std::lock_guard<std::mutex> lk(g_state_mtx);
+            g_orphan_video = orphans;
+            if (g_prev.width && g_prev.height && g_prev.fps) {
+                // Resume in the mode the readers were streaming (they sized buffers for it)
+                IspGeometry g = find_isp_geometry(g_prev.width, g_prev.height, g_prev.fps);
+                g_req_w   = g.eye_w;
+                g_req_h   = g.eye_h;
+                g_req_fps = g.fps;
+            }
+            g_led_desired.store(true);
+            if (g_hdr) g_hdr->active_clients = video_clients_locked();
+        }
+        start_capture_life_locked();
+    }
+
+    bool body = false;
+    if (g_prev.body_existed && g_prev.body_clients > 0u && section_handle_count(g_h_body_map) > 1L) {
+        std::lock_guard<std::mutex> life(g_body_life_mtx);
+        {
+            std::lock_guard<std::mutex> lk(g_state_mtx);
+            g_orphan_body_hold = true;
+            if (g_body_hdr) g_body_hdr->active_body_clients = body_clients_locked();
+        }
+        start_body_life_locked();
+        body = true;
+    }
+    service_log("[LPSCamService] Restart recovery: %u reader(s) still map the video section (prev seq=%llu); "
+                "capture resumed%s without a new HELLO.",
+                orphans, static_cast<unsigned long long>(g_prev.video_seq), body ? " with body tracking" : "");
+    g_orphan_thread = std::thread(run_orphan_watchdog);
 }
 
 // ============================================================================
@@ -1451,7 +1715,9 @@ static void handle_pipe_client(HANDLE h_pipe) {
                             if (!is_video_client) {
                                 is_video_client = true;
                                 ++g_active_clients;
-                                if (g_active_clients == 1u) {
+                                // Orphan readers of a restarted service already keep the worker
+                                // running: the first pipe client then joins it like a 2nd client.
+                                if (g_active_clients == 1u && g_orphan_video == 0u) {
                                     IspGeometry g = find_isp_geometry(req.arg0, req.arg1, req.arg2);
                                     g_req_w   = g.eye_w;
                                     g_req_h   = g.eye_h;
@@ -1508,8 +1774,8 @@ static void handle_pipe_client(HANDLE h_pipe) {
                                 if (!is_body_client) {
                                     is_body_client = true;
                                     ++g_body_clients;
-                                    if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients;
-                                    first_client = (g_body_clients == 1u);
+                                    if (g_body_hdr) g_body_hdr->active_body_clients = body_clients_locked();
+                                    first_client = (g_body_clients == 1u && !g_orphan_body_hold);
                                 }
                             }
                             if (first_client) start_body_life_locked();
@@ -1535,8 +1801,8 @@ static void handle_pipe_client(HANDLE h_pipe) {
                                 if (is_body_client) {
                                     is_body_client = false;
                                     if (g_body_clients > 0u) --g_body_clients;
-                                    if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients;
-                                    stop_it = (g_body_clients == 0u);
+                                    if (g_body_hdr) g_body_hdr->active_body_clients = body_clients_locked();
+                                    stop_it = (body_clients_locked() == 0u);
                                 }
                             }
                             if (stop_it) {
@@ -1571,7 +1837,7 @@ static void handle_pipe_client(HANDLE h_pipe) {
 
         {
             std::lock_guard<std::mutex> lk(g_state_mtx);
-            resp.active_clients = g_active_clients;
+            resp.active_clients = video_clients_locked();
             resp.width          = g_hdr ? g_hdr->width : g_req_w;
             resp.height         = g_hdr ? g_hdr->height : g_req_h;
             resp.fps            = g_hdr ? g_hdr->fps : g_req_fps;
@@ -1657,6 +1923,12 @@ int wmain(int argc, wchar_t** argv) {
         if (arg == L"--version") {
             std::printf("%s\n", kServiceVersion);
             return 0;
+        } else if (arg == L"--check-runtime") {
+            // Loads onnxruntime.dll (with the Visual C++ runtime check) as body tracking would, then exits.
+            std::string report;
+            const int rc = lpscam::OnnxPoseBackend::check_runtime(report);
+            std::printf("%s\n", report.c_str());
+            return rc;
         } else if (arg == L"--test-synthetic") {
             g_synthetic_mode = true;
         } else if (arg == L"--test-real-onnx") {
@@ -1734,6 +2006,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     service_log("[LPSCamService] Started (%s, managed=%d, synthetic=%d, global_shm=%d)",
                 kServiceVersion, g_managed_mode ? 1 : 0, g_synthetic_mode ? 1 : 0, g_shm_uses_global ? 1 : 0);
+    start_orphan_recovery_if_needed();
 
     while (!g_shutdown.load()) {
         HANDLE h_pipe = pending_pipe;
@@ -1808,6 +2081,7 @@ int wmain(int argc, wchar_t** argv) {
 
     // Join client threads first: their exit paths touch g_hdr / g_body_hdr and stop workers.
     join_all_client_threads();
+    if (g_orphan_thread.joinable()) g_orphan_thread.join();
     {
         std::lock_guard<std::mutex> life(g_body_life_mtx);
         stop_body_life_locked();

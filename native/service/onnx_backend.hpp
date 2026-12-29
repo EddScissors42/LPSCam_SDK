@@ -61,16 +61,10 @@ public:
             return false;
         }
 
-        h_ort_ = LoadLibraryExW(
-            ort_path.c_str(),
-            nullptr,
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
-        );
+        std::string load_error;
+        h_ort_ = load_ort_library(ort_path, load_error);
         if (!h_ort_) {
-            h_ort_ = LoadLibraryW(ort_path.c_str());
-        }
-        if (!h_ort_) {
-            service_log("[LPSCamBody] LoadLibrary(onnxruntime.dll) failed (err=%lu).", GetLastError());
+            service_log("[LPSCamBody] ERROR: %s", load_error.c_str());
             return false;
         }
 
@@ -399,6 +393,209 @@ public:
 
         for (auto* v : outs) { if (v) ort_->ReleaseValue(v); }
         return true;
+    }
+
+    /*
+     * Microsoft Visual C++ v14 x64 runtime needed by onnxruntime.dll (it imports MSVCP140.dll,
+     * MSVCP140_1.dll, VCRUNTIME140.dll and VCRUNTIME140_1.dll; LPSCamService itself only needs the
+     * in-box UCRT). ORT 1.24.4 was linked with MSVC 14.44, which the installer requires; a runtime
+     * older than 14.40 is refused because it crashes inside std::mutex (VS 17.10 ABI change). The
+     * refusal is judged on the file version of System32\\msvcp140.dll (the file that loads), with the
+     * registered version only as a fallback.
+     */
+    static constexpr DWORD kVcRuntimeRecommendedMinor = 44;
+    static constexpr DWORD kVcRuntimeRefuseBelowMinor = 40;
+
+    struct VcRuntimeVersion {
+        bool  found = false;
+        DWORD major = 0, minor = 0, bld = 0;
+    };
+
+    /* Version registered by VC_redist.x64.exe (64-bit registry view first, then WOW6432Node). */
+    static VcRuntimeVersion query_vc_runtime_version() {
+        static const wchar_t* kKey = L"SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64";
+        const DWORD views[2] = { RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY };
+        VcRuntimeVersion v;
+        for (DWORD view : views) {
+            DWORD installed = 0, major = 0, minor = 0, bld = 0;
+            auto get = [&](const wchar_t* name, DWORD& out) {
+                DWORD size = sizeof(out);
+                return RegGetValueW(HKEY_LOCAL_MACHINE, kKey, name, RRF_RT_REG_DWORD | view,
+                                    nullptr, &out, &size) == ERROR_SUCCESS;
+            };
+            if (get(L"Installed", installed) && installed == 1u && get(L"Major", major) &&
+                get(L"Minor", minor) && get(L"Bld", bld)) {
+                v.found = true;
+                v.major = major;
+                v.minor = minor;
+                v.bld = bld;
+                return v;
+            }
+        }
+        return v;
+    }
+
+    /*
+     * File version of a DLL (VS_FIXEDFILEINFO, major.minor.build), e.g. System32\msvcp140.dll. The
+     * registry value above is written by VC_redist.x64.exe even when it exits 3010 with the old DLL
+     * still in use: until the reboot the registry says 14.4x while the file that loads is the old
+     * one. version.dll is loaded on demand from System32 (no import, no new link dependency).
+     */
+    static VcRuntimeVersion query_dll_file_version(const std::wstring& path) {
+        VcRuntimeVersion v;
+        using FnSize  = DWORD(WINAPI*)(LPCWSTR, LPDWORD);
+        using FnInfo  = BOOL(WINAPI*)(LPCWSTR, DWORD, DWORD, LPVOID);
+        using FnQuery = BOOL(WINAPI*)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
+        HMODULE hv = LoadLibraryExW(L"version.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!hv) return v;
+        auto f_size  = reinterpret_cast<FnSize>(GetProcAddress(hv, "GetFileVersionInfoSizeW"));
+        auto f_info  = reinterpret_cast<FnInfo>(GetProcAddress(hv, "GetFileVersionInfoW"));
+        auto f_query = reinterpret_cast<FnQuery>(GetProcAddress(hv, "VerQueryValueW"));
+        if (f_size && f_info && f_query) {
+            DWORD ignored = 0;
+            const DWORD size = f_size(path.c_str(), &ignored);
+            if (size > 0u) {
+                std::vector<uint8_t> data(size);
+                VS_FIXEDFILEINFO* ffi = nullptr;
+                UINT len = 0;
+                if (f_info(path.c_str(), 0, size, data.data()) &&
+                    f_query(data.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &len) && ffi &&
+                    len >= sizeof(VS_FIXEDFILEINFO) && ffi->dwSignature == 0xFEEF04BDu) {
+                    v.found = true;
+                    v.major = HIWORD(ffi->dwFileVersionMS);
+                    v.minor = LOWORD(ffi->dwFileVersionMS);
+                    v.bld   = HIWORD(ffi->dwFileVersionLS);
+                }
+            }
+        }
+        FreeLibrary(hv);
+        return v;
+    }
+
+    /* The msvcp140.dll that onnxruntime.dll will bind to when no app-local copy exists (System32). */
+    static std::wstring system_msvcp140_path() {
+        wchar_t sys[MAX_PATH] = {};
+        const UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+        if (n == 0u || n >= MAX_PATH) return L"";
+        return std::wstring(sys, n) + L"\\msvcp140.dll";
+    }
+
+    /*
+     * Version that decides the "refuse below 14.40" guard: the file version of the msvcp140.dll that
+     * will actually load (it is what crashes in std::mutex), or the registered version when that file
+     * cannot be read. `from_file` says which one it is.
+     */
+    static VcRuntimeVersion effective_vc_runtime_version(bool& from_file) {
+        const std::wstring path = system_msvcp140_path();
+        if (!path.empty() && file_exists(path)) {
+            const VcRuntimeVersion fv = query_dll_file_version(path);
+            if (fv.found) {
+                from_file = true;
+                return fv;
+            }
+        }
+        from_file = false;
+        return query_vc_runtime_version();
+    }
+
+    /*
+     * Loads onnxruntime.dll from `ort_path` after checking the Visual C++ runtime. On failure returns
+     * nullptr and a one-line, user-facing reason in `error` (logged by initialize(), printed by
+     * `LPSCamService.exe --check-runtime`).
+     */
+    static HMODULE load_ort_library(const std::wstring& ort_path, std::string& error) {
+        error.clear();
+        const size_t slash = ort_path.find_last_of(L"\\/");
+        const std::wstring ort_dir = (slash == std::wstring::npos) ? L"." : ort_path.substr(0, slash);
+        const bool app_local_crt = file_exists(ort_dir + L"\\msvcp140.dll");
+        const VcRuntimeVersion reg = query_vc_runtime_version();
+        bool from_file = false;
+        const VcRuntimeVersion vc = effective_vc_runtime_version(from_file);
+        char buf[512];
+        if (!app_local_crt && vc.found && vc.major == 14u && vc.minor < kVcRuntimeRefuseBelowMinor) {
+            const bool pending = from_file && reg.found && reg.major == 14u && reg.minor >= kVcRuntimeRefuseBelowMinor;
+            std::snprintf(buf, sizeof(buf),
+                          "Microsoft Visual C++ x64 runtime %lu.%lu.%lu (%s) is too old for onnxruntime.dll "
+                          "(needs 14.%lu or newer). Body tracking is disabled. %s",
+                          static_cast<unsigned long>(vc.major), static_cast<unsigned long>(vc.minor),
+                          static_cast<unsigned long>(vc.bld),
+                          from_file ? "System32\\msvcp140.dll" : "registered",
+                          static_cast<unsigned long>(kVcRuntimeRecommendedMinor),
+                          pending ? "A newer runtime is registered but its files are replaced only at the next "
+                                    "restart: restart Windows."
+                                  : "Run LPSCam SDK Setup again, or install https://aka.ms/vc14/vc_redist.x64.exe.");
+            error = buf;
+            return nullptr;
+        }
+
+        HMODULE h = LoadLibraryExW(ort_path.c_str(), nullptr,
+                                   LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!h) h = LoadLibraryW(ort_path.c_str());
+        if (h) {
+            if (!app_local_crt && vc.found && vc.major == 14u && vc.minor < kVcRuntimeRecommendedMinor) {
+                service_log("[LPSCamBody] WARNING: Visual C++ x64 runtime %lu.%lu.%lu is older than the 14.%lu "
+                            "onnxruntime.dll was built with; update it if body tracking crashes.",
+                            static_cast<unsigned long>(vc.major), static_cast<unsigned long>(vc.minor),
+                            static_cast<unsigned long>(vc.bld),
+                            static_cast<unsigned long>(kVcRuntimeRecommendedMinor));
+            }
+            return h;
+        }
+
+        const DWORD err = GetLastError();
+        if (err == ERROR_MOD_NOT_FOUND) {
+            std::snprintf(buf, sizeof(buf),
+                          "onnxruntime.dll could not be loaded (err=126, a dependency is missing): the Microsoft "
+                          "Visual C++ x64 runtime (MSVCP140, MSVCP140_1, VCRUNTIME140, VCRUNTIME140_1) is %s. Body tracking is "
+                          "disabled. Run LPSCam SDK Setup again, or install https://aka.ms/vc14/vc_redist.x64.exe.",
+                          vc.found ? "registered but one of its DLLs could not be loaded" : "not installed");
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                          "onnxruntime.dll could not be loaded (err=%lu). Body tracking is disabled. "
+                          "Visual C++ x64 runtime: %s%lu.%lu.%lu.",
+                          static_cast<unsigned long>(err), vc.found ? "" : "not registered, ",
+                          static_cast<unsigned long>(vc.major), static_cast<unsigned long>(vc.minor),
+                          static_cast<unsigned long>(vc.bld));
+        }
+        error = buf;
+        return nullptr;
+    }
+
+    /*
+     * `LPSCamService.exe --check-runtime`: resolves and loads onnxruntime.dll exactly as body tracking
+     * does, checks OrtGetApiBase/GetApi(17), unloads it and reports one line. Returns 0 when usable.
+     */
+    static int check_runtime(std::string& report) {
+        const std::wstring ort_path = find_ort_dll_path();
+        if (ort_path.empty()) {
+            report = "ERROR: onnxruntime.dll not found (LPSCAM_ORT_DLL, <exe>, %LPSCAM_SDK_DIR%\\Runtime).";
+            return 2;
+        }
+        std::string error;
+        HMODULE h = load_ort_library(ort_path, error);
+        if (!h) {
+            report = "ERROR: " + error;
+            return 3;
+        }
+        using FnGetApiBase = const OrtApiBase*(ORT_API_CALL*)(void);
+        auto get_base = reinterpret_cast<FnGetApiBase>(GetProcAddress(h, "OrtGetApiBase"));
+        const OrtApiBase* base = get_base ? get_base() : nullptr;
+        const bool api_ok = base && base->GetApi && base->GetApi(17) != nullptr;
+        const char* ort_ver = (base && base->GetVersionString) ? base->GetVersionString() : "?";
+        const VcRuntimeVersion vc = query_vc_runtime_version();
+        const std::wstring msvcp = system_msvcp140_path();
+        const VcRuntimeVersion fv = msvcp.empty() ? VcRuntimeVersion{} : query_dll_file_version(msvcp);
+        char buf[320];
+        std::snprintf(buf, sizeof(buf), "%s: onnxruntime %s, OrtApi v17 %s, Visual C++ x64 runtime %s%lu.%lu.%lu, "
+                      "System32 msvcp140.dll %lu.%lu.%lu.",
+                      api_ok ? "OK" : "ERROR", ort_ver, api_ok ? "available" : "missing",
+                      vc.found ? "" : "not registered ", static_cast<unsigned long>(vc.major),
+                      static_cast<unsigned long>(vc.minor), static_cast<unsigned long>(vc.bld),
+                      static_cast<unsigned long>(fv.major), static_cast<unsigned long>(fv.minor),
+                      static_cast<unsigned long>(fv.bld));
+        FreeLibrary(h);
+        report = buf;
+        return api_ok ? 0 : 4;
     }
 
 private:

@@ -620,7 +620,8 @@ public:
         TrackRoiState                                roi{};
         std::unique_ptr<skalitz::SkalitzPipelineCpp> pipeline;
         std::vector<uint8_t>                         mask;
-        LPSCamBodySlot                               slot{};          // this frame's output
+        LPSCamBodySlot                               slot{};          // this frame's output (raw visibility)
+        std::array<float, lm::COUNT>                 pub_vis{};       // published (held) visibility of `slot`
         LPSCamBodySlot                               last_live{};     // last frame with a real landmark result
         bool                                         has_live = false;
         bool                                         live = false;    // real landmark result this frame
@@ -711,9 +712,13 @@ public:
         for (int i = 0; i < kMaxBodies; ++i) {
             auto& t = tracks_[static_cast<size_t>(i)];
             if (t.occupied && t.slot.tracked) {
-                out.slots[static_cast<size_t>(i)] = t.slot;
+                auto& o = out.slots[static_cast<size_t>(i)];
+                o = t.slot;
+                // Only the published output carries the held confidence; the tracker (and the mask split
+                // below) works on the raw value, like the pipeline stages and the Python reference.
+                for (int j = 0; j < lm::COUNT; ++j) o.landmarks[j].visibility = t.pub_vis[static_cast<size_t>(j)];
                 out.tracked_mask |= 1u << i;
-                sp[static_cast<size_t>(i)] = &out.slots[static_cast<size_t>(i)];
+                sp[static_cast<size_t>(i)] = &t.slot;
                 mp[static_cast<size_t>(i)] = t.mask.data();
             }
         }
@@ -756,7 +761,16 @@ private:
         stats_.skalitz_ms += ms_since(t0);
         v_off_ = t.pipeline->stereo_vertical_offset_px();
         has_v_off_ = true;
-        if (t.slot.tracked) t.slot.body_id = t.body_id;
+        if (t.slot.tracked) {
+            t.slot.body_id = t.body_id;
+            // A tracked (or coasted) slot always went through the confidence hold: keep the published value
+            // aside and give the tracker's own consumers the raw one back.
+            const auto& hold = t.pipeline->confidence_hold();
+            for (int j = 0; j < lm::COUNT; ++j) {
+                t.pub_vis[static_cast<size_t>(j)] = t.slot.landmarks[j].visibility;
+                t.slot.landmarks[j].visibility = hold.raw(j);
+            }
+        }
     }
 
     void note_live(Track& t, const FrameView& f) {

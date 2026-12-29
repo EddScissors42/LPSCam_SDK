@@ -1,11 +1,17 @@
 ; ============================================================================
-; LPSCam SDK — Official Windows Installer (Inno Setup 6)
+; LPSCam SDK — Official Windows Installer (Inno Setup 6.3 or newer)
 ; Direct all-in-one setup (English only, no component selection page):
+;   - Microsoft Visual C++ x64 Redistributable (needed by onnxruntime.dll; run only when missing/older)
 ;   - PlayStation 4 Camera WinUSB Driver & OV580 Firmware
 ;   - LPSCamMonitor Windows Service + LPSCamService + System32\LPSCam.dll
 ;   - LPSCam Preview (fast-launch Qt 6 live 60 FPS preview app)
 ;   - Developer SDK (C lpscam.h / LPSCam.lib, Python lpscam_sdk & examples)
 ; ============================================================================
+
+; The Pascal script below uses ExecAndCaptureOutput / TExecOutput, which Inno Setup added in 6.3.0
+#if Ver < EncodeVer(6,3,0)
+  #error LPSCam SDK Setup needs Inno Setup 6.3.0 or newer (ExecAndCaptureOutput)
+#endif
 
 #ifndef MyAppVersion
   #define MyAppVersion "0.1.0"
@@ -15,6 +21,22 @@
 #endif
 #ifndef OnnxRuntimeDir
   #define OnnxRuntimeDir "..\..\build\onnx_runtime"
+#endif
+#ifndef VcRedistDir
+  #define VcRedistDir "..\..\build\vc_redist"
+#endif
+; Keep in step with packaging/fetch_vc_redist.py (build_installer.py passes these with /D).
+#ifndef VcRedistVersion
+  #define VcRedistVersion "14.52.37025.0"
+#endif
+#ifndef VcRuntimeMinMajor
+  #define VcRuntimeMinMajor 14
+#endif
+#ifndef VcRuntimeMinMinor
+  #define VcRuntimeMinMinor 44
+#endif
+#ifndef VcRuntimeMinBld
+  #define VcRuntimeMinBld 0
 #endif
 #ifndef ViewerDistDir
   #define ViewerDistDir "..\..\dist\LPSCamViewer"
@@ -76,6 +98,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a Desktop shortcut for LPSCam Preview"; GroupDescription: "Additional Shortcuts:"; Flags: unchecked
 
 [Files]
+; Microsoft Visual C++ x64 Redistributable: extracted to {tmp} and run from PrepareToInstall only when needed
+Source: "{#VcRedistDir}\VC_redist.x64.exe"; Flags: dontcopy noencryption
+
 ; Core Driver & Firmware Scripts
 Source: "..\..\assets\driver\legacy_pscam_device.inf"; DestDir: "{app}\driver"; Flags: ignoreversion
 Source: "install_driver.ps1"; DestDir: "{app}\driver"; Flags: ignoreversion
@@ -128,6 +153,113 @@ Filename: "{app}\Viewer\{#MyViewerExe}"; Parameters: "--preview"; Description: "
 [Code]
 var
   ShouldRemoveDriverOnUninstall: Boolean;
+  VCRedistNeedsRestart: Boolean;
+
+const
+  VCRuntimeKey = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
+
+{ True when this registry view holds a VC++ v14 x64 runtime at least {#VcRuntimeMinMajor}.{#VcRuntimeMinMinor}.{#VcRuntimeMinBld}. }
+function VCRuntimeKeyIsCurrent(RootKey: Integer): Boolean;
+var
+  Installed, Major, Minor, Bld: Cardinal;
+begin
+  Result := False;
+  if not RegQueryDWordValue(RootKey, VCRuntimeKey, 'Installed', Installed) then Exit;
+  if Installed <> 1 then Exit;
+  if not RegQueryDWordValue(RootKey, VCRuntimeKey, 'Major', Major) then Exit;
+  if not RegQueryDWordValue(RootKey, VCRuntimeKey, 'Minor', Minor) then Exit;
+  if not RegQueryDWordValue(RootKey, VCRuntimeKey, 'Bld', Bld) then Exit;
+  Log(Format('VC++ x64 runtime registered: %d.%d.%d', [Major, Minor, Bld]));
+  if Major <> {#VcRuntimeMinMajor} then
+    Result := Major > {#VcRuntimeMinMajor}
+  else if Minor <> {#VcRuntimeMinMinor} then
+    Result := Minor > {#VcRuntimeMinMinor}
+  else
+    Result := Bld >= {#VcRuntimeMinBld};
+end;
+
+{ onnxruntime.dll imports MSVCP140, MSVCP140_1, VCRUNTIME140 and VCRUNTIME140_1 from System32. }
+function VCRuntimeIsCurrent(): Boolean;
+begin
+  Result := (VCRuntimeKeyIsCurrent(HKLM64) or VCRuntimeKeyIsCurrent(HKLM32))
+    and FileExists(ExpandConstant('{sys}\msvcp140.dll'))
+    and FileExists(ExpandConstant('{sys}\msvcp140_1.dll'))
+    and FileExists(ExpandConstant('{sys}\vcruntime140.dll'))
+    and FileExists(ExpandConstant('{sys}\vcruntime140_1.dll'));
+end;
+
+{ Runs the bundled VC_redist.x64.exe silently when needed. Returns '' on success, else the error to show. }
+function InstallVCRedistIfNeeded(): String;
+var
+  RedistExe: String;
+  ResultCode: Integer;
+begin
+  Result := '';
+  if VCRuntimeIsCurrent() then
+  begin
+    Log('VC++ x64 runtime is current; VC_redist.x64.exe not needed.');
+    Exit;
+  end;
+
+  ExtractTemporaryFile('VC_redist.x64.exe');
+  RedistExe := ExpandConstant('{tmp}\VC_redist.x64.exe');
+  Log('Installing Microsoft Visual C++ x64 Redistributable {#VcRedistVersion}...');
+  if not Exec(RedistExe, '/install /quiet /norestart', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Result := 'Could not start the Microsoft Visual C++ x64 Redistributable installer: ' +
+      SysErrorMessage(ResultCode) + #13#10#13#10 +
+      'Install it from https://aka.ms/vc14/vc_redist.x64.exe and run LPSCam SDK Setup again.';
+    Exit;
+  end;
+
+  Log(Format('VC_redist.x64.exe exit code: %d', [ResultCode]));
+  case ResultCode of
+    0, 1638: ; { 1638 = a newer version is already installed }
+    3010: VCRedistNeedsRestart := True;
+  else
+    Result := Format(
+      'The Microsoft Visual C++ x64 Redistributable {#VcRedistVersion} failed to install (exit code %d). ' +
+      'Body tracking needs it.' + #13#10#13#10 +
+      'Install it from https://aka.ms/vc14/vc_redist.x64.exe and run LPSCam SDK Setup again.', [ResultCode]);
+  end;
+end;
+
+{ VC_redist.x64.exe exit code 3010: ask for a restart on the finish page. }
+function NeedRestart(): Boolean;
+begin
+  Result := VCRedistNeedsRestart;
+end;
+
+{ After the files are in place, load onnxruntime.dll the way the service does and report a failure. }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ServiceExe: String;
+  Report: String;
+  ResultCode: Integer;
+  Output: TExecOutput;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  if VCRedistNeedsRestart then
+  begin
+    Log('Skipping LPSCamService --check-runtime: the VC++ runtime update finishes after the restart.');
+    Exit;
+  end;
+  ServiceExe := ExpandConstant('{app}\Runtime\LPSCamService.exe');
+  if not ExecAndCaptureOutput(ServiceExe, '--check-runtime', ExpandConstant('{app}\Runtime'),
+      SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
+  begin
+    Log('Could not run LPSCamService --check-runtime: ' + SysErrorMessage(ResultCode));
+    Exit;
+  end;
+  Report := '';
+  if GetArrayLength(Output.StdOut) > 0 then
+    Report := Output.StdOut[0];
+  Log(Format('LPSCamService --check-runtime exit code %d: %s', [ResultCode, Report]));
+  if ResultCode <> 0 then
+    SuppressibleMsgBox(
+      'Camera video is installed, but body tracking cannot start on this PC:' + #13#10#13#10 + Report,
+      mbError, MB_OK, IDOK);
+end;
 
 { The finish page shows no sidebar art: hide the bitmap and let the text use the full page width. }
 procedure CurPageChanged(CurPageID: Integer);
@@ -153,13 +285,29 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   MonitorExe: String;
   ResultCode: Integer;
+  ServiceRemoved: Boolean;
 begin
   Result := '';
+  ServiceRemoved := False;
   { Stop any existing LPSCamMonitor service cleanly before upgrading Runtime binaries }
   MonitorExe := ExpandConstant('{app}\Runtime\LPSCamMonitor.exe');
   if FileExists(MonitorExe) then
   begin
-    Exec(MonitorExe, '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    ServiceRemoved := Exec(MonitorExe, '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+
+  { After the service is stopped (it may hold the old runtime loaded through onnxruntime.dll) }
+  Result := InstallVCRedistIfNeeded();
+
+  { The setup aborts here and Inno rolls nothing back: put the old (untouched) install's service back,
+    so a failed runtime update does not also take camera video away. }
+  if (Result <> '') and ServiceRemoved and FileExists(MonitorExe) then
+  begin
+    Log('VC++ runtime install failed; re-registering the existing LPSCamMonitor service.');
+    if not Exec(MonitorExe, '--install-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      Log('Could not re-register LPSCamMonitor: ' + SysErrorMessage(ResultCode))
+    else
+      Log(Format('LPSCamMonitor --install-service exit code %d', [ResultCode]));
   end;
 end;
 

@@ -1,5 +1,5 @@
 """
-Unified build orchestrator for the LPSCam SDK Windows Installer (Native C++20 + PyInstaller + Inno Setup 6).
+Unified build orchestrator for the LPSCam SDK Windows Installer (Native C++20 + PyInstaller + Inno Setup 6.3+).
 
 Usage:
     py packaging/build_installer.py
@@ -24,12 +24,27 @@ if str(ROOT_DIR) not in sys.path:
 from version import __version__  # noqa: E402
 
 
-def _load_script_fn(script_path: Path, fn_name: str):
+def _load_script_module(script_path: Path):
     spec = importlib.util.spec_from_file_location(f"_lpscam_{script_path.stem}", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return getattr(mod, fn_name)
+    return mod
+
+
+def _load_script_fn(script_path: Path, fn_name: str):
+    return getattr(_load_script_module(script_path), fn_name)
+
+
+def iscc_vc_redist_defines(vc_redist_mod, vc_redist_dir: Path) -> list[str]:
+    """ISCC /D defines that keep lpscam_sdk.iss in step with packaging/fetch_vc_redist.py."""
+    return [
+        f"/DVcRedistDir={vc_redist_dir}",
+        f"/DVcRedistVersion={vc_redist_mod.VC_REDIST_VERSION}",
+        f"/DVcRuntimeMinMajor={vc_redist_mod.VC_RUNTIME_MIN_MAJOR}",
+        f"/DVcRuntimeMinMinor={vc_redist_mod.VC_RUNTIME_MIN_MINOR}",
+        f"/DVcRuntimeMinBld={vc_redist_mod.VC_RUNTIME_MIN_BLD}",
+    ]
 
 
 def _run(cmd: list[str], *, cwd: Path = ROOT_DIR, env: dict[str, str] | None = None) -> None:
@@ -40,7 +55,7 @@ def _run(cmd: list[str], *, cwd: Path = ROOT_DIR, env: dict[str, str] | None = N
 
 
 def find_iscc(explicit: str | None = None) -> Path | None:
-    """Locates Inno Setup 6 compiler (`ISCC.exe`) on Windows."""
+    """Locates the Inno Setup 6 compiler (`ISCC.exe`) on Windows (the script needs 6.3 or newer)."""
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit))
@@ -115,6 +130,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-tests", action="store_true", help="Skip ruff & unittest pre-build checks")
     parser.add_argument("--skip-native", action="store_true", help="Reuse existing build/native without recompiling C++")
     parser.add_argument("--skip-onnx", action="store_true", help="Reuse existing build/onnx_runtime without fetching")
+    parser.add_argument(
+        "--skip-vcredist", action="store_true", help="Reuse existing build/vc_redist without fetching/verifying"
+    )
     parser.add_argument("--skip-viewer", action="store_true", help="Reuse existing dist/LPSCamViewer without rebuilding")
     parser.add_argument("--skip-iscc", action="store_true", help="Stop before invoking Inno Setup ISCC.exe")
     parser.add_argument("--iscc", default=None, help="Explicit path to ISCC.exe")
@@ -125,6 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     art_dir = ROOT_DIR / "build" / "installer_art"
     native_dir = ROOT_DIR / "build" / "native"
     onnx_dir = ROOT_DIR / "build" / "onnx_runtime"
+    vc_redist_dir = ROOT_DIR / "build" / "vc_redist"
     sdk_stage = ROOT_DIR / "build" / "sdk_stage"
     dist_dir = ROOT_DIR / "dist"
     viewer_dist = dist_dir / "LPSCamViewer"
@@ -133,6 +152,11 @@ def main(argv: list[str] | None = None) -> int:
         print("[STEP] Verifying/fetching ONNX Runtime DirectML & BlazePose Full model...")
         fetch_onnx = _load_script_fn(ROOT_DIR / "packaging" / "fetch_onnx_runtime.py", "fetch_all")
         fetch_onnx(onnx_dir)
+
+    vc_redist_mod = _load_script_module(ROOT_DIR / "packaging" / "fetch_vc_redist.py")
+    if not args.skip_vcredist:
+        print("[STEP] Verifying/fetching Microsoft Visual C++ x64 Redistributable (needed by onnxruntime.dll)...")
+        vc_redist_mod.fetch_vc_redist(vc_redist_dir)
 
     if not args.skip_native:
         print("[STEP] Compiling native C++20 runtime (LPSCamMonitor, LPSCamService, LPSCam.dll)...")
@@ -177,10 +201,14 @@ def main(argv: list[str] | None = None) -> int:
         print("[OK] --skip-iscc set; native runtime, viewer, SDK staging, and artwork are ready.")
         return 0
 
+    vc_redist_exe = vc_redist_dir / vc_redist_mod.VC_REDIST_FILENAME
+    if not vc_redist_exe.is_file():
+        raise FileNotFoundError(f"Expected Visual C++ Redistributable at {vc_redist_exe}")
+
     iscc = find_iscc(args.iscc)
     if iscc is None:
         print(
-            "[ERROR] Inno Setup 6 (ISCC.exe) not found. Install it with:\n"
+            "[ERROR] Inno Setup 6.3 or newer (ISCC.exe) not found. Install it with:\n"
             "  winget install --id JRSoftware.InnoSetup -e --scope user",
             file=sys.stderr,
         )
@@ -194,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
             f"/DMyAppVersion={__version__}",
             f"/DNativeDir={native_dir}",
             f"/DOnnxRuntimeDir={onnx_dir}",
+            *iscc_vc_redist_defines(vc_redist_mod, vc_redist_dir),
             f"/DViewerDistDir={viewer_dist}",
             f"/DSdkStageDir={sdk_stage}",
             f"/DArtDir={art_dir}",

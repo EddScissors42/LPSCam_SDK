@@ -760,6 +760,83 @@ class TestSkalitzCppParity(unittest.TestCase):
         self.assertGreaterEqual(cpp["hidden_cos"], -0.8705)
         self.assertLess(cpp["hidden_hand_offset_err"], 1e-3)
 
+    # ------------------------------------------------------------------------------- published confidence hold
+    # No Python counterpart (the reference publishes the raw value), so these are invariant tests. The game maps
+    # confidence to a Kinect TrackingState (Tracked at >= 0.3 natively, >= 0.5 in the kit example) and zeroes a
+    # joint's energy when it drops out of Tracked, so a short dip must stay above 0.5.
+
+    def _hold(self, frames):
+        """frames: (dt, x, y, raw) tuples -> published LEFT_WRIST confidence per frame."""
+        nums = [len(frames)]
+        for f in frames:
+            nums.extend(f)
+        return _run_cli_feed(self.cli, "--feed-confidence-hold", nums)["published"]
+
+    def test_confidence_hold_short_dip_never_leaves_tracked(self):
+        for fps in (60.0, 30.0):
+            dt = 1.0 / fps
+            n_dip = int(round(0.20 * fps))   # 200 ms dip at 0.35 (blurred wrist in a fast swing)
+            seq = [(dt, 0.5, 0.5, 0.9)] * int(fps) + [(dt, 0.5, 0.5, 0.35)] * n_dip + [(dt, 0.5, 0.5, 0.9)] * 5
+            out = self._hold(seq)
+            dip = out[int(fps):int(fps) + n_dip]
+            self.assertTrue(all(v >= 0.899 for v in dip), f"{fps} FPS dip published {dip}")
+            self.assertAlmostEqual(out[-1], 0.9, places=6)
+
+    def test_confidence_hold_attack_is_immediate(self):
+        out = self._hold([(1 / 60, 0.5, 0.5, 0.2)] * 30 + [(1 / 60, 0.5, 0.5, 0.95)])
+        self.assertAlmostEqual(out[0], 0.2, places=6)
+        self.assertAlmostEqual(out[-1], 0.95, places=6)
+
+    def test_confidence_hold_sustained_drop_releases_after_hold(self):
+        dt = 1.0 / 60.0
+        out = self._hold([(dt, 0.5, 0.5, 0.9)] * 30 + [(dt, 0.5, 0.5, 0.2)] * 90)
+        low = out[30:]
+        # Held for the 0.25 s hold (15 frames), then decays (tau 0.12 s), never below the raw value
+        self.assertTrue(all(v >= 0.899 for v in low[:14]), low[:16])
+        self.assertLess(low[16], 0.9)
+        t_below_05 = next(i for i, v in enumerate(low) if v < 0.5) * dt
+        self.assertGreater(t_below_05, 0.25)
+        self.assertLess(t_below_05, 0.45)
+        self.assertLess(low[int(0.6 / dt)], 0.3)
+        self.assertAlmostEqual(low[-1], 0.2, delta=0.01)
+        self.assertTrue(all(v >= 0.2 - 1e-6 for v in low))
+        self.assertTrue(all(a >= b - 1e-7 for a, b in zip(low, low[1:], strict=False)), "release is monotonic")
+
+    def test_confidence_hold_lost_joint_drops_at_once(self):
+        dt = 1.0 / 60.0
+        base = [(dt, 0.5, 0.5, 0.9)] * 30
+        # Network says "not seen": no hold
+        out = self._hold(base + [(dt, 0.5, 0.5, 0.05)] * 3)
+        self.assertAlmostEqual(out[30], 0.05, places=6)
+        # Landmark leaves the image: no hold even at a middling raw value
+        out = self._hold(base + [(dt, 1.3, 0.5, 0.6)] * 3)
+        self.assertAlmostEqual(out[30], 0.6, places=6)
+        # Non-finite landmark: published raw (here 0)
+        out = self._hold(base + [(dt, float("nan"), 0.5, 0.6)])
+        self.assertLessEqual(out[30], 0.6 + 1e-6)
+
+    def test_confidence_hold_through_pipeline(self):
+        cpp = _run_cli(self.cli, "--test-confidence-hold")
+        w, sh, tr = cpp["wrist"], cpp["shoulder"], cpp["tracked"]
+        # 100 ms dip to 0.35 during the swing: still at the held 0.95
+        self.assertTrue(all(v >= 0.949 for v in w[60:66]), w[58:70])
+        # Network loses the wrist (raw 0.02): no hold, drops at once (to the estimator's hidden-arm floor 0.32)
+        self.assertTrue(all(v < 0.35 for v in w[90:100]), w[88:102])
+        self.assertGreaterEqual(w[100], 0.949)   # immediate re-attack
+        # Sustained low (raw 0.25 for 1 s): held 0.25 s, below 0.5 within 0.45 s, settles at the raw/floor level
+        self.assertTrue(all(v >= 0.949 for v in w[130:144]), w[128:150])
+        self.assertLess(w[130 + 27], 0.5)
+        self.assertLess(w[189], 0.35)
+        # Untouched joints are never modified
+        self.assertTrue(all(abs(v - 0.95) < 1e-6 for v in sh[:220]))
+        # Whole-body dropout: coasting keeps the held level through the 0.25 s hold, then decays; the slot is
+        # finally released (tracked 0) and the next detection starts from a reset hold
+        self.assertTrue(all(tr[220:235]))
+        self.assertTrue(all(v >= 0.9 for v in sh[220:235]), sh[218:240])
+        self.assertEqual(tr[-1], 0)
+        coast_end = tr.index(0, 220)
+        self.assertLess(sh[coast_end - 1], 0.5)
+
     # ------------------------------------------------------------------------------------------------ F7: identity
 
     def test_identity_gate_rejects_other_shirt_and_pipeline_coasts(self):

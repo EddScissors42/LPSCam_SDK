@@ -171,5 +171,158 @@ class TestInstallerPackaging(unittest.TestCase):
                 self.assertEqual(PS4DriverInstaller.get_inf_path(), fake_inf)
 
 
+class TestVcRedistPackaging(unittest.TestCase):
+    """Microsoft Visual C++ x64 Redistributable needed by onnxruntime.dll (body tracking)."""
+
+    VC_DLLS = {"msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.vc = _load_module_from_path("_test_vc_redist", ROOT_DIR / "packaging" / "fetch_vc_redist.py")
+        cls.iss = (ROOT_DIR / "packaging" / "installer" / "lpscam_sdk.iss").read_text(encoding="utf-8")
+
+    def test_pinned_download_constants(self):
+        vc = self.vc
+        self.assertTrue(vc.VC_REDIST_URL.startswith("https://download.visualstudio.microsoft.com/"))
+        self.assertNotIn("aka.ms", vc.VC_REDIST_URL)  # moving link: not reproducible
+        self.assertIn(vc.VC_REDIST_SHA256.upper(), vc.VC_REDIST_URL)
+        self.assertRegex(vc.VC_REDIST_SHA256, r"^[0-9a-f]{64}$")
+        self.assertEqual(vc.VC_REDIST_FILENAME, "VC_redist.x64.exe")
+        self.assertEqual(tuple(vc.VC_REDIST_OK_EXIT_CODES), (0, 1638, 3010))
+        self.assertGreater(vc.VC_REDIST_SIZE, 10_000_000)
+        ver = tuple(int(x) for x in vc.VC_REDIST_VERSION.split("."))
+        minimum = (vc.VC_RUNTIME_MIN_MAJOR, vc.VC_RUNTIME_MIN_MINOR, vc.VC_RUNTIME_MIN_BLD)
+        self.assertGreaterEqual(ver[:3], minimum, "Bundled redistributable is older than the required runtime")
+
+    def test_fetch_verifies_size_and_sha256(self):
+        vc = self.vc
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            with mock.patch.object(vc, "_download", return_value=b"not the redistributable"):
+                with self.assertRaises(RuntimeError):
+                    vc.fetch_vc_redist(out)
+            self.assertFalse((out / vc.VC_REDIST_FILENAME).exists())
+
+            import hashlib
+
+            blob = b"MZ" + b"\x00" * 1022
+            with mock.patch.multiple(
+                vc, VC_REDIST_SHA256=hashlib.sha256(blob).hexdigest(), VC_REDIST_SIZE=len(blob)
+            ):
+                with mock.patch.object(vc, "_download", return_value=blob) as dl:
+                    path = vc.fetch_vc_redist(out)
+                    self.assertEqual(path.read_bytes(), blob)
+                    vc.fetch_vc_redist(out)  # verified copy present: no second download
+                    self.assertEqual(dl.call_count, 1)
+
+    def test_inno_script_runs_redist_only_when_needed(self):
+        vc, text = self.vc, self.iss
+        for required in (
+            'Source: "{#VcRedistDir}\\VC_redist.x64.exe"; Flags: dontcopy',
+            "ExtractTemporaryFile('VC_redist.x64.exe')",
+            "'/install /quiet /norestart'",
+            "SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64",
+            "HKLM64",
+            "HKLM32",
+            "0, 1638:",
+            "3010: VCRedistNeedsRestart := True;",
+            "function NeedRestart(): Boolean;",
+            "Result := InstallVCRedistIfNeeded();",
+            "'--check-runtime'",
+            f'#define VcRedistVersion "{vc.VC_REDIST_VERSION}"',
+            f"#define VcRuntimeMinMajor {vc.VC_RUNTIME_MIN_MAJOR}",
+            f"#define VcRuntimeMinMinor {vc.VC_RUNTIME_MIN_MINOR}",
+            f"#define VcRuntimeMinBld {vc.VC_RUNTIME_MIN_BLD}",
+        ):
+            self.assertIn(required, text, f"Missing expected entry in lpscam_sdk.iss: {required}")
+        for dll in self.VC_DLLS:
+            self.assertIn(f"{{sys}}\\{dll}", text)
+        # The redistributable runs after the old service is stopped (it may hold the runtime loaded).
+        prep = text[text.index("function PrepareToInstall"):]
+        self.assertLess(prep.index("--uninstall-service"), prep.index("InstallVCRedistIfNeeded()"))
+        # ...and a failed redist (setup aborts, nothing rolled back) re-registers the old service.
+        prep = prep[: prep.index("function InitializeUninstall")]
+        self.assertLess(prep.index("InstallVCRedistIfNeeded()"), prep.index("'--install-service'"))
+        self.assertIn("(Result <> '') and ServiceRemoved", prep)
+        # ExecAndCaptureOutput / TExecOutput need Inno Setup 6.3+: older ISCC stops with a clear #error.
+        self.assertIn("#if Ver < EncodeVer(6,3,0)", text)
+        self.assertLess(text.index("#if Ver < EncodeVer(6,3,0)"), text.index("ExecAndCaptureOutput(ServiceExe"))
+        # Inno parses any [Code] line starting with '[' as a section tag.
+        code = text[text.index("[Code]") + len("[Code]"):]
+        for line in code.splitlines():
+            self.assertFalse(line.lstrip().startswith("["), f"Line parsed as a section tag: {line!r}")
+
+    def test_build_installer_passes_vc_defines(self):
+        vc = self.vc
+        builder = _load_module_from_path("_test_builder_vc", ROOT_DIR / "packaging" / "build_installer.py")
+        defines = builder.iscc_vc_redist_defines(vc, Path("X:/vc"))
+        self.assertIn(f"/DVcRedistDir={Path('X:/vc')}", defines)
+        self.assertIn(f"/DVcRedistVersion={vc.VC_REDIST_VERSION}", defines)
+        self.assertIn(f"/DVcRuntimeMinMinor={vc.VC_RUNTIME_MIN_MINOR}", defines)
+
+    def test_service_minimum_matches_installer(self):
+        import re
+
+        src = (ROOT_DIR / "native" / "service" / "onnx_backend.hpp").read_text(encoding="utf-8")
+        m = re.search(r"kVcRuntimeRecommendedMinor\s*=\s*(\d+)", src)
+        self.assertIsNotNone(m)
+        self.assertEqual(int(m.group(1)), self.vc.VC_RUNTIME_MIN_MINOR)
+        self.assertIn("ERROR_MOD_NOT_FOUND", src)
+        # The refuse-below-14.40 guard reads the file version of the msvcp140.dll that loads (a 3010
+        # redist leaves the registry new and the System32 file old until the reboot).
+        load = src[src.index("static HMODULE load_ort_library"):]
+        load = load[: load.index("LoadLibraryExW(ort_path")]
+        self.assertIn("effective_vc_runtime_version(", load)
+        self.assertIn("GetFileVersionInfoW", src)
+
+    def test_pe_imports_need_only_the_redistributable_dlls(self):
+        try:
+            import pefile
+        except ImportError:
+            self.skipTest("pefile not installed")
+        ort = ROOT_DIR / "build" / "onnx_runtime" / "onnxruntime.dll"
+        if not ort.is_file():
+            self.skipTest("build/onnx_runtime not fetched")
+
+        def vc_imports(path: Path) -> set[str]:
+            pe = pefile.PE(str(path), fast_load=True)
+            pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
+            names = {e.dll.decode().lower() for e in getattr(pe, "DIRECTORY_ENTRY_IMPORT", [])}
+            pe.close()
+            return {n for n in names if n.startswith(("msvcp", "vcruntime", "concrt", "vcomp"))}
+
+        # An ORT bump that needs another VC DLL (msvcp140_2, concrt140, ...) must update the installer check.
+        self.assertTrue(vc_imports(ort) <= self.VC_DLLS, vc_imports(ort))
+        native_dir = ROOT_DIR / "build" / "native"
+        for name in ("LPSCamService.exe", "LPSCamMonitor.exe", "LPSCam.dll"):
+            if (native_dir / name).is_file():
+                self.assertEqual(vc_imports(native_dir / name), set(), f"{name} must only need the in-box UCRT")
+
+    def test_service_check_runtime_cli(self):
+        exe = ROOT_DIR / "build" / "native" / "LPSCamService.exe"
+        if os.name != "nt" or not exe.is_file():
+            self.skipTest("native service not built")
+        env = {k: v for k, v in os.environ.items() if k not in ("LPSCAM_ORT_DLL", "LPSCAM_SDK_DIR")}
+        proc = subprocess.run([str(exe), "--check-runtime"], capture_output=True, text=True, timeout=60, env=env)
+        line = proc.stdout.strip().splitlines()[0] if proc.stdout.strip() else ""
+        if proc.returncode == 0:
+            self.assertTrue(line.startswith("OK: onnxruntime "), line)
+        else:
+            self.assertIn(proc.returncode, (2, 3, 4), line)
+            self.assertTrue(line.startswith("ERROR: "), line)
+        if (ROOT_DIR / "build" / "onnx_runtime" / "onnxruntime.dll").is_file():
+            import winreg
+
+            try:
+                with winreg.OpenKey(
+                    winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
+                ) as key:
+                    minor = int(winreg.QueryValueEx(key, "Minor")[0])
+            except OSError:
+                minor = -1
+            if minor >= self.vc.VC_RUNTIME_MIN_MINOR:
+                self.assertEqual(proc.returncode, 0, line)
+
+
 if __name__ == "__main__":
     unittest.main()

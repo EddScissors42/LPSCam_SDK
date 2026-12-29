@@ -12,6 +12,8 @@
  *   6. LimbEnergyScalerCpp (identity at energy_scale 1.0, the pipeline default; LPSCamService sets x0.5 slow -> x1.0 fast) + ArticulationEnergyMeterCpp (8 articulations)
  *   7. InertialCoastingFilterCpp: Velocity-damped dropout bridging + YUY2 torso ID signature
  *   8. SilhouetteMaskRefinerCpp: 3x3 morph close/open + anatomical fallback + temporal hysteresis
+ *   9. ConfidenceHoldCpp: published per-joint confidence held across short dips (fast attack, 0.25 s hold,
+ *      then decay; lost joints drop at once), also on coasted frames. Every stage above runs on the raw value.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -31,6 +33,7 @@
 #include "limb_depth_fusion.hpp"
 #include "person_lock.hpp"
 #include "silhouette_mask.hpp"
+#include "confidence_hold.hpp"
 
 namespace skalitz {
 
@@ -48,6 +51,7 @@ public:
         identity_.reset();
         mask_refiner_.reset();
         limb_depth_.reset();
+        conf_hold_.reset();
         has_last_ts_ = false;
         last_ts_s_ = 0.0;
         reset_root();
@@ -59,6 +63,7 @@ public:
     const LimbDepthFusionCpp& limb_depth() const { return limb_depth_; }
     const DancerIdentityGateCpp& identity() const { return identity_; }
     const InertialCoastingFilterCpp& person_lock() const { return person_lock_; }
+    const ConfidenceHoldCpp& confidence_hold() const { return conf_hold_; }
 
     /* Body id stamped on every slot this pipeline outputs (owned by the orchestrator, kept across resets). */
     void set_body_id(uint32_t id) { person_lock_.set_body_id(id); }
@@ -135,17 +140,23 @@ public:
                 slot.energy_raw  = static_cast<float>(snap.mean_rad_s);
                 slot.energy_norm = static_cast<float>(std::clamp(snap.energy_factor, 0.0, 1.0));
                 mask_refiner_.refine(slot, mask_320x240, mask_pid);
+                conf_hold_.apply(slot, dt);
             } else {
                 estimator_.reset();
                 root_sway_.reset();
                 limb_scaler_.reset();
                 limb_depth_.reset();
                 reset_root();
+                conf_hold_.reset();
                 energy_meter_.decay_no_body(dt);
                 mask_refiner_.refine(slot, mask_320x240, mask_pid);
             }
             return;
         }
+
+        // Network confidence of this frame, before any floor: what the confidence hold judges a loss on
+        std::array<float, ConfidenceHoldCpp::kJoints> observed_conf{};
+        for (int i = 0; i < lm::COUNT; ++i) observed_conf[static_cast<size_t>(i)] = slot.landmarks[i].visibility;
 
         // 1. Real Dual-OV9713 Stereo Triangulation directly from L+R YUY2 luma
         std::array<std::array<float, 3>, lm::COUNT> lm_xyc{};
@@ -221,6 +232,9 @@ public:
 
         // 9. Update PersonLock (inertial velocity history, re-entry LERP, YUY2 torso appearance signature)
         person_lock_.record_valid(slot, mask_320x240, right_yuy2, width, height, dt);
+
+        // 10. Published confidence hold (after every consumer of the raw value, coasting history included)
+        conf_hold_.apply(slot, dt, &observed_conf);
     }
 
 private:
@@ -306,6 +320,7 @@ private:
     DancerIdentityGateCpp       identity_;
     SilhouetteMaskRefinerCpp    mask_refiner_;
     LimbDepthFusionCpp          limb_depth_;
+    ConfidenceHoldCpp           conf_hold_;
 
     bool   has_last_ts_ = false;
     double last_ts_s_ = 0.0;

@@ -437,10 +437,51 @@ inline bool load_verified_firmware(std::vector<uint8_t>& out_fw) {
     return false;
 }
 
+/*
+ * Serializes firmware uploads across LPSCamMonitor and LPSCamService. Both react to the same
+ * replug / resume (the monitor on PnP, the service when its capture reopen finds 0580), and
+ * WinUSB allows one handle, so without the lock one of them fails and the service can answer
+ * a reconnecting client with NO_DEVICE. Global\ when the caller may create it (SYSTEM), else
+ * Local\ (a console run). An abandoned mutex (holder crashed) is taken over normally.
+ */
+class FirmwareUploadLock {
+public:
+    explicit FirmwareUploadLock(DWORD wait_ms) {
+        h_ = CreateMutexW(nullptr, FALSE, L"Global\\LPSCamFirmwareUpload");
+        if (!h_) h_ = CreateMutexW(nullptr, FALSE, L"Local\\LPSCamFirmwareUpload");
+        if (!h_) {
+            owned_ = true; // no lock object: behave as before rather than never uploading
+            return;
+        }
+        const DWORD wr = WaitForSingleObject(h_, wait_ms);
+        owned_ = (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED);
+    }
+    ~FirmwareUploadLock() {
+        if (h_) {
+            if (owned_) ReleaseMutex(h_);
+            CloseHandle(h_);
+        }
+    }
+    FirmwareUploadLock(const FirmwareUploadLock&) = delete;
+    FirmwareUploadLock& operator=(const FirmwareUploadLock&) = delete;
+    bool owned() const { return owned_; }
+
+private:
+    HANDLE h_     = nullptr;
+    bool   owned_ = false;
+};
+
 inline bool upload_firmware_to_bootloader_once(uint32_t wait_reenum_ms = 5500u) {
     auto& api = WinUsbApi::instance();
     if (!api.available) return false;
 
+    // An upload in the other process takes up to ~8 s (chunks + re-enumeration wait)
+    FirmwareUploadLock upload_lock(12000u);
+    if (!upload_lock.owned()) {
+        return !find_ps4_winusb_paths(false, true).empty();
+    }
+
+    // Re-enumerate under the lock: the other process may have just finished the upload
     auto boot_devs = find_ps4_winusb_paths(true, false);
     if (boot_devs.empty()) {
         return !find_ps4_winusb_paths(false, true).empty();

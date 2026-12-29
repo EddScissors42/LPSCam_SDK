@@ -6,8 +6,12 @@
  *   - Watches USB PnP arrival/removal via CM_Register_Notification (zero busy polling)
  *   - Uploads SHA-256 verified OV580 firmware.bin automatically on 05A9:0580 plug-in
  *   - Warms up and supervises LPSCamService.exe in a Job Object while PS4 Camera is connected,
- *     and gracefully stops LPSCamService.exe when the camera is unplugged
- *   - Supports --console, --install-service, --uninstall-service, --version
+ *     restarts it with backoff if it exits unexpectedly (or fails to launch, or stops answering
+ *     GET_STATUS while alive: a hung service is terminated), and stops it only after the camera has
+ *     been absent for a continuous grace period AND the service reports no attached clients
+ *     (a connected game rides out an unplug / replug; see supervisor_policy.hpp)
+ *   - Installs itself with SCM failure actions (restart on failure)
+ *   - Supports --console, --install-service, --uninstall-service, --version, --self-test
  *
  * SPDX-License-Identifier: MIT
  */
@@ -21,8 +25,11 @@
 #include <string>
 #include <vector>
 
+#include "../include/lpscam.h"
+#include "../include/lpscam_ipc.h"
 #include "../common/ipc_win32.hpp"
 #include "../common/winusb_ov580.hpp"
+#include "supervisor_policy.hpp"
 
 using namespace lpscam;
 
@@ -79,6 +86,61 @@ static std::wstring get_sibling_service_exe() {
     return self.substr(0, slash + 1) + L"LPSCamService.exe";
 }
 
+// Asks LPSCamService how many clients are attached (GET_STATUS over the control pipe).
+// Returns false when the service cannot be asked (not listening, busy, hung, wrong reply).
+static bool query_service_clients(const IpcNames& names, uint32_t& out_clients) {
+    out_clients = 0;
+    HANDLE h = CreateFileW(names.pipe_name.c_str(), LPSCAM_PIPE_CLIENT_ACCESS, 0, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OVERLAPPED, nullptr);
+    if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY &&
+        WaitNamedPipeW(names.pipe_name.c_str(), 500)) {
+        h = CreateFileW(names.pipe_name.c_str(), LPSCAM_PIPE_CLIENT_ACCESS, 0, nullptr, OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED, nullptr);
+    }
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD mode = PIPE_READMODE_MESSAGE;
+    SetNamedPipeHandleState(h, &mode, nullptr, nullptr);
+
+    auto io = [&](bool is_write, void* buf, DWORD len) -> bool {
+        OVERLAPPED ovl{};
+        ovl.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ovl.hEvent) return false;
+        DWORD xfer = 0;
+        BOOL ok = is_write ? WriteFile(h, buf, len, &xfer, &ovl) : ReadFile(h, buf, len, &xfer, &ovl);
+        if (!ok) {
+            if (GetLastError() != ERROR_IO_PENDING) {
+                CloseHandle(ovl.hEvent);
+                return false;
+            }
+            if (WaitForSingleObject(ovl.hEvent, 2000) != WAIT_OBJECT_0) {
+                CancelIoEx(h, &ovl);
+                DWORD dummy = 0;
+                GetOverlappedResult(h, &ovl, &dummy, TRUE);
+                CloseHandle(ovl.hEvent);
+                return false;
+            }
+            if (!GetOverlappedResult(h, &ovl, &xfer, FALSE)) {
+                CloseHandle(ovl.hEvent);
+                return false;
+            }
+        }
+        CloseHandle(ovl.hEvent);
+        return xfer == len;
+    };
+
+    LPSCamPipeRequest req{};
+    req.magic   = LPSCAM_PIPE_MAGIC;
+    req.version = LPSCAM_PIPE_VERSION;
+    req.command = LPSCAM_CMD_GET_STATUS;
+    req.pid     = GetCurrentProcessId();
+    LPSCamPipeResponse resp{};
+    const bool ok = io(true, &req, sizeof(req)) && io(false, &resp, sizeof(resp)) &&
+                    resp.magic == LPSCAM_PIPE_MAGIC && resp.version == LPSCAM_PIPE_VERSION;
+    CloseHandle(h);
+    if (ok) out_clients = resp.active_clients;
+    return ok;
+}
+
 class ServiceSupervisor {
 public:
     ServiceSupervisor() {
@@ -104,22 +166,32 @@ public:
         if (job_) CloseHandle(job_);
     }
 
-    bool is_running() {
+    const IpcNames& names() const { return names_; }
+
+    // Live child process handle (for WaitForMultipleObjects), or nullptr.
+    HANDLE process_handle() const { return proc_; }
+
+    // Reaps an exited child. Returns true if it exited on its own (crash / unexpected exit).
+    bool reap_if_exited() {
         if (!proc_) return false;
         DWORD ec = 0;
-        if (!GetExitCodeProcess(proc_, &ec) || ec != STILL_ACTIVE) {
-            CloseHandle(proc_);
-            proc_ = nullptr;
-            return false;
-        }
+        if (GetExitCodeProcess(proc_, &ec) && ec == STILL_ACTIVE) return false;
+        service_log("[LPSCamMonitor] LPSCamService exited unexpectedly (exit=0x%08lX, ran %llu ms).",
+                    static_cast<unsigned long>(ec),
+                    static_cast<unsigned long long>(GetTickCount64() - launched_at_));
+        CloseHandle(proc_);
+        proc_ = nullptr;
         return true;
     }
 
-    void ensure_running() {
-        if (is_running()) return;
+    bool launch() {
+        if (proc_) return true;
 
         std::wstring exe = get_sibling_service_exe();
-        if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+        if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            service_log("[LPSCamMonitor] LPSCamService.exe not found next to the monitor (err=%lu).", GetLastError());
+            return false;
+        }
 
         if (child_stop_ev_) ResetEvent(child_stop_ev_);
 
@@ -143,14 +215,20 @@ public:
             &si,
             &pi
         );
-        if (!ok) return;
+        if (!ok) {
+            service_log("[LPSCamMonitor] CreateProcess(LPSCamService) failed (err=%lu).", GetLastError());
+            return false;
+        }
 
-        if (job_) {
-            AssignProcessToJobObject(job_, pi.hProcess);
+        if (job_ && !AssignProcessToJobObject(job_, pi.hProcess)) {
+            service_log("[LPSCamMonitor] AssignProcessToJobObject failed (err=%lu).", GetLastError());
         }
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
         proc_ = pi.hProcess;
+        launched_at_ = GetTickCount64();
+        service_log("[LPSCamMonitor] LPSCamService started (pid=%lu).", static_cast<unsigned long>(pi.dwProcessId));
+        return true;
     }
 
     void stop_service() {
@@ -165,13 +243,15 @@ public:
     }
 
 private:
-    HANDLE   job_           = nullptr;
-    HANDLE   proc_          = nullptr;
-    HANDLE   child_stop_ev_ = nullptr;
-    IpcNames names_;
+    HANDLE    job_           = nullptr;
+    HANDLE    proc_          = nullptr;
+    HANDLE    child_stop_ev_ = nullptr;
+    ULONGLONG launched_at_   = 0;
+    IpcNames  names_;
 };
 
 static void run_monitor_loop() {
+    using namespace lpscam::monitor_policy;
     g_pnp_event = CreateEventW(nullptr, FALSE, TRUE, nullptr); // Signaled initially for cold-boot scan
     ServiceSupervisor supervisor;
 
@@ -208,29 +288,83 @@ static void run_monitor_loop() {
         }
     }
 
-    int absent_ticks = 0;
+    AbsenceGrace   absence;
+    RestartBackoff backoff;
+    LivenessWatch  liveness;
+    // True from the first streaming-mode sighting until the monitor itself decides to stop the
+    // service. While true, an exited service is restarted (with backoff) whether or not the
+    // camera is currently present, so readers left attached to the shared memory get a writer
+    // back (LPSCamService resumes capture for them, see its restart recovery).
+    bool want_service = false;
 
     while (!g_stop.load()) {
-        HANDLE waits[2] = { g_stop_event, g_pnp_event };
-        DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 3000);
+        DWORD timeout_ms = 3000u;
+        const Tick now0 = GetTickCount64();
+        const Tick wait_left = backoff.wait_remaining(now0);
+        if (want_service && !supervisor.process_handle() && wait_left > 0u) {
+            timeout_ms = static_cast<DWORD>((std::min)(wait_left, static_cast<Tick>(3000u)));
+        }
+        HANDLE waits[3] = { g_stop_event, g_pnp_event, supervisor.process_handle() };
+        const DWORD n_waits = waits[2] ? 3u : 2u;
+        DWORD wr = WaitForMultipleObjects(n_waits, waits, FALSE, timeout_ms);
         if (wr == WAIT_OBJECT_0 || g_stop.load()) break;
+
+        const Tick now = GetTickCount64();
+        if (supervisor.reap_if_exited()) {
+            backoff.on_unexpected_exit(now);
+            service_log("[LPSCamMonitor] Restarting LPSCamService in %llu ms (consecutive quick exits: %u).",
+                        static_cast<unsigned long long>(backoff.wait_remaining(now)), backoff.failures());
+        }
 
         // 1. If PS4 Camera is connected in bootloader (0580), upload verified firmware immediately
         auto boot_devs = find_ps4_winusb_paths(true, false);
         if (!boot_devs.empty()) {
-            absent_ticks = 0;
-            upload_firmware_to_bootloader_once(5500u);
+            const bool up_ok = upload_firmware_to_bootloader_once(5500u);
+            service_log("[LPSCamMonitor] Bootloader camera found; firmware upload %s.", up_ok ? "done" : "FAILED");
         }
 
-        // 2. If PS4 Camera is present in streaming mode (058B/058A), keep LPSCamService warm
+        // 2. Streaming mode (058B/058A) present: keep LPSCamService warm
         auto stream_devs = find_ps4_winusb_paths(false, true);
-        if (!stream_devs.empty()) {
-            absent_ticks = 0;
-            supervisor.ensure_running();
-        } else if (boot_devs.empty()) {
-            // Debounce disconnect (2 checks ~3-6s) so 0580->058B re-enumeration doesn't flap service
-            if (++absent_ticks >= 2 && supervisor.is_running()) {
+        absence.observe(!boot_devs.empty() || !stream_devs.empty(), now);
+        if (!stream_devs.empty()) want_service = true;
+
+        if (want_service && !supervisor.process_handle() && backoff.wait_remaining(now) == 0u) {
+            if (supervisor.launch()) {
+                backoff.on_launch(now);
+                liveness.on_launch(now);
+            } else {
+                backoff.on_launch_failed(now);
+                service_log("[LPSCamMonitor] LPSCamService launch failed; retrying in %llu ms (consecutive failures: %u).",
+                            static_cast<unsigned long long>(backoff.wait_remaining(now)), backoff.failures());
+            }
+        }
+
+        // Liveness: a service that is alive but no longer answers GET_STATUS (deadlock) is
+        // terminated and restarted through the backoff, whether or not the camera is present.
+        if (supervisor.process_handle() && liveness.probe_due(now)) {
+            uint32_t ignored = 0;
+            liveness.on_probe(now, query_service_clients(supervisor.names(), ignored));
+            if (liveness.hung(now)) {
+                service_log("[LPSCamMonitor] LPSCamService has not answered GET_STATUS for %u probes; restarting it.",
+                            liveness.failed_probes());
                 supervisor.stop_service();
+                backoff.on_unexpected_exit(now);
+            }
+        }
+
+        // 3. Camera gone: stop only after a continuous, time-based grace AND with no client
+        //    attached. While a game holds a session the service keeps retrying the capture open,
+        //    so a replug resumes on the same shared-memory channels.
+        if (absence.absent() && supervisor.process_handle() && absence.absent_for(now) >= kAbsentGraceMs) {
+            uint32_t clients = 0;
+            const bool known = query_service_clients(supervisor.names(), clients);
+            liveness.on_probe(now, known);
+            if (absence.should_stop(now, known, clients)) {
+                service_log("[LPSCamMonitor] Camera absent for %llu ms and no clients; stopping LPSCamService.",
+                            static_cast<unsigned long long>(absence.absent_for(now)));
+                supervisor.stop_service();
+                backoff.on_intentional_stop();
+                want_service = false;
             }
         }
     }
@@ -334,6 +468,26 @@ static int install_windows_service() {
     desc.lpDescription = const_cast<LPWSTR>(kServiceDesc);
     ChangeServiceConfig2W(h_svc, SERVICE_CONFIG_DESCRIPTION, &desc);
 
+    // Recovery: restart the monitor 5 s after every failure, without limit (the SCM repeats the
+    // last action for each failure after the third, so the one-day reset changes nothing). Its job object kills LPSCamService when the monitor dies, so without this a single
+    // monitor crash would leave every game with NO_SERVICE until a reboot.
+    SC_ACTION actions[3] = {
+        { SC_ACTION_RESTART, 5000u },
+        { SC_ACTION_RESTART, 5000u },
+        { SC_ACTION_RESTART, 5000u },
+    };
+    SERVICE_FAILURE_ACTIONSW fa{};
+    fa.dwResetPeriod = 86400u;
+    fa.cActions      = 3u;
+    fa.lpsaActions   = actions;
+    if (!ChangeServiceConfig2W(h_svc, SERVICE_CONFIG_FAILURE_ACTIONS, &fa)) {
+        std::fprintf(stderr, "[LPSCamMonitor] Setting failure actions failed (err=%lu).\n", GetLastError());
+    }
+    // Also apply them when the service stops with a non-zero exit code (not only on a crash)
+    SERVICE_FAILURE_ACTIONS_FLAG fa_flag{};
+    fa_flag.fFailureActionsOnNonCrashFailures = TRUE;
+    ChangeServiceConfig2W(h_svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &fa_flag);
+
     StartServiceW(h_svc, 0, nullptr);
     CloseServiceHandle(h_svc);
     CloseServiceHandle(h_scm);
@@ -386,6 +540,15 @@ int wmain(int argc, wchar_t** argv) {
             return install_windows_service();
         } else if (arg == L"--uninstall-service") {
             return uninstall_windows_service();
+        } else if (arg == L"--self-test") {
+            const int bad = lpscam::monitor_policy::run_self_test(
+                [](const char* what) { std::printf("[FAIL] %s\n", what); });
+            if (bad == 0) {
+                std::printf("[OK] supervisor policy self-test passed\n");
+            } else {
+                std::printf("%d check(s) failed\n", bad);
+            }
+            return bad == 0 ? 0 : 1;
         } else if (arg == L"--console") {
             console_mode = true;
         }

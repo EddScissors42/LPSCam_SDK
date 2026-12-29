@@ -559,6 +559,20 @@ class TestMultiBodyParity(unittest.TestCase):
         self.assertGreater(res["detector_runs"], 0)
         self._check_solo(res)
 
+    def test_tracker_consumers_see_raw_confidence(self):
+        """
+        The published confidence hold must not leak into the tracker: during a 200 ms wrist dip (raw 0.2) the
+        output keeps the held value while t.slot / last_live (mask ownership, duplicate release, re-entry) carry
+        the raw one, as in the Python reference.
+        """
+        frames = _run_feed(self.cli, "--feed-tracker-raw-confidence", [0])["frames"]
+        self.assertEqual(len(frames), 6)
+        for f in frames:
+            self.assertEqual(f["tracked"], 1)
+            self.assertGreater(f["published"], 0.9)        # held across the dip
+            self.assertLess(f["internal"], 0.5)            # tracker consumers: raw
+            self.assertLess(f["last_live"], 0.5)
+
     # ---- tracker scenario: association, duplicate release, re-entry ----
     def test_assign_scenario_golden(self):
         """

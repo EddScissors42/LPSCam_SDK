@@ -3,7 +3,7 @@
  *
  * Exercises StereoMatcherCpp, LimbDepthFusionCpp, HandAnchorFilterCpp, UnifiedSkeletonEstimatorCpp,
  * ArticulationEnergyMeterCpp, LimbEnergyScalerCpp, RootSwayFilterCpp, DancerIdentityGateCpp,
- * InertialCoastingFilterCpp, SilhouetteMaskRefinerCpp, SkalitzPipelineCpp, the BlazePose person detector
+ * InertialCoastingFilterCpp, SilhouetteMaskRefinerCpp, ConfidenceHoldCpp, SkalitzPipelineCpp, the BlazePose person detector
  * post-processing (native/service/pose_detector_math.hpp) and the multi-body tracker
  * (native/service/multi_body_tracker.hpp) and emits JSON to stdout
  * for Python-vs-C++ parity verification (`tests/test_skalitz_parity.py`).
@@ -1055,6 +1055,78 @@ static int fallback_regression(bool with_detector) {
     return 0;
 }
 
+/*
+ * The tracker keeps the raw visibility for its own consumers (mask ownership, duplicate release, re-entry) and
+ * publishes the held one: one person, left wrist raw 0.2 on frames 40-45 (a 200 ms dip at 30 FPS).
+ * Prints per dip frame the published and the tracker-internal (t.slot / last_live) left-wrist visibility.
+ */
+class WristDipBackend final : public lpscam::mbt::BodyInferenceBackend {
+public:
+    ScriptedBackend inner;
+    float wrist_vis = -1.0f;
+    bool detector_available() const override { return false; }
+    int detect(const lpscam::mbt::FrameView&, lpscam::PersonDetection*, int, float& ms) override { ms = 0.0f; return -1; }
+    bool infer_roi(const lpscam::mbt::FrameView& f, lpscam::TrackRoiState& roi, const float* seed, LPSCamBodySlot& slot,
+                   uint8_t* mask, float& ms) override {
+        const bool ok = inner.infer_roi(f, roi, seed, slot, mask, ms);
+        if (ok && slot.tracked && wrist_vis >= 0.0f) slot.landmarks[lm::LEFT_WRIST].visibility = wrist_vis;
+        return ok;
+    }
+};
+
+static int tracker_raw_confidence() {
+    namespace mbt = lpscam::mbt;
+    (void)read_numbers();
+    WristDipBackend be;
+    be.inner.people[0] = { true, 0.45f, 0.95f, 60, 200 };
+    auto tracker = std::make_unique<mbt::MultiBodyTracker>();
+    const uint32_t W = 320, H = 200;
+    std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u);
+    std::vector<uint8_t> mask(LPSCAM_MASK_BYTES, 0u);
+    std::printf("{\"frames\":[");
+    bool first = true;
+    for (int k = 0; k < 60; ++k) {
+        be.wrist_vis = (k >= 40 && k < 46) ? 0.2f : -1.0f;
+        be.inner.render(frame, W, H);
+        mbt::FrameView fv;
+        fv.left = frame.data(); fv.right = frame.data(); fv.width = W; fv.height = H;
+        fv.timestamp_s = 20.0 + k / 30.0;
+        fv.synthetic = true;
+        mbt::TrackerOutput out;
+        tracker->process(be, fv, out, mask.data());
+        if (k < 40 || k >= 46) continue;
+        const auto& t = tracker->track(0);
+        std::printf("%s{\"k\":%d,\"tracked\":%u,\"published\":%.6f,\"internal\":%.6f,\"last_live\":%.6f}",
+                    first ? "" : ",", k, out.slots[0].tracked,
+                    static_cast<double>(out.slots[0].landmarks[lm::LEFT_WRIST].visibility),
+                    static_cast<double>(t.slot.landmarks[lm::LEFT_WRIST].visibility),
+                    static_cast<double>(t.last_live.landmarks[lm::LEFT_WRIST].visibility));
+        first = false;
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
+// Published confidence hold on one joint (LEFT_WRIST; every other joint is lost at raw 0).
+// Input: n, then per frame: dt x y raw. Output: the published value per frame.
+static int confidence_hold() {
+    Reader r{ read_numbers() };
+    const int n = r.next_int();
+    ConfidenceHoldCpp hold;
+    std::printf("{\"published\":[");
+    for (int t = 0; t < n; ++t) {
+        LPSCamBodySlot slot{};
+        const double dt = r.next();
+        slot.landmarks[lm::LEFT_WRIST].x = static_cast<float>(r.next());
+        slot.landmarks[lm::LEFT_WRIST].y = static_cast<float>(r.next());
+        slot.landmarks[lm::LEFT_WRIST].visibility = static_cast<float>(r.next());
+        hold.apply(slot, dt);
+        std::printf(t ? ",%.9g" : "%.9g", static_cast<double>(slot.landmarks[lm::LEFT_WRIST].visibility));
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
 } // namespace feed
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1463,6 +1535,54 @@ static int run_arm_limit_visibility() {
     return 0;
 }
 
+/*
+ * Published confidence hold through the whole SkalitzPipelineCpp (synthetic video: no stereo, no identity gate).
+ * Phases (60 FPS): 0-59 all joints 0.95 with the left arm swinging; 60-65 left wrist raw 0.35 (100 ms dip);
+ * 66-89 back to 0.95; 90-99 left wrist raw 0.02 (lost); 100-129 back to 0.95; 130-189 left wrist raw 0.25
+ * (sustained low, 1 s); 190-219 back to 0.95; 220-279 no detection at all (coast, then loss).
+ * Output per frame: published left wrist and left shoulder confidence and the slot's tracked flag.
+ */
+static int run_confidence_hold_pipeline() {
+    SkalitzPipelineCpp pipe;
+    std::vector<uint8_t> mask(LPSCAM_MASK_BYTES, 0u);
+    const double dt = 1.0 / 60.0;
+    double t_s = 5.0;
+    std::vector<double> wrist, shoulder;
+    std::vector<int> tracked;
+    for (int f = 0; f < 280; ++f) {
+        LPSCamBodySlot slot{};
+        fixture_pose::world_pose(slot);
+        const double swing = 0.20 * std::sin(f * 0.35);   // fast left-arm swing (~3.3 Hz)
+        slot.world_landmarks[lm::LEFT_WRIST].x += static_cast<float>(swing);
+        slot.world_landmarks[lm::LEFT_WRIST].y += static_cast<float>(0.5 * swing);
+        for (int i = 0; i < lm::COUNT; ++i) {
+            const auto& w = slot.world_landmarks[i];
+            slot.landmarks[i] = { 0.5f + 0.5f * w.x, 0.5f - 0.45f * w.y, 0.0f, 0.95f, 0.95f };
+        }
+        float wv = 0.95f;
+        if (f >= 60 && f < 66) wv = 0.35f;
+        else if (f >= 90 && f < 100) wv = 0.02f;
+        else if (f >= 130 && f < 190) wv = 0.25f;
+        slot.landmarks[lm::LEFT_WRIST].visibility = wv;
+        slot.tracked = (f < 220) ? 1u : 0u;
+        slot.presence_score = 0.95f;
+        slot.depth_m = 2.2f;
+        pipe.process(nullptr, nullptr, 640u, 480u, t_s, slot, mask.data(), true);
+        t_s += dt;
+        wrist.push_back(slot.tracked ? slot.landmarks[lm::LEFT_WRIST].visibility : 0.0);
+        shoulder.push_back(slot.tracked ? slot.landmarks[lm::LEFT_SHOULDER].visibility : 0.0);
+        tracked.push_back(static_cast<int>(slot.tracked));
+    }
+    std::printf("{\"wrist\":");
+    feed::print_doubles(wrist.data(), static_cast<int>(wrist.size()));
+    std::printf(",\"shoulder\":");
+    feed::print_doubles(shoulder.data(), static_cast<int>(shoulder.size()));
+    std::printf(",\"tracked\":[");
+    for (size_t i = 0; i < tracked.size(); ++i) std::printf(i ? ",%d" : "%d", tracked[i]);
+    std::printf("]}\n");
+    return 0;
+}
+
 static int run_ssd_anchors() {
     const auto anchors = lpscam::detector::generate_ssd_anchors();
     std::printf("{\"count\":%zu,\"anchors\":[", anchors.size());
@@ -1479,11 +1599,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
             "Usage: skalitz_parity_cli --test-hand-anchor|--test-energy|--test-stereo|--test-stereo-swapped|"
             "--test-imm|--test-coasting|--test-pipeline-stereo-arm|--test-identity-texture|--test-turn-carry|"
-            "--test-nan|--test-2d-smoother|--test-derived|--test-arm-limit-visibility|--test-tracker-energy-shaping|"
+            "--test-nan|--test-2d-smoother|--test-derived|--test-arm-limit-visibility|--test-confidence-hold|--feed-confidence-hold|--test-tracker-energy-shaping|"
             "--feed-limb-fusion|--feed-energy|--feed-limb-scaler|--feed-limb-scaler-fk|--feed-adaptive-scale|"
             "--feed-noise|--feed-arm-limit|"
             "--feed-torso-frame|--feed-identity|--test-ssd-anchors|--feed-detector-decode|"
-            "--feed-plausibility|--feed-dup-release|--feed-mask-compose|--feed-assign|--feed-fallback|--feed-solo-detector\n");
+            "--feed-plausibility|--feed-dup-release|--feed-mask-compose|--feed-assign|--feed-fallback|--feed-solo-detector|--feed-tracker-raw-confidence\n");
         return 1;
     }
     std::string mode(argv[1]);
@@ -1500,6 +1620,8 @@ int main(int argc, char** argv) {
     if (mode == "--test-2d-smoother")         return run_2d_smoother();
     if (mode == "--test-derived")             return run_derived_joints();
     if (mode == "--test-arm-limit-visibility") return run_arm_limit_visibility();
+    if (mode == "--test-confidence-hold") return run_confidence_hold_pipeline();
+    if (mode == "--feed-confidence-hold") return feed::confidence_hold();
     if (mode == "--feed-limb-fusion")  return feed::limb_fusion();
     if (mode == "--feed-energy")       return feed::energy();
     if (mode == "--feed-limb-scaler")  return feed::limb_scaler();
@@ -1518,5 +1640,6 @@ int main(int argc, char** argv) {
     if (mode == "--feed-assign")       return feed::assign_scenario();
     if (mode == "--feed-fallback")     return feed::fallback_regression(false);
     if (mode == "--feed-solo-detector") return feed::fallback_regression(true);
+    if (mode == "--feed-tracker-raw-confidence") return feed::tracker_raw_confidence();
     return 2;
 }
