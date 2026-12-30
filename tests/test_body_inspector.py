@@ -90,6 +90,15 @@ class TestOrbitView(unittest.TestCase):
         view.reset()
         self.assertEqual((view.yaw, view.pitch, view.dist), (*ov.PRESETS["front"], view.HOME_DIST))
 
+    def test_near_side_follows_the_mouse(self):
+        view = ov.OrbitView()
+        near = view.target + np.array((0.0, 0.0, -0.5))
+        before = view.project(near, 960, 600)[0][0]
+        view.orbit(60, 60)
+        after = view.project(near, 960, 600)[0][0]
+        self.assertGreater(after[0], before[0] + 20)
+        self.assertGreater(after[1], before[1] + 20)
+
     def test_quaternion_axes(self):
         np.testing.assert_allclose(ov.quat_axes((0, 0, 0, 1)), np.eye(3), atol=1e-12)
         h = math.sqrt(0.5)
@@ -267,7 +276,7 @@ class TestWindow(unittest.TestCase):
         self.assertEqual((view.yaw, view.pitch, view.dist), home, "the 2D view does not turn")
         page.seg_view.setCurrentIndex(1, emit=True)
         drag()
-        self.assertAlmostEqual(view.yaw, home[0] + 0.8)
+        self.assertAlmostEqual(view.yaw, home[0] - 0.8)
         self.assertAlmostEqual(view.pitch, home[1] + 0.24)
         pos = QPointF(50, 50)
         QApplication.sendEvent(page.canvas, QWheelEvent(pos, page.canvas.mapToGlobal(pos), QPoint(), QPoint(0, 120),
@@ -278,6 +287,19 @@ class TestWindow(unittest.TestCase):
         self.assertEqual((view.yaw, view.pitch, view.dist), home)
         page.btn_views["side"].click()
         self.assertEqual(view.yaw, ov.PRESETS["side"][0])
+
+    def test_view_buttons_show_keyboard_focus(self):
+        win, _fake = self._window()
+        win.body_page.seg_view.setCurrentIndex(1, emit=True)
+        win.show()
+        win.activateWindow()
+        self.assertTrue(_pump_events_until(win.isActiveWindow))
+        btn = win.body_page.btn_views["side"]
+        win.setFocus()
+        before = btn.grab().toImage()
+        btn.setFocus(Qt.FocusReason.TabFocusReason)
+        self.assertTrue(btn.hasFocus())
+        self.assertNotEqual(btn.grab().toImage(), before)
 
     def test_old_dll(self):
         win, _fake = self._window(_FakePS4Backend)

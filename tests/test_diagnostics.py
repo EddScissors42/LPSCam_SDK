@@ -202,6 +202,41 @@ class FakeBackend:
         return {"seq": 2 * n, "timestamp_us": n * 33333, "inference_ms": 11.0, "bodies": [{}], "provider": "CPU"}
 
 
+class TestStreamEdgeCases(unittest.TestCase):
+    def test_camera_restart_is_not_a_clock_wrap(self):
+        """The camera clock starts again when the service reopens the stream: only the real gap counts as lost."""
+        # Clock below half, above half, and about to wrap by itself (there a short gap cannot be told apart)
+        for before, gaps in ((200 * PTS_PERIOD, (0.6, 2.5)), (1100 * PTS_PERIOD, (0.6, 2.5)), (1500 * PTS_PERIOD, (2.5,))):
+            for gap_s in gaps:
+                with self.subTest(before=before, gap_s=gap_s):
+                    first = [(2 * i, (before + i * PTS_PERIOD) & 0xFFFFFFFF, i / 60.0) for i in range(200)]
+                    second = [(400 + 2 * i, (i + 3) * PTS_PERIOD, 199 / 60.0 + gap_s + i / 60.0) for i in range(200)]
+                    v = diag.summarize_video(first + second)
+                    self.assertEqual(v["restarts"], 1)
+                    self.assertAlmostEqual(v["lost"], gap_s * 60.0 - 1, delta=1)
+                    video = diag.stream_checks(diag.StreamResult(started=True, via_service=True, video=v))[0]
+                    self.assertNotEqual(video.status, diag.OK)
+                    self.assertIn("restarted 1x", video.detail)
+
+    def test_slower_mode_chosen_by_another_app(self):
+        class Slow(FakeBackend):
+            def read_frame(self, only_new=False):
+                n = int((time.perf_counter() - self._t0) * 30)
+                if n <= self._frame:
+                    return None
+                self._frame = n
+                self.last_frame_meta = {"seq": 2 * n, "uvc_pts": 2 * n * PTS_PERIOD, "timestamp_us": n * 33333, "fps": 30}
+                return np.full((80, 128, 3), 90, np.uint8)
+
+        res = diag.run_stream_test(lambda **_k: Slow(), warmup_s=0.1, measure_s=1.0)
+        self.assertEqual(res.video["target_fps"], 30.0)
+        self.assertGreater(res.video["fps"] / 30.0, 0.8)
+        res.video["fps"] = 30.0
+        video = diag.stream_checks(res)[0]
+        self.assertEqual(video.status, diag.OK)
+        self.assertIn("Another app", video.detail)
+
+
 class TestStreamSession(unittest.TestCase):
     def test_measures_and_closes(self):
         fake = FakeBackend()

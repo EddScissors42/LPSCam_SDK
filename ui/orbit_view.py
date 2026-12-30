@@ -59,7 +59,8 @@ class OrbitView:
         return np.stack((w * 0.5 + f * q[:, 0] / safe, h * 0.5 - f * q[:, 1] / safe), axis=1), depth
 
     def orbit(self, dx: float, dy: float) -> None:
-        self.yaw = (self.yaw + dx * 0.008 + math.pi) % (2.0 * math.pi) - math.pi
+        """The near side of the body follows the mouse."""
+        self.yaw = (self.yaw - dx * 0.008 + math.pi) % (2.0 * math.pi) - math.pi
         self.pitch = float(np.clip(self.pitch + dy * 0.008, -1.45, 1.45))
 
     def zoom(self, steps: float) -> None:

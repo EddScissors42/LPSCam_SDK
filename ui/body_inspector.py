@@ -92,6 +92,8 @@ class Sparkline(QFrame):
         p.setFont(font)
         p.setPen(QColor(color))
         side = Qt.AlignmentFlag.AlignRight if right else Qt.AlignmentFlag.AlignLeft
+        if not right:
+            text = p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, int(rect.width()))
         p.drawText(rect, side | Qt.AlignmentFlag.AlignVCenter, text)
 
     def paintEvent(self, event) -> None:
@@ -131,8 +133,11 @@ class Sparkline(QFrame):
             p.setBrush(QColor(PALETTE["ps_blue"]))
             p.setPen(QPen(QColor(PALETTE["bg_card"]), 2.0))
             p.drawEllipse(marker, 4.0, 4.0)
-        self._write(p, head, self.title, PALETTE["text_muted"], bold=False, right=False)
-        self._write(p, head, self.text(shown) + suffix, PALETTE["text_main"], bold=True, right=True)
+        value = self.text(shown) + suffix
+        self._write(p, head, value, PALETTE["text_main"], bold=True, right=True)
+        used = p.fontMetrics().horizontalAdvance(value)
+        self._write(p, QRectF(head.left(), head.top(), max(0.0, head.width() - used - 6), head.height()), self.title,
+                    PALETTE["text_muted"], bold=False, right=False)
         p.end()
 
 

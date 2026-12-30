@@ -177,7 +177,13 @@ class RoomMapWidget(QFrame):
         p.fillRect(rect, QColor("#0D1017"))
         if self._title:
             self._text(p, rect.center().x(), rect.center().y() - 12, self._title, "#E2E8F0", 15, True, rect.width() - 40)
-            self._text(p, rect.center().x(), rect.center().y() + 14, self._subtitle, "#94A3B8", 12, False, rect.width() - 40)
+            font = QFont(p.font())
+            font.setPixelSize(12)
+            font.setBold(False)
+            p.setFont(font)
+            p.setPen(QColor("#94A3B8"))
+            p.drawText(QRectF(rect.left() + 20, rect.center().y() + 4, rect.width() - 40, 64),
+                       Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap, self._subtitle)
             p.end()
             return
 

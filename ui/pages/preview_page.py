@@ -25,6 +25,7 @@ from ui.theme import PALETTE
 from ui.widgets import (
     CameraPreviewCanvas,
     CardSectionHeader,
+    DRIVER_MISSING_TEXT,
     SegmentedControl,
     SettingRow,
     StatusPill,
@@ -296,10 +297,7 @@ class PreviewPage(QWidget):
         self.btn_retry.setVisible(False)
         if self._hw_state == "DRIVER_MISSING":
             self.pill_stream.set_tone("warn", "Driver Needed")
-            self.canvas.clear_frame(
-                "Camera Driver Missing",
-                "Run LPSCam SDK Setup again to install the PlayStation 4 Camera driver.",
-            )
+            self.canvas.clear_frame(*DRIVER_MISSING_TEXT)
         elif self._hw_state == "DISCONNECTED":
             self.pill_stream.set_tone("neutral", "Disconnected")
             self.canvas.clear_frame(

@@ -491,9 +491,12 @@ class LPSCamSDKWindow(QMainWindow):
         if target not in _BODY_PAGES:
             if prev_page in _BODY_PAGES:
                 self._disable_body_tracking()
-        elif prev_page != target and self._body_tracking_active:
-            self._body_view.set_active_state(True)  # Body Tracking <-> Room Setup: the session goes on
-            self._body_canvas_dirty = True
+        elif prev_page != target:
+            if self._body_tracking_active:
+                self._body_view.set_active_state(True)  # Body Tracking <-> Room Setup: the session goes on
+                self._body_canvas_dirty = True
+            elif self._is_starting_preview or self._is_starting_body:
+                self._body_view.set_starting_state()
         if target != "preview":
             self._stop_depth_view()
         if prev_page == "diagnostics" and target != "diagnostics":
@@ -564,7 +567,8 @@ class LPSCamSDKWindow(QMainWindow):
         state = str(self._hw_status.get("state") or "DISCONNECTED")
 
         self.settings_page.update_status(self._hw_status, self._drv_info)
-        self.preview_page.set_hardware_state(state)
+        for page in (self.preview_page, self.body_page, self.room_page):
+            page.set_hardware_state(state)
 
         if state == "DISCONNECTED":
             self._preview_failed_once = False
@@ -689,6 +693,11 @@ class LPSCamSDKWindow(QMainWindow):
             if self._active_page in _BODY_PAGES:
                 self._body_view.set_active_state(False, error_text=err)
             return
+        try:  # the page may have changed while the camera was starting
+            eye = "right" if self._active_page in _BODY_PAGES else self.preview_page.current_eye()
+            self._backend.set_eye(eye)  # type: ignore[attr-defined]
+        except Exception:
+            pass
 
         self._fps_frames = 0
         self._fps_t0 = time.monotonic()

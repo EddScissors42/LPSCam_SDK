@@ -270,6 +270,7 @@ class StreamResult:
     body_error: str = ""
     provider: str = ""  # CPU is the normal one for a Windows service; DirectML = GPU
     luma: Optional[float] = None
+    mode_fps: float = float(STREAM_TARGET_FPS)  # another app may already hold the camera in a slower mode
 
 
 def frame_luma(frame_bgr: np.ndarray) -> float:
@@ -283,6 +284,7 @@ def summarize_video(samples: Sequence[tuple[int, int, float]], target_fps: float
 
     `lost`: frames the camera captured that the service never published, from gaps in the camera's own clock (uvc_pts).
     `missed`: published frames this app did not pick up in time (gaps in seq). `lost` is None without a camera clock.
+    `restarts`: times the camera stream was reopened. Its clock starts again, so there `lost` comes from the PC's clock.
     """
     if len(samples) < 10:
         return None
@@ -298,13 +300,22 @@ def summarize_video(samples: Sequence[tuple[int, int, float]], target_fps: float
     pts_step = np.diff(pts) & 0xFFFFFFFF  # 32-bit camera clock, wraps
     single = pts_step[step == 1]
     period = float(np.median(single)) if single.size else 0.0
-    lost = int(np.maximum(np.rint(pts_step / period).astype(np.int64) - step, 0).sum()) if period > 0.0 else None
+    lost: Optional[int] = None
+    restarts = 0
+    if period > 0.0:
+        by_camera = pts_step / period
+        by_pc = dt_ms / max(1e-3, float(np.median(dt_ms[step == 1])))
+        restarted = np.abs(by_camera - by_pc) > 0.25 * by_pc + 15.0  # the two clocks tell different stories
+        restarts = int(restarted.sum())
+        elapsed = np.rint(np.where(restarted, by_pc, by_camera)).astype(np.int64)
+        lost = int(np.maximum(elapsed - step, 0).sum())
     return {
         "fps": published / span,
         "target_fps": float(target_fps),
         "frames": published,
         "missed": int(np.maximum(step - 1, 0).sum()),
         "lost": lost,
+        "restarts": restarts,
         "interval_ms": float(np.median(dt_ms)),
         "interval_p95_ms": float(np.percentile(dt_ms, 95)),
         "seconds": span,
@@ -359,7 +370,7 @@ def run_stream_test(
                 res.body_error = "Body tracking did not start."
         video, bodies, lumas = _read_stream(res, backend, cancel, report, warmup_s, measure_s)
         res.cancelled = cancel.is_set()
-        res.video = summarize_video(video)
+        res.video = summarize_video(video, res.mode_fps)
         res.body = summarize_bodies(bodies)
         res.luma = float(np.median(lumas)) if lumas else None
     except Exception as exc:
@@ -396,6 +407,7 @@ def _read_stream(res: StreamResult, backend, cancel, report, warmup_s: float, me
             meta = getattr(backend, "last_frame_meta", None) or {}
             count += 1
             seq = int(meta.get("seq", count * SEQ_PER_FRAME))
+            res.mode_fps = float(meta.get("fps") or res.mode_fps)
             elapsed = now - first
             if elapsed > warmup_s + measure_s:
                 break
@@ -432,8 +444,13 @@ def stream_checks(res: StreamResult) -> list[Check]:
     ratio = v["fps"] / max(1.0, v["target_fps"])
     lost_pct = 100.0 * (v["lost"] or 0) / max(1, v["frames"] + (v["lost"] or 0))
     status = OK if ratio >= 0.95 and lost_pct <= 0.5 else (WARN if ratio >= 0.80 and lost_pct <= 5.0 else FAIL)
+    if v.get("restarts") and status == OK:
+        status = WARN
     lost_txt = "camera clock not available" if v["lost"] is None else f"{v['lost']} lost ({lost_pct:.1f}%)"
-    out.append(Check("video", v_title, status, f"{v['fps']:.1f} of {v['target_fps']:.0f} FPS, {lost_txt}.",
+    extra = f" The camera restarted {v['restarts']}x during the test." if v.get("restarts") else ""
+    if v["target_fps"] < STREAM_TARGET_FPS:
+        extra += f" Another app is using the camera at {v['target_fps']:.0f} FPS; close it to test {STREAM_TARGET_FPS:.0f} FPS."
+    out.append(Check("video", v_title, status, f"{v['fps']:.1f} of {v['target_fps']:.0f} FPS, {lost_txt}.{extra}",
                      "" if status == OK else "Try another USB 3.0 port, directly on the PC, and close heavy programs."))
     steady = v["interval_p95_ms"] <= 1.6 * v["interval_ms"]
     out.append(Check("jitter", "Frame timing", OK if steady else WARN,
@@ -451,14 +468,15 @@ def stream_checks(res: StreamResult) -> list[Check]:
     elif b is None:
         out.append(Check("body", b_title, FAIL, res.body_error or "Body tracking sent no data.", RUN_SETUP_HINT))
     else:
-        rate_ok, rate_low = b["rate_hz"] >= 0.9 * BODY_RATE_HZ, b["rate_hz"] < 0.66 * BODY_RATE_HZ
+        target = min(BODY_RATE_HZ, v["target_fps"])
+        rate_ok, rate_low = b["rate_hz"] >= 0.9 * target, b["rate_hz"] < 0.66 * target
         # The median: single frames also carry the person search, and the 30 Hz output absorbs them
         slow = b["with_body"] and (b["inference_ms"] or 0.0) > 1000.0 / BODY_RATE_HZ
         status = FAIL if rate_low else (OK if rate_ok and not slow else WARN)
         ms = "" if b["inference_ms"] is None else (
             f"; AI on {res.provider or '?'} takes {b['inference_ms']:.1f} ms, 95% within {b['inference_p95_ms']:.1f} ms")
         note = "" if b["with_body"] else ". Nobody was in view, so only the person search was measured"
-        out.append(Check("body", b_title, status, f"{b['rate_hz']:.1f} of {BODY_RATE_HZ:.0f} bodies per second{ms}{note}.",
+        out.append(Check("body", b_title, status, f"{b['rate_hz']:.1f} of {target:.0f} bodies per second{ms}{note}.",
                          "" if status == OK else "The processor is busy. Close heavy programs and check again."))
     return out
 

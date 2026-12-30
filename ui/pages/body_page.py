@@ -29,6 +29,7 @@ from ui.theme import PALETTE
 from ui.widgets import (
     CameraPreviewCanvas,
     CardSectionHeader,
+    DRIVER_MISSING_TEXT,
     SegmentedControl,
     SettingRow,
     StatusPill,
@@ -404,6 +405,7 @@ class BodyPage(QWidget):
         self._on_display_option_changed = on_display_option_changed
 
         self._active = False
+        self._driver_missing = False
         self._starting = False
         self._error_text = ""
         self._theme_widgets = []
@@ -672,10 +674,20 @@ class BodyPage(QWidget):
             self.pill_bodies.set_tone("neutral", "Bodies: 0")
             self.pill_depth.set_tone("neutral", "Distance: --")
             self.pill_energy.set_tone("neutral", "Energy: 0%")
-            self.canvas.clear_frame(
-                "Body Tracking Idle",
-                "Connect your PlayStation 4 Camera — silhouette & skeleton tracking activates automatically.",
-            )
+            if self._driver_missing:
+                self.canvas.clear_frame(*DRIVER_MISSING_TEXT)
+            else:
+                self.canvas.clear_frame(
+                    "Body Tracking Idle",
+                    "Connect your PlayStation 4 Camera — silhouette & skeleton tracking activates automatically.",
+                )
+
+    def set_hardware_state(self, state: str) -> None:
+        missing = state == "DRIVER_MISSING"
+        if missing != self._driver_missing:
+            self._driver_missing = missing
+            if not (self._starting or self._active or self._error_text):
+                self.set_active_state(False)
 
     def update_body_metrics(self, body_frame: Optional[dict]) -> None:
         if not body_frame:
@@ -729,9 +741,10 @@ class BodyPage(QWidget):
         self.lbl_inspector_tag.setStyleSheet(tag_css)
         self.view_bar.setStyleSheet(
             "QFrame#viewBar { background-color: rgba(13, 16, 23, 195); border: 1px solid rgba(255, 255, 255, 45); border-radius: 12px; }"
-            f"QPushButton {{ color: #F2F4F8; background: transparent; border: none; border-radius: 7px; padding: 2px 8px; "
+            f"QPushButton {{ color: #F2F4F8; background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 1px 7px; "
             f"font-family: '{self.font_heading}'; font-size: 11px; font-weight: 600; }}"
             "QPushButton:hover { background-color: rgba(255, 255, 255, 40); }"
+            "QPushButton:focus { border-color: #F2F4F8; }"
             f"QPushButton:checked {{ background-color: {PALETTE['ps_blue']}; }}")
         for w in self._theme_widgets:
             w.refresh_theme()

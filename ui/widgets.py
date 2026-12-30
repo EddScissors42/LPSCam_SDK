@@ -53,6 +53,12 @@ def pil_to_qpixmap(pil_img, dpr: float = 4.0) -> QPixmap:
     return pm
 
 
+DRIVER_MISSING_TEXT = (
+    "Camera Driver Missing",
+    "Run LPSCam SDK Setup again to install the PlayStation 4 Camera driver.",
+)
+
+
 class SlidingStackedWidget(QStackedWidget):
     """QStackedWidget with cubic-eased horizontal slide transitions."""
 

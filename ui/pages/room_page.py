@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLay
 from lpscam_sdk.diagnostics import MIN_LUMA_OK
 from ui.room_view import AdviceHold, RoomMapWidget, room_advice
 from ui.theme import PALETTE
-from ui.widgets import SettingRow, StatusPill
+from ui.widgets import DRIVER_MISSING_TEXT, SettingRow, StatusPill
 
 
 class RoomPage(QWidget):
@@ -34,6 +34,8 @@ class RoomPage(QWidget):
         self.font_body = font_body
         self._luma: Optional[float] = None
         self._hold = AdviceHold()
+        self._idle = True
+        self._driver_missing = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 2, 4, 0)
@@ -89,12 +91,14 @@ class RoomPage(QWidget):
 
     # -------------------------------------------------------- tracking state
     def set_starting_state(self, message: str = "Loading body tracking...") -> None:
+        self._idle = False
         self.btn_retry.setVisible(False)
         self.pill_state.set_tone("warn", "Starting...")
         self._clear_reading()
         self.map.set_message("Starting Body Tracking...", message)
 
     def set_active_state(self, active: bool, error_text: str = "") -> None:
+        self._idle = not active and not error_text
         self.btn_retry.setVisible(bool(error_text) and not active)
         self._clear_reading()
         if active:
@@ -106,7 +110,17 @@ class RoomPage(QWidget):
             self.map.set_message("Room Setup Unavailable", error_text)
         else:
             self.pill_state.set_tone("neutral", "Idle")
-            self.map.set_message("Room Setup", "Connect your PlayStation 4 Camera to start.")
+            if self._driver_missing:
+                self.map.set_message(*DRIVER_MISSING_TEXT)
+            else:
+                self.map.set_message("Room Setup", "Connect your PlayStation 4 Camera to start.")
+
+    def set_hardware_state(self, state: str) -> None:
+        missing = state == "DRIVER_MISSING"
+        if missing != self._driver_missing:
+            self._driver_missing = missing
+            if self._idle:
+                self.set_active_state(False)
 
     def _clear_reading(self) -> None:
         self._hold = AdviceHold()

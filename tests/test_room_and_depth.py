@@ -7,8 +7,10 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import sys
+import threading
 import time
 import unittest
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -188,6 +190,40 @@ class TestWindow(unittest.TestCase):
         self.assertTrue(self.created[1].body_enabled)
         win.switch_page("preview", animate=False)
         self.assertTrue(_pump_events_until(lambda: not self.created[1].body_enabled))
+
+    def test_room_says_what_is_going_on(self):
+        win, title = self.win, lambda: self.win.room_page.map._title
+        win.switch_page("diagnostics", animate=False)
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        real_start = _StereoFake.start
+        with mock.patch.object(_StereoFake, "start", lambda fake: gate.wait(5) and real_start(fake)):
+            win.preview_page.seg_eye.setCurrentIndex(1, emit=True)  # Left
+            win.switch_page("preview", animate=False)
+            win.switch_page("room", animate=False)
+            self.assertIn("Starting", title())
+            win.switch_page("preview", animate=False)
+            gate.set()
+            self.assertTrue(_pump_events_until(lambda: win._backend is not None))
+        self.assertEqual(win._backend.eye, "left", "the lens of the page that is open now")
+        win._on_status_ready({"state": "DISCONNECTED"}, {})
+        win.switch_page("room", animate=False)
+        self.assertIn("Connect", win.room_page.map._subtitle)
+        win._on_status_ready({"state": "DRIVER_MISSING"}, {})
+        self.assertEqual(title(), "Camera Driver Missing")
+        self.assertIn("Setup again", win.room_page.map._subtitle)
+        win._on_status_ready({"state": "DISCONNECTED"}, {})
+        self.assertIn("Connect", win.room_page.map._subtitle)
+
+    def test_long_message_is_not_cut(self):
+        room = rv.RoomMapWidget()
+        room.resize(572, 260)
+        room.set_message("Unavailable", "Make sure your PlayStation 4 Camera is plugged into a USB 3.0 port and not in use "
+                         "by another application. Then close the other camera programs and try again.")
+        img = room.grab().toImage()
+        ink = [x for x in range(4, 568) for y in range(125, 220) if img.pixelColor(x, y).lightness() > 90]
+        self.assertGreater(min(ink), 23)
+        self.assertLess(max(ink), 548)
 
     def test_room_shows_errors(self):
         win = self.win
