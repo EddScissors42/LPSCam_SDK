@@ -1019,16 +1019,56 @@ class TestPSCamera10SyntheticService(unittest.TestCase):
         self.assertEqual(len(ids), 2)
         self.assertEqual(f.bodies[4].is_tracked + f.bodies[5].is_tracked, 0)
 
+    def test_body_frame_carries_the_time_of_its_video_frame(self):
+        # Games take speeds from this spacing: the inference time must not be in it
+        self._wait_tracked(0b01)
+        with mmap.mmap(-1, 64, tagname=f"Local\\LPSCamVideo_{self.ns}") as video:
+            f, seen, prev = _new_kinect_frame(), 0, 0
+            times: dict[int, int] = {}
+            deadline = time.monotonic() + 10.0
+            while seen < 20 and time.monotonic() < deadline:
+                seq, ts = struct.unpack_from("<QQ", video, 16)
+                if not seq & 1 and struct.unpack_from("<Q", video, 16)[0] == seq:
+                    times[seq] = ts
+                if self.dll.LPSCam_ReadKinectBodies(self.h, ctypes.byref(f), 1) != LPSCAM_OK:
+                    continue
+                self.assertGreater(f.timestamp_us, prev)
+                prev = f.timestamp_us
+                if f.source_video_seq in times:
+                    self.assertEqual(f.timestamp_us, times[f.source_video_seq])
+                    seen += 1
+        self.assertGreaterEqual(seen, 20)
+
     def test_frames_seen_well_under_a_timer_step_after_publish(self):
         self._wait_tracked(0b01)
         f = _new_kinect_frame()
-        lat_ms = []
-        for _ in range(40):
-            if self.dll.LPSCam_ReadKinectBodies(self.h, ctypes.byref(f), 200) != LPSCAM_OK:
-                continue
-            lat_ms.append((_qpc_us() - f.timestamp_us) / 1000.0)
+        published: dict[int, int] = {}
+        done = threading.Event()
+
+        def watch() -> None:
+            with mmap.mmap(-1, 64, tagname=f"Local\\LPSCamBody_{self.ns}") as body:
+                while not done.is_set():
+                    seq = struct.unpack_from("<Q", body, 16)[0]
+                    if not seq & 1:
+                        published.setdefault(seq, _qpc_us())
+                    time.sleep(0)
+
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(0.0002)
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        reads = []
+        try:
+            for _ in range(40):
+                if self.dll.LPSCam_ReadKinectBodies(self.h, ctypes.byref(f), 200) == LPSCAM_OK:
+                    reads.append((f.seq, _qpc_us()))
+        finally:
+            done.set()
+            watcher.join(2)
+            sys.setswitchinterval(interval)
+        lat_ms = [(t - published[s]) / 1000.0 for s, t in reads[1:] if s in published]
         self.assertGreater(len(lat_ms), 20)
-        # timestamp_us is stamped just before the closing seq store; Sleep-step polling gave ~8 ms median
+        # Sleep-step polling gave ~8 ms median
         self.assertLess(statistics.median(lat_ms), 5.0, lat_ms)
 
     def test_v2_calls_still_work(self):

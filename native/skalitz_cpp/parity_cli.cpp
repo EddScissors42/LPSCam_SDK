@@ -27,6 +27,7 @@
 #include "skalitz_pipeline.hpp"
 #include "../service/pose_detector_math.hpp"
 #include "../service/multi_body_tracker.hpp"
+#include "../common/sensor_clock.hpp"
 
 using namespace skalitz;
 
@@ -1611,6 +1612,7 @@ static int run_ssd_anchors() {
 #include "parity/persistence_feed.hpp"
 #include "parity/pipeline_feed.hpp"
 #include "parity/pipeline_checks.hpp"
+#include "parity/sensor_clock_feed.hpp"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -1622,7 +1624,7 @@ int main(int argc, char** argv) {
             "--feed-noise|--feed-arm-limit|"
             "--feed-torso-frame|--feed-identity|--test-ssd-anchors|--feed-detector-decode|"
             "--feed-plausibility|--feed-dup-release|--feed-mask-compose|--feed-assign|--feed-fallback|--feed-solo-detector|--feed-tracker-raw-confidence|"
-            "--feed-arm_guards|--feed-body_model|--feed-calibration|--feed-root_tracker|--feed-wrist_flow|--feed-persistence|--feed-pipeline|--test-pipeline-live\n");
+            "--feed-arm_guards|--feed-body_model|--feed-calibration|--feed-root_tracker|--feed-wrist_flow|--feed-persistence|--feed-pipeline|--test-pipeline-live|--feed-sensor-clock\n");
         return 1;
     }
     std::string mode(argv[1]);
@@ -1667,6 +1669,7 @@ int main(int argc, char** argv) {
     if (mode == "--feed-wrist_flow") return feed_wrist_flow();
     if (mode == "--feed-persistence") return feed_persistence();
     if (mode == "--feed-pipeline") return feed_pipeline();
+    if (mode == "--feed-sensor-clock") return feed_sensor_clock();
     if (mode == "--test-pipeline-live") return pipeline_checks::run();
     return 2;
 }

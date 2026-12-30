@@ -87,7 +87,7 @@ Todos os campos são *little-endian* com alinhamento natural de 8 bytes. Leitore
 | `8` | 4 | `header_size` | `64` |
 | `12` | 4 | `flags` | Bitmask (`bit 0 = SYNTHETIC_TEST`, `bit 1 = LED_ON`) |
 | `16` | 8 | `seq` | Contador seqlock (ímpar = escrevendo, par = estável) |
-| `24` | 8 | `timestamp_us` | Timestamp monotônico em microssegundos (`QueryPerformanceCounter`) |
+| `24` | 8 | `timestamp_us` | Hora do quadro em microssegundos, na base do `QueryPerformanceCounter`. Na PS4 Camera o espaçamento segue o contador da própria câmera (`SensorClock`, abaixo), não a chegada pelo USB |
 | `32` | 4 | `uvc_pts` | Presentation Timestamp bruto de 32 bits do ISP OV580 |
 | `36` | 4 | `device_state` | `0=DISCONNECTED`, `1=DRIVER_MISSING`, `2=BOOTLOADER`, `3=READY`, `4=STREAMING` |
 | `40` | 4 | `width` | Largura de cada olho (ex.: `1280`, `640`, `320`) |
@@ -105,6 +105,9 @@ Todos os campos são *little-endian* com alinhamento natural de 8 bytes. Leitore
   - O canal de corpo tem o mesmo par (`Global\LPSCamBodyTick0` / `Tick1`). Sem esses eventos (serviço anterior à `PSCamera10.dll`), a DLL espera com um timer de alta resolução de 1 ms e tenta abrir os eventos de novo a cada 1 s.
 - **Leitura tudo-ou-nada na DLL:** cada leitura copia cabeçalho + payload para um buffer interno do handle, confere `seq` antes e depois, e só então copia para o chamador. Uma cópia rasgada é repetida na hora até 8 vezes e depois espera o próximo tick; nenhum retorno de erro toca o buffer do chamador. Cursores e buffers internos são protegidos por uma trava por canal (vídeo / corpo), nunca segurada durante a espera.
 - **Nomes dos olhos:** `left`/`right` seguem os rótulos da própria PS4 Camera (a ordem em que o OV580 empacota os olhos), não a convenção de geometria estéreo. O plano **RIGHT** é a câmera **geometricamente ESQUERDA** do par: a cena aparece ~`d` px mais à direita nele do que no plano LEFT. A disparidade é `d = u_right - u_left >= 0` e a profundidade `Z = f · B / d`. Os valores usados para `f` (815 px a 1280×800) e `B` (80,4 mm) são **nominais e ainda não verificados** no hardware (falta uma calibração com alvo estático).
+
+- **Hora do quadro (`native/common/sensor_clock.hpp`, `SensorClock`):** a chegada pelo USB varia, porque cada transferência isócrona só completa a cada 32 pacotes (4 ms) e a thread pode acordar tarde. O `SensorClock` espaça os quadros pelo contador do OV580 (`uvc_pts`) e os prende ao QPC pelas chegadas mais cedo do último segundo (um atraso só pode ser positivo), com correção máxima de 1,5 ms por segundo. A taxa do contador não é documentada: é aprendida ao vivo. Nos 2 primeiros segundos, ou se o contador não servir, vale a hora da chegada. O resultado é sempre crescente e nunca passa da hora da chegada. É o equivalente do `_apply_hw_pts_cadence_lock` do Legacy PSCam Sensor. **[NÃO VERIFICADO]** Só foi testado com chegadas simuladas (`tests/test_sensor_clock.py`: erro do intervalo de ~1,6 ms para menos de 0,06 ms), não com a câmera.
+- **Hora do corpo:** o `timestamp_us` do `LPB1` é o do quadro de vídeo de origem (`source_video_seq`), não o da publicação. O jogo tira velocidade e energia da diferença entre dois quadros, e a duração variável da inferência não pode entrar nela.
 
 ### 3.2 Canal de Controle — `\\.\pipe\LPSCamControl` (Message Mode)
 

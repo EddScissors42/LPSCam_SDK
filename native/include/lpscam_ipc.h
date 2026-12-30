@@ -102,7 +102,7 @@ typedef struct LPSCamVideoHeader {
     uint32_t header_size;    /* 64                                        */
     uint32_t flags;          /* LPSCAM_VIDEO_FLAG_*                       */
     uint64_t seq;            /* Seqlock: odd=writing, even=stable         */
-    uint64_t timestamp_us;   /* Monotonic microseconds (QPC)              */
+    uint64_t timestamp_us;   /* Frame time, camera-paced (QPC us)         */
     uint32_t uvc_pts;        /* Hardware OV580 UVC PTS                    */
     uint32_t device_state;   /* LPSCamDeviceState                         */
     uint32_t width;          /* Single-eye width                          */
@@ -119,7 +119,7 @@ typedef struct LPSCamBodyHeader {
     uint32_t header_size;         /* 64                                   */
     uint32_t flags;               /* LPSCAM_BODY_FLAG_*                   */
     uint64_t seq;                 /* Seqlock: odd=writing, even=stable    */
-    uint64_t timestamp_us;        /* Monotonic microseconds (QPC)         */
+    uint64_t timestamp_us;        /* Time of the source video frame (us)  */
     uint64_t source_video_seq;    /* Source LPSCamVideoHeader.seq         */
     uint32_t tracked_mask;        /* Bitmask (bits 0..3 for slots 0..3)   */
     uint32_t active_body_clients; /* Clients with body tracking enabled   */

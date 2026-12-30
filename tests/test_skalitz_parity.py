@@ -225,6 +225,7 @@ def _build_parity_cli() -> Path:
         ROOT_DIR / "native" / "service" / "pose_detector_math.hpp",
         ROOT_DIR / "native" / "service" / "multi_body_tracker.hpp",
         ROOT_DIR / "native" / "service" / "track_roi_state.hpp",
+        ROOT_DIR / "native" / "common" / "sensor_clock.hpp",
     ]
     newest = max(p.stat().st_mtime for p in [src, *headers])
     if exe.is_file() and exe.stat().st_mtime >= newest:

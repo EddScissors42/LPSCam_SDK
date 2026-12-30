@@ -34,6 +34,7 @@
 #include "../include/lpscam_ipc.h"
 #include "../common/ipc_win32.hpp"
 #include "../common/winusb_ov580.hpp"
+#include "../common/sensor_clock.hpp"
 #include "../skalitz_cpp/skalitz_pipeline.hpp"
 #include "onnx_backend.hpp"
 #include "pose_detector.hpp"
@@ -472,11 +473,14 @@ static void run_synthetic_capture_loop() {
  * Publishes all LPSCAM_MAX_BODIES slots + the composited 320x240 index mask in one seqlock write.
  * tracked_mask = OR(slots[i].tracked << i); free slots are published zeroed; mask value = slot + 1.
  * inference_ms = sum of this frame's backend runs (landmark ROIs + person detector).
+ * timestamp_us = time of the source video frame: games derive speed from it, so the varying inference time must not
+ * show up in the spacing.
  */
 static void publish_bodies_to_shm(
     const LPSCamBodySlot* slots_in,
     const uint8_t* mask_320x240,
     uint64_t source_video_seq,
+    uint64_t frame_ts_us,
     uint32_t provider_id,
     float inference_ms,
     bool is_synthetic,
@@ -511,7 +515,7 @@ static void publish_bodies_to_shm(
         std::memset(mask_dst, 0, LPSCAM_MASK_BYTES);
     }
 
-    g_body_hdr->timestamp_us        = monotonic_us();
+    g_body_hdr->timestamp_us        = frame_ts_us ? frame_ts_us : monotonic_us();
     g_body_hdr->source_video_seq    = source_video_seq;
     g_body_hdr->tracked_mask        = tracked_mask;
     g_body_hdr->active_body_clients = body_clients;
@@ -947,7 +951,7 @@ static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping) {
         fv.synthetic = true;
         mbt::TrackerOutput out;
         if (tracker->process(be, fv, out, mask_buf.data())) {
-            publish_bodies_to_shm(out.slots.data(), mask_buf.data(), last_vseq, LPSCAM_PROVIDER_SYNTHETIC,
+            publish_bodies_to_shm(out.slots.data(), mask_buf.data(), last_vseq, ts_us, LPSCAM_PROVIDER_SYNTHETIC,
                                   out.inference_ms, true, true);
         }
         timing.tick(*tracker);
@@ -988,11 +992,12 @@ static void run_body_tracking_loop() {
                 last_vseq = cur_vseq;
                 LPSCamBodySlot slot{};
                 fill_synthetic_body(++tick, slot, mask_buf.data());
-                const double ts_s = static_cast<double>(monotonic_us()) * 1e-6;
+                const uint64_t ts_us = g_hdr->timestamp_us;
+                const double ts_s = static_cast<double>(ts_us) * 1e-6;
                 skalitz_engine->process(nullptr, nullptr, 640u, 400u, ts_s, slot, mask_buf.data(), true);
                 LPSCamBodySlot slots[LPSCAM_MAX_BODIES]{};
                 slots[0] = slot;
-                publish_bodies_to_shm(slots, mask_buf.data(), cur_vseq, LPSCAM_PROVIDER_SYNTHETIC, 1.5f, true, true);
+                publish_bodies_to_shm(slots, mask_buf.data(), cur_vseq, ts_us, LPSCAM_PROVIDER_SYNTHETIC, 1.5f, true, true);
             } else {
                 Sleep(8);
             }
@@ -1046,7 +1051,7 @@ static void run_body_tracking_loop() {
         fv.synthetic = g_synthetic_mode;
         mbt::TrackerOutput out;
         if (tracker->process(be, fv, out, mask_buf.data())) {
-            publish_bodies_to_shm(out.slots.data(), mask_buf.data(), last_vseq, backend.provider_id(),
+            publish_bodies_to_shm(out.slots.data(), mask_buf.data(), last_vseq, ts_us, backend.provider_id(),
                                   out.inference_ms, false, true);
         }
         timing.tick(*tracker);
@@ -1245,7 +1250,8 @@ struct Ov580Session {
     }
 };
 
-static void publish_ov580_frame_to_shm(const uint8_t* raw_buf, const IspGeometry& g, uint32_t pts) {
+/// `timestamp_us` is the frame time on the camera clock (SensorClock), not the time of this copy.
+static void publish_ov580_frame_to_shm(const uint8_t* raw_buf, const IspGeometry& g, uint32_t pts, uint64_t timestamp_us) {
     const uint32_t row_bytes  = g.row_bytes();
     const uint32_t band_bytes = g.band_bytes();
     const uint32_t l_off      = g.left_off();
@@ -1276,7 +1282,7 @@ static void publish_ov580_frame_to_shm(const uint8_t* raw_buf, const IspGeometry
     g_hdr->height         = g.eye_h;
     g_hdr->fps            = g.fps;
     g_hdr->uvc_pts        = pts;
-    g_hdr->timestamp_us   = monotonic_us();
+    g_hdr->timestamp_us   = timestamp_us;
     g_hdr->device_state   = LPSCAM_STATE_STREAMING;
     g_hdr->active_clients = clients;
     g_hdr->flags          = g_led_desired.load() ? LPSCAM_VIDEO_FLAG_LED_ON : 0u;
@@ -1363,6 +1369,7 @@ static void run_real_ov580_capture_loop() {
         size_t frame_pos = 0;
         int last_fid = -1;
         uint32_t cur_pts = 0;
+        SensorClock sensor_clock;   // per session: the camera counter restarts with the stream
         uint32_t cur_urb = 0;
         uint32_t consecutive_err = 0;
         // Set after a failed URB or a wait timeout: the isoch stream is no longer contiguous,
@@ -1417,7 +1424,8 @@ static void run_real_ov580_capture_loop() {
                         uint32_t pts = read_u32_le(pkt + 2);
                         if (last_fid != -1 && fid != last_fid) {
                             if (frame_pos >= min_valid) {
-                                publish_ov580_frame_to_shm(frame_buf.data(), sess.geom, cur_pts);
+                                publish_ov580_frame_to_shm(frame_buf.data(), sess.geom, cur_pts,
+                                                           sensor_clock.stamp(cur_pts, monotonic_us()));
                             }
                             frame_pos = 0;
                         }

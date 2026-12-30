@@ -126,7 +126,7 @@ typedef struct LPSCamFrameMeta {
     uint32_t uvc_pts;      /* OV580 hardware UVC PTS          */
     uint32_t flags;        /* Frame flags                     */
     uint64_t seq;          /* Monotonic frame sequence number */
-    uint64_t timestamp_us; /* Monotonic timestamp (us)        */
+    uint64_t timestamp_us; /* Frame time, camera-paced (QPC us) */
 } LPSCamFrameMeta;
 
 #pragma pack(push, 1)
@@ -194,7 +194,7 @@ typedef struct LPSCamBodyFrame {
     uint32_t       struct_size;         /* Must be sizeof(LPSCamBodyFrame)  */
     uint32_t       flags;               /* Body frame flags                 */
     uint64_t       seq;                 /* Monotonic body sequence number   */
-    uint64_t       timestamp_us;        /* Monotonic timestamp (us)         */
+    uint64_t       timestamp_us;        /* Time of the video frame (QPC us) */
     uint64_t       source_video_seq;    /* Source video frame seq           */
     uint32_t       tracked_mask;        /* Bitmask (bits 0..3 for slots)    */
     uint32_t       active_body_clients; /* Active body tracking clients     */
@@ -211,7 +211,7 @@ typedef struct LPSCamMaskMeta {
     uint32_t provider_id;      /* LPSCamBodyProvider                 */
     uint32_t flags;            /* Body frame flags                   */
     uint64_t seq;              /* Monotonic body sequence number     */
-    uint64_t timestamp_us;     /* Monotonic timestamp (us)           */
+    uint64_t timestamp_us;     /* Time of the video frame (QPC us)   */
     uint64_t source_video_seq; /* Source video frame seq             */
 } LPSCamMaskMeta;
 
@@ -362,7 +362,7 @@ typedef struct LPSCamKinectFrame {
     uint32_t         struct_size;         /* Must be >= sizeof(LPSCamKinectFrame)                  */
     uint32_t         flags;               /* LPSCAM_KINECT_FRAME_FLAG_*                            */
     uint64_t         seq;                 /* Body sequence number (same as LPSCamBodyFrame.seq)     */
-    uint64_t         timestamp_us;        /* Service monotonic timestamp (QPC, microseconds)        */
+    uint64_t         timestamp_us;        /* Time of the source video frame (QPC, microseconds)     */
     uint64_t         source_video_seq;    /* Source video frame seq                                 */
     uint32_t         tracked_mask;        /* Bit i == bodies[i].is_tracked                          */
     uint32_t         body_count;          /* LPSCAM_KINECT_BODY_COUNT (entries in bodies[])         */
