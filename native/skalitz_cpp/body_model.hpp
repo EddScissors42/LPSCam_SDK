@@ -49,6 +49,7 @@ public:
     static constexpr double kForeshortenMaxZRatio = 0.55;
     static constexpr double kSwitchDivergence     = 0.22;
     static constexpr int    kSwitchConfirmFrames  = 30;
+    static constexpr double kSwitchMaxOversize    = 1.45;
     static constexpr double kStandingSpineCos     = 0.94;
     static constexpr double kStandingKneeDropM    = 0.25;
     static constexpr double kAPoseHoldS           = 0.85;
@@ -88,11 +89,29 @@ public:
     /// New session, recalibration or slot release: forgets the dancer (Python PlayerSlotState.reset).
     void reset() {
         reset_body();
-        reset_transient();
+        legs_.fill(LegOffsets{});
     }
 
     /// Dropout expired: only the leg offsets go, the learned body stays (Python reset_transient).
-    void reset_transient() { legs_.fill(LegOffsets{}); }
+    void reset_transient() {
+        legs_.fill(LegOffsets{});
+        note_absence();
+    }
+
+    /// The dancer was lost, or the identity lock gave up on them: the next one may be somebody else.
+    void note_absence() {
+        if (bones_[TORSO].count == 0) return;    // nobody was learned yet (empty room)
+        maybe_new_dancer_ = true;
+        switch_streak_ = same_streak_ = 0;
+    }
+
+    /// The height scale changed: the bones were measured on a skeleton of the old size, so they follow it.
+    void rescale_bones(double ratio) {
+        for (Estimator& e : bones_) {
+            for (int i = 0; i < e.n; ++i) e.buf[static_cast<size_t>(i)] *= ratio;
+            if (e.has_value) e.value *= ratio;
+        }
+    }
 
     // ------------------------------------------------------------------------------------------------ learning
 
@@ -371,7 +390,8 @@ private:
         floor_samples_ = 0;
         floor_seeded_ = false;
         floor_drift_streak_ = 0;
-        switch_streak_ = 0;
+        switch_streak_ = same_streak_ = 0;
+        maybe_new_dancer_ = false;
         switch_detected_ = false;
         a_pose_locked_ = false;
         just_locked_ = false;
@@ -405,9 +425,13 @@ private:
         return any;
     }
 
-    /* A different dancer (torso or shoulders > 22% off for 30 frontal standing frames) starts a new body. */
+    /*
+     * A different dancer (torso or shoulders > 22% off for 30 frontal standing frames) starts a new body. Only after
+     * the body was lost: one that never left the picture is the same person; 30 matching frames settle it.
+     */
     void check_dancer_switch(const Skeleton& j, bool frontal) {
         switch_detected_ = false;
+        if (!maybe_new_dancer_) return;
         const auto cool = [this] { switch_streak_ = (std::max)(0, switch_streak_ - 1); };
         if (!frontal) return cool();
         const Estimator& et = bones_[TORSO];
@@ -420,8 +444,9 @@ private:
 
         const double torso = dist(j[0], j[20]);
         const double sh = dist(j[4], j[8]);
-        if (!(torso >= kBounds[TORSO].lo && torso <= kBounds[TORSO].hi &&
-              sh >= kBounds[SHOULDER_WIDTH].lo && sh <= kBounds[SHOULDER_WIDTH].hi)) {
+        // An adult after a child reads too large at the child's scale, hence the wider upper limit
+        if (!(torso >= kBounds[TORSO].lo && torso <= kBounds[TORSO].hi * kSwitchMaxOversize &&
+              sh >= kBounds[SHOULDER_WIDTH].lo && sh <= kBounds[SHOULDER_WIDTH].hi * kSwitchMaxOversize)) {
             switch_streak_ = 0;
             return;
         }
@@ -430,12 +455,14 @@ private:
         const double torso_div = std::fabs(torso - et.value) / (std::max)(1e-4, et.value);
         const double sh_div = std::fabs(sh - es.value) / (std::max)(1e-4, es.value);
         if (torso_div > kSwitchDivergence || sh_div > kSwitchDivergence) {
+            same_streak_ = 0;
             if (++switch_streak_ >= kSwitchConfirmFrames) {
                 reset_body();
                 switch_detected_ = true;
             }
         } else {
             switch_streak_ = 0;
+            if (++same_streak_ >= kSwitchConfirmFrames) maybe_new_dancer_ = false;
         }
     }
 
@@ -654,6 +681,8 @@ private:
     int    floor_drift_streak_ = 0;
 
     int    switch_streak_ = 0;
+    int    same_streak_ = 0;
+    bool   maybe_new_dancer_ = false;
     bool   switch_detected_ = false;
 
     bool   a_pose_locked_ = false;

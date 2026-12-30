@@ -99,8 +99,8 @@ def _stereo(rng, pose, root, drop=0.15, conf=(0.5, 0.95), noise=0.02, joints=(0,
     }
 
 
-def _frame(pose, stereo=None, hips=True, ankle_y=(0.90, 0.90), composite=0.0, dt=1.0 / 30.0, reset=False, mono=2.2):
-    return SimpleNamespace(pose=pose, stereo=stereo or {}, hips=hips, ankle_y=ankle_y, composite=composite, dt=dt,
+def _frame(pose, stereo=None, hips=True, ankle_y=(0.90, 0.90), dt=1.0 / 30.0, reset=False, mono=2.2):
+    return SimpleNamespace(pose=pose, stereo=stereo or {}, hips=hips, ankle_y=ankle_y, dt=dt,
                            reset=reset, mono=mono)
 
 
@@ -114,19 +114,20 @@ LEGS = (13, 14, 15, 17, 18, 19)
 
 
 def _scenario_tiers(rng):
-    """Desk framing -> torso -> full body -> scale refinement -> ankles out with a learned composite height."""
+    """Desk framing -> torso -> full body -> scale refinement -> ankles out (the scale is kept)."""
     fr = [_frame(_hide(_pose(rng), range(25))) for _ in range(3)]                             # nothing usable
     fr += [_frame(_hide(_pose(rng, size=0.05), LEGS), hips=True) for _ in range(2)]             # every size rejected
     fr += [_frame(_hide(_pose(rng, origin=(0.02, 0.05, 0.01)), (*LEGS, 0, 12, 16)), hips=False) for _ in range(6)]
-    fr += [_frame(_hide(_pose(rng, size=0.9), LEGS), composite=c) for c in (0.0, 1.0, 1.5, 1.74, 2.0, 2.6) for _ in range(5)]
+    fr += [_frame(_hide(_pose(rng, size=0.9), LEGS)) for _ in range(30)]
     fr += [_frame(_pose(rng, size=1.1), ankle_y=(0.99, 0.90)) for _ in range(3)]              # ankle below the picture
     fr += [_frame(_pose(rng, size=1.1, squat=0.7)) for _ in range(2)]
     fr += [_frame(_pose(rng, size=1.1, conf=(0.42, 0.99))) for _ in range(20)]
     fr += [_frame(_pose(rng, size=1.1, bend=1.3)) for _ in range(3)]
+    fr += [_frame(_pose(rng, size=1.1, bend=b)) for b in (0.6, 0.7, 0.8, 0.9)]               # too bent for the tilt
     fr += [_frame(_pose(rng, size=0.70)) for _ in range(3)]
-    fr += [_frame(_pose(rng, size=1.1), composite=1.6) for _ in range(35)]
-    fr += [_frame(_hide(_pose(rng), LEGS), composite=1.55 + 0.01 * i) for i in range(40)]
-    fr += [_frame(_hide(_pose(rng), (*LEGS, 0)), composite=1.9) for _ in range(5)]            # frozen origin
+    fr += [_frame(_pose(rng, size=1.1)) for _ in range(35)]
+    fr += [_frame(_hide(_pose(rng), LEGS)) for _ in range(40)]
+    fr += [_frame(_hide(_pose(rng), (*LEGS, 0))) for _ in range(5)]            # frozen origin
     fr += [_frame(_pose(rng, size=1.2), reset=True)]
     # Hips seen but the torso height is absurd: the shoulder tier with the hip as origin; SpineShoulder unseen
     far = _hide(_pose(rng), LEGS)
@@ -190,7 +191,7 @@ def _scenario_fuzz(rng, n=700):
         st = _stereo(rng, pose, root, drop=0.3, conf=(0.4, 0.95), noise=rng.choice((0.01, 0.1, 0.4))) if rng.random() < 0.7 else {}
         fr.append(_frame(pose, st, hips=min(pose[12][3], pose[16][3]) >= 0.25,
                          ankle_y=(rng.uniform(0.85, 1.0), rng.uniform(0.85, 1.0)),
-                         composite=rng.choice((0.0, 1.3, 1.6, 1.75, 1.9, 2.3)), dt=rng.uniform(0.005, 0.2),
+                         dt=rng.uniform(0.005, 0.2),
                          reset=(t % 230 == 229)))
     return fr
 
@@ -210,8 +211,7 @@ class _Reference:
         self.cal.uncertainty_fusion = True
         self.height = height
         self.step = player_slot.PlayerSlotState._anchor_and_calibrate
-        self.composite = None
-        cache = SimpleNamespace(get_hand_length=lambda **_: None, get_composite_height_m=lambda: self.composite)
+        cache = SimpleNamespace(get_hand_length=lambda **_: None, rescale_bones=lambda _r: None)
         self.slot = SimpleNamespace(
             calibrator=self.cal, body_cache=cache, small_space=None,
             hand_filter=SimpleNamespace(apply=lambda j, learned_hand_length=None: j),
@@ -223,7 +223,6 @@ class _Reference:
         if f.reset:
             cal.reset()
         raw = [(-x, -y, z, c) for x, y, z, c in f.pose]     # Python raw: x image right, y down
-        self.composite = f.composite if (f.composite > 0 and self.height) else None
         legs = raw[14][3] >= 0.25 and raw[18][3] >= 0.25
         norm = {27: SimpleNamespace(y=f.ankle_y[0]), 28: SimpleNamespace(y=f.ankle_y[1])}
         skel = SimpleNamespace(raw_kinect=raw, hips_visible=f.hips, legs_visible=legs, raw_ank_l=raw[14], raw_ank_r=raw[18])
@@ -272,7 +271,7 @@ class _LineTrace:
 def _numbers(frames, refs, switches=(1, 1, 1), seed=None):
     nums = [0, *switches, 0 if seed is None else 1, seed or 0.0, len(frames)]
     for f, (_out, root, ankles) in zip(frames, refs, strict=True):
-        nums += [f.reset, ankles, f.hips, f.composite, root, f.dt]
+        nums += [f.reset, ankles, f.hips, root, f.dt]
         for p in f.pose:
             nums += p
         for j in range(25):
@@ -317,7 +316,7 @@ class CalibrationPortTests(unittest.TestCase):
     def test_core_matches_python_and_reaches_every_branch(self):
         self._need_reference()
         cal = self.calibration.SkeletonCalibrator
-        trace = _LineTrace(cal.calibrate, cal.refine_full_body_scale, cal.refine_scale_from_composite_height,
+        trace = _LineTrace(cal.calibrate, cal.refine_full_body_scale,
                            cal.observe_camera_pitch, cal.transform, self.player_slot.PlayerSlotState._anchor_and_calibrate)
         rng = random.Random(41)
         _cpp, tiers = self._compare("tiers", _scenario_tiers(rng), trace=trace)
@@ -432,7 +431,7 @@ class CalibrationPortTests(unittest.TestCase):
     def _numbers33(self, frames33, roots, switches=(1, 1, 1)):
         nums = [1, *switches, 0, 0.0, len(frames33)]
         for (w, st), root in zip(frames33, roots, strict=True):
-            nums += [0.0, root]
+            nums += [root]
             for p in w:
                 nums += p
             nums += [0.5, 0.9] * 33

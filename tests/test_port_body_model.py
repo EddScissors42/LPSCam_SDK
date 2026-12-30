@@ -145,7 +145,8 @@ class BodyModelParity(unittest.TestCase):
         self.slot.slot_index = 0
         self.slot.body_cache = self.bc.SessionBodyCache()
         self.slot._last_leg_offsets = {}
-        self.slot.calibrator = SimpleNamespace(is_calibrated=False, calibration_tier="none", scale=1.0)
+        self.slot.calibrator = SimpleNamespace(is_calibrated=False, calibration_tier="none", scale=1.0,
+                                               restart_height=lambda: None)
 
     @property
     def cache(self):
@@ -180,6 +181,18 @@ class BodyModelParity(unittest.TestCase):
         out = [(-x, -y, z, c) for x, y, z, c in raw.raw_kinect]
         self.leg_joints = (0, 1, 20, *range(12, 20))
         self.expected.append(("legs", out, [raw.hips_visible, raw.left_leg_visible, raw.right_leg_visible]))
+
+    def lose(self):
+        """Tracking lost (Python reset_transient)."""
+        self.cache.note_absence()
+        self.slot._last_leg_offsets.clear()
+        self.numbers.append(5)
+        self.expected.append([])
+
+    def rescale(self, ratio):
+        self.cache.rescale_bones(ratio)
+        self.numbers += [8, ratio]
+        self.expected.append([])
 
     def query(self, scale, torso):
         c = self.cache
@@ -252,6 +265,7 @@ class BodyModelParity(unittest.TestCase):
                 self.expected.append([False])
             for _t in range(6):                       # too few samples to lock
                 self.observe(_pose(rng, noise=0.004), _norm(0.82))
+            self.lose()                              # lost before the body is known: nothing to compare with
             for _t in range(14):                      # stored floor is stale
                 self.observe(_pose(rng, noise=0.004), _norm(0.93))
             for _t in range(60):
@@ -273,16 +287,60 @@ class BodyModelParity(unittest.TestCase):
             for _t in range(45):                      # crouching is not another dancer
                 self.observe(_pose(rng, noise=0.003, crouch=0.5, arms="down"), _norm(0.93))
             self.assertFalse(self.cache.last_switch_detected)
-            self.observe(_pose(rng, size=1.6), _norm(0.93))   # out of anatomical bounds
+            self.observe(_pose(rng, size=2.0), _norm(0.93))   # out of anatomical bounds
             flat = _pose(rng)
             flat[7] = list(flat[6])                           # zero-length hand
             self.observe(flat, _norm(0.93))
+            for _t in range(35):                      # smaller, but never left the picture: the same dancer
+                self.observe(_pose(rng, size=0.76, noise=0.002), _norm(0.93))
+                self.assertFalse(self.cache.last_switch_detected)
+            for _t in range(160):                     # the learned lengths settle again
+                self.observe(_pose(rng, noise=0.004), _norm(0.93))
+            self.lose()
+            for _t in range(35):                      # back at the same size: recognized
+                self.observe(_pose(rng, noise=0.002), _norm(0.93))
+            for _t in range(35):
+                self.observe(_pose(rng, size=0.76, noise=0.002), _norm(0.93))
+                self.assertFalse(self.cache.last_switch_detected)
+            for _t in range(160):
+                self.observe(_pose(rng, noise=0.004), _norm(0.93))
+            self.lose()
+            for _t in range(20):                      # turned away and crouched frames cool the count down
+                self.observe(_pose(rng, size=0.76, noise=0.002), _norm(0.90))
+            self.observe(_pose(rng, size=0.76, yaw=0.9), _norm(0.90))
+            self.observe(_pose(rng, size=0.76, conf=0.75), _norm(0.90))
+            self.observe(_pose(rng, crouch=0.5, arms="down"), _norm(0.90))
+            self.observe(_pose(rng, size=2.0), _norm(0.90))
             switched = []
             for _t in range(40):
                 self.observe(_pose(rng, size=0.76, noise=0.002), _norm(0.90), dt=1 / 30)
                 switched.append(self.cache.last_switch_detected)
             self.assertEqual(sum(switched), 1)
         self.query(1.13, 0.5)
+        self.check()
+
+    def test_switch_needs_a_loss_and_bones_follow_the_scale(self):
+        rng = random.Random(12)
+        def frames(n, size):
+            count = 0
+            for _ in range(n):
+                self.observe(_pose(rng, size=size, noise=0.002), _norm())
+                count += self.cache.last_switch_detected
+            return count
+        self.lose()                                        # empty room: nobody to compare with
+        self.assertEqual(frames(60, 1.0) + frames(40, 0.76), 0)
+        self.cache.reset()
+        self.slot._last_leg_offsets.clear()
+        self.numbers.append(4)
+        self.expected.append([])
+        self.assertEqual(frames(10, 1.0), 0)
+        self.rescale(1.04)                                 # median buffer still filling
+        self.lose()                                        # lost before the body is known
+        self.assertEqual(frames(60, 1.0) + frames(40, 0.76), 0)
+        self.rescale(0.8)
+        self.assertEqual(frames(60, 0.8), 0)
+        self.lose()
+        self.assertEqual(frames(45, 1.35), 1)              # an adult after a child
         self.check()
 
     def test_learning_random(self):
@@ -293,6 +351,8 @@ class BodyModelParity(unittest.TestCase):
                 self.slot._last_leg_offsets.clear()
                 self.numbers.append(4)
                 self.expected.append([])
+            if t % 110 == 109:
+                self.lose()
             j = _pose(rng, size=rng.choice((1.0, 1.0, 1.0, 0.9, 1.1)), noise=rng.choice((0.002, 0.01, 0.03)),
                       arms=rng.choice(("a", "a", "a", "down", "punch")), yaw=rng.choice((0, 0, 0.2, -0.5)),
                       crouch=rng.choice((0, 0, 0, 0.3)), z=rng.choice((2.2, 2.2, 1.0, 3.0)))

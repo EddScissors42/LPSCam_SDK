@@ -200,8 +200,11 @@ public:
             if (right_yuy2 && width >= 16u && height >= 16u) {
                 cand_sig = TorsoSignatureYuv::extract_from_yuy2(right_yuy2, width, height, slot);
             }
+            const int rejected = identity_.rejected_streak();
             if (!identity_.validate(slot, cand_sig, dt)) {
                 slot.tracked = 0u;
+            } else if (rejected >= DancerIdentityGateCpp::kReleaseStreak) {
+                body_.note_absence();    // the lock gave up on the known dancer: this may be another one
             }
         }
 
@@ -294,8 +297,11 @@ public:
             world, features_.body_model ? body_.hand_length(BodyModelCpp::LEFT, learned_scale) : -1.0);
 
         // 4. Body scale and depth, then the stereo arm bias in real metres, then camera pitch and head depth
-        calib_.observe_blazepose_33(world, lm_xyc, st_res, features_.body_model ? body_.composite_height_m() : 0.0,
-                                     hips_seen);
+        const double old_scale = calib_.is_calibrated() ? calib_.published_scale() : -1.0;
+        calib_.observe_blazepose_33(world, lm_xyc, st_res, hips_seen);
+        if (old_scale > 0.0 && calib_.published_scale() != old_scale) {
+            body_.rescale_bones(calib_.published_scale() / old_scale);
+        }
         calib_.scale_and_gain_33(world);
         std::array<double, lm::COUNT> depth_sigma{};
         depth_sigma.fill(0.0);

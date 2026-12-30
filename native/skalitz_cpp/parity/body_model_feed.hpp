@@ -118,6 +118,8 @@ inline int feed_body_model() {
             m.leg_lengths(torso, scale, thigh, calf);
             out = { m.hand_length(Model::LEFT, scale), m.hand_length(Model::RIGHT, scale), thigh, calf,
                     m.composite_height_m() };
+        } else if (op == 8) {     // rescale_bones: ratio
+            m.rescale_bones(in.next());
         } else {
             std::fprintf(stderr, "body_model feed: unknown operation %d\n", op);
             return 2;

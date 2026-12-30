@@ -19,9 +19,8 @@
  *   4. level_and_damp_head()    gravity levelling, then the damped head depth
  *
  * Three independent switches: height scale, depth (gains + lean + head), pitch levelling. A disabled group does not
- * touch the skeleton. Learning while off: the height scale goes on except for the composite-height refinement (its
- * feedback loop needs the scale to be applied), the lean goes on, the head restarts, the pitch is frozen (as in
- * Python with camera_pitch_compensation off).
+ * touch the skeleton. Learning while off: the height scale and the lean go on, the head restarts, the pitch
+ * is frozen (as in Python with camera_pitch_compensation off).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -176,18 +175,16 @@ public:
      * Height calibration step of `_anchor_and_calibrate`, on the raw (unscaled, hand-anchored) skeleton.
      *   ankles_in_frame    both raw ankles conf >= 0.50 and image y <= 0.96
      *   hips_visible       both raw hips conf >= 0.25
-     *   composite_height_m Python body_cache.get_composite_height_m() (measured on the SCALED skeleton);
-     *                      <= 0 or NaN when unknown
      */
-    void calibrate_frame(const Joints25& joints, bool ankles_in_frame, bool hips_visible, double composite_height_m = 0.0) {
+    void calibrate_frame(const Joints25& joints, bool ankles_in_frame, bool hips_visible) {
         const Joints25 j = sanitized(joints);
         if (!calibrated_ || (tier_ != Tier::FullBody && ankles_in_frame)) {
             calibrate(j, ankles_in_frame, hips_visible);
         } else if (ankles_in_frame) {
             refine_full_body(j);
-        } else if (height_enabled_) {
-            refine_composite(composite_height_m);
         }
+        // Without the ankles the full-body scale is kept: the learned bones are measured on the skeleton this scale
+        // already sized, and correcting it from them shrank the body by ~20% in 30 s.
     }
 
     /* First half of `transform`: everything read from the raw skeleton and from this frame's stereo. */
@@ -247,7 +244,6 @@ public:
         const std::array<Joint3D, lm::COUNT>& world,
         const std::array<std::array<float, 3>, lm::COUNT>& lm_xyc,
         const StereoFrameResult& st,
-        double composite_height_m = 0.0,
         bool hips_seen = true
     ) {
         Joints25 j = joints_from_33(world);
@@ -258,7 +254,7 @@ public:
         const bool ankles = ankle_ok(lm::LEFT_ANKLE) && ankle_ok(lm::RIGHT_ANKLE);
         const bool hips = hips_seen && j[kHipLeft].conf >= 0.25 && j[kHipRight].conf >= 0.25;
         if (!hips) j[kSpineBase].conf = 0.48;   // Python's synthetic hip confidence floor
-        calibrate_frame(j, ankles, hips, composite_height_m);
+        calibrate_frame(j, ankles, hips);
         begin_transform(j, stereo_from_33(st, lm_xyc));
     }
 
@@ -463,13 +459,6 @@ private:
             scale_ = 0.90 * scale_ + 0.10 * std::clamp(target_height_m_ / raw, kScaleMin, kScaleMax);
             ++scale_samples_;
         }
-    }
-
-    void refine_composite(double ch) {
-        if (!(ch >= 1.25 && ch <= 2.35)) return;
-        const double ratio = std::clamp(target_height_m_ / ch, 0.88, 1.12);
-        if (std::fabs(ratio - 1.0) < 0.015) return;
-        scale_ = 0.994 * scale_ + 0.006 * std::clamp(scale_ * ratio, kScaleMin, kScaleMax);
     }
 
     // ------------------------------------------------------------------------------------------- torso lean
