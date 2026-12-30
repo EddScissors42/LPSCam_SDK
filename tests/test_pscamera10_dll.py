@@ -33,6 +33,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
@@ -507,6 +509,29 @@ class TestPSCamera10FakeService(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(KinectBody), 1264)
         self.assertEqual(ctypes.sizeof(KinectJoint), 32)
         self.assertEqual(ctypes.sizeof(KinectOrientation), 16)
+
+    def test_preview_draws_the_joints_and_states_of_the_dll(self):
+        """LPSCam Preview rebuilds the 25 joints from the landmarks: same image points and states as the real DLL."""
+        from ui.pages.body_page import INFERRED_MIN_CONF, TRACKED_MIN_CONF, kinect_image_joints
+
+        svc = self._service()
+        h = self._open(svc)
+        rng = np.random.default_rng(5)
+        for _ in range(12):
+            slot = make_slot(body_id=1, vis=[float(v) for v in rng.uniform(0.0, 1.0, 33)])
+            for q in slot.landmarks:
+                q.x, q.y = q.x + rng.normal(0, 0.02), q.y + rng.normal(0, 0.02)
+            slot.landmarks[int(rng.integers(33))].visibility = float("nan")
+            svc.publish_bodies([slot, None, None, None], tracked_mask=1)
+            f = _new_kinect_frame()
+            self.assertEqual(self.dll.LPSCam_ReadKinectBodies(h, ctypes.byref(f), 500), LPSCAM_OK)
+            got = kinect_image_joints(np.array([(q.x, q.y, q.z, q.visibility, q.presence) for q in slot.landmarks]))
+            for j, (u, v, c) in enumerate(got):
+                jt = f.bodies[0].joints[j]
+                for a, b in ((u, jt.u), (v, jt.v), (c, jt.confidence)):
+                    self.assertAlmostEqual(a, b, places=5, msg=f"joint {j}")
+                state = TRACKED if c >= TRACKED_MIN_CONF else INFERRED if c >= INFERRED_MIN_CONF else NOT_TRACKED
+                self.assertEqual(state, jt.tracking_state, f"joint {j}")
 
     def test_joint_order_states_thresholds_and_ids(self):
         svc = self._service()

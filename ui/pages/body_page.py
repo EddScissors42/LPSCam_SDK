@@ -3,8 +3,8 @@ Dedicated On-Demand ONNX Runtime Body Tracking Page for LPSCam Preview (Qt 6).
 Automatically activates `LPSCam_EnableBodyTracking(True)` when entered and disables it
 immediately when leaving the tab so AI/GPU/CPU AI usage is 0% outside this page.
 
-Renders a clean privacy-friendly studio view with ONLY the player's silhouette and
-33-landmark skeleton (no raw RGB camera image behind it).
+Renders a clean privacy-friendly view in the look of Kinect Studio's depth image: ONLY the player's silhouette
+and the 25 Kinect v2 joints a game gets from LPSCam_ReadKinectBodies (no raw RGB camera image behind it).
 """
 from __future__ import annotations
 
@@ -31,49 +31,35 @@ from ui.widgets import (
     ToggleSwitch,
 )
 
-# Standard 33-landmark BlazePose skeleton connections
-BODY_SKELETON_BONES: tuple[tuple[int, int], ...] = (
-    # Torso
-    (11, 12),
-    (11, 23),
-    (12, 24),
-    (23, 24),
-    # Left arm
-    (11, 13),
-    (13, 15),
-    (15, 17),
-    (15, 19),
-    (15, 21),
-    # Right arm
-    (12, 14),
-    (14, 16),
-    (16, 18),
-    (16, 20),
-    (16, 22),
-    # Left leg
-    (23, 25),
-    (25, 27),
-    (27, 29),
-    (27, 31),
-    # Right leg
-    (24, 26),
-    (26, 28),
-    (28, 30),
-    (28, 32),
-    # Neck / head anchors
-    (0, 11),
-    (0, 12),
+# Kinect v2 bone pairs (parent, child) in JointType order
+KINECT_BONES: tuple[tuple[int, int], ...] = (
+    (0, 1), (1, 20), (20, 2), (2, 3),                       # spine, neck, head
+    (20, 4), (4, 5), (5, 6), (6, 7), (7, 21), (6, 22),      # left arm, hand tip, thumb
+    (20, 8), (8, 9), (9, 10), (10, 11), (11, 23), (10, 24),  # right arm, hand tip, thumb
+    (0, 12), (12, 13), (13, 14), (14, 15),                  # left leg
+    (0, 16), (16, 17), (17, 18), (18, 19),                  # right leg
 )
 
-# Per-slot PlayStation silhouette & skeleton colors in BGR (1P-4P).
+# TrackingState limits of PSCamera10.dll (LPSCAM_KINECT_*_MIN_CONF in lpscam.h)
+TRACKED_MIN_CONF = 0.30
+INFERRED_MIN_CONF = 0.10
+
+# Kinect Studio look (BGR)
+BONE_TRACKED_BGR = (96, 165, 20)     # green: both ends seen
+BONE_INFERRED_BGR = (20, 150, 245)   # orange: at least one end guessed
+JOINT_TRACKED_BGR = (255, 255, 255)
+PLAYER_GREY_BGR = (182, 182, 182)
+PLAYER_EDGE_BGR = (24, 24, 24)
+
+# Per-slot colors in BGR (1P-4P): the radar dots, and the silhouette edge when two or more players are in view.
 # Keyed by the 1-based slot number, which is also the silhouette mask value (slot + 1).
 # body_id is NOT a slot: LPSCamService makes it monotonic (+1 per acquisition), so it can exceed 4.
-_SLOT_COLORS_BGR: dict[int, tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = {
-    # slot_id (1-based): (silhouette_fill_bgr, contour_bgr, bone_bgr)
-    1: ((185, 96, 18), (255, 206, 86), (255, 224, 102)),
-    2: ((46, 120, 230), (96, 188, 255), (120, 210, 255)),
-    3: ((95, 185, 58), (150, 245, 115), (175, 255, 145)),
-    4: ((190, 78, 205), (245, 150, 255), (255, 180, 255)),
+_SLOT_COLORS_BGR: dict[int, tuple[tuple[int, int, int], tuple[int, int, int]]] = {
+    # slot_id (1-based): (fill_bgr, contour_bgr)
+    1: ((185, 96, 18), (255, 206, 86)),
+    2: ((46, 120, 230), (96, 188, 255)),
+    3: ((95, 185, 58), (150, 245, 115)),
+    4: ((190, 78, 205), (245, 150, 255)),
 }
 
 
@@ -88,44 +74,81 @@ _STUDIO_BG_CACHE: dict[tuple[int, int], np.ndarray] = {}
 
 
 def _get_studio_backdrop(width: int, height: int) -> np.ndarray:
-    """Builds and caches a sleek dark PlayStation sensor backdrop (no RGB video)."""
+    """Builds and caches a dark grey empty room in the style of a depth image (no RGB video)."""
     key = (int(width), int(height))
     cached = _STUDIO_BG_CACHE.get(key)
     if cached is not None:
         return cached.copy()
 
     w, h = key
-    # Smooth midnight navy vertical gradient
     ys = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
-    bg = np.empty((h, w, 3), dtype=np.uint8)
-    bg[:, :, 0] = np.clip(24.0 + ys * 22.0, 0, 255).astype(np.uint8)  # B
-    bg[:, :, 1] = np.clip(16.0 + ys * 12.0, 0, 255).astype(np.uint8)  # G
-    bg[:, :, 2] = np.clip(11.0 + ys * 8.0, 0, 255).astype(np.uint8)   # R
-
-    # Subtle radial spotlight behind center player zone
     xs = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
-    yn = (ys - 0.50) * 1.45
-    glow = np.exp(-(xs * xs * 1.8 + yn * yn * 1.8))
-    bg[:, :, 0] = np.clip(bg[:, :, 0].astype(np.float32) + glow * 26.0, 0, 255).astype(np.uint8)
-    bg[:, :, 1] = np.clip(bg[:, :, 1].astype(np.float32) + glow * 13.0, 0, 255).astype(np.uint8)
-    bg[:, :, 2] = np.clip(bg[:, :, 2].astype(np.float32) + glow * 4.0, 0, 255).astype(np.uint8)
-
-    # Subtle studio floor grid lines for depth perception
-    horizon_y = int(h * 0.78)
-    cv2.line(bg, (0, horizon_y), (w, horizon_y), (58, 40, 28), 1, cv2.LINE_AA)
-    for frac in (0.83, 0.89, 0.96):
-        gy = int(h * frac)
-        cv2.line(bg, (0, gy), (w, gy), (48, 33, 23), 1, cv2.LINE_AA)
-    cx = w // 2
-    for offset in (-3, -2, -1, 0, 1, 2, 3):
-        top_x = cx + offset * (w // 12)
-        bot_x = cx + offset * (w // 4)
-        cv2.line(bg, (top_x, horizon_y), (bot_x, h), (46, 31, 22), 1, cv2.LINE_AA)
+    # Back wall, darker towards the corners; the floor gets lighter as it comes closer to the camera
+    grey = 58.0 - 26.0 * np.clip(xs * xs * 0.8 + (ys - 0.45) ** 2 * 1.6, 0.0, 1.0)
+    grey = grey + np.clip((ys - 0.78) / 0.22, 0.0, 1.0) * 16.0 - (ys > 0.78) * 6.0
+    bg = cv2.cvtColor(np.clip(grey, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
 
     if len(_STUDIO_BG_CACHE) >= 6:
         _STUDIO_BG_CACHE.clear()
     _STUDIO_BG_CACHE[key] = bg
     return bg.copy()
+
+
+def kinect_image_joints(lm: np.ndarray) -> np.ndarray:
+    """
+    The 25 Kinect v2 joints of one body as (u, v, confidence), from its 33 landmarks (x, y, z, visibility, ...).
+    Image half of convert_slot_to_kinect (native/sdk_dll/kinect_body_mapping.hpp): keep both in step.
+    """
+    p = np.column_stack((lm[:33, 0], lm[:33, 1], np.clip(np.nan_to_num(lm[:33, 3]), 0.0, 1.0))).astype(np.float64)
+
+    def lerp(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
+        return np.array((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, min(a[2], b[2])))
+
+    def palm(index: int, pinky: int, thumb: int) -> np.ndarray:
+        parts = [(p[i], k * p[i, 2]) for i, k, lo in ((index, 0.42, 0.25), (pinky, 0.36, 0.25), (thumb, 0.22, 0.28))
+                 if p[i, 2] >= lo]
+        if not parts:
+            return p[pinky] if p[pinky, 2] > p[index, 2] else p[index]
+        total = sum(k for _, k in parts)
+        return np.array((*(sum(q[:2] * k for q, k in parts) / total), max(q[2] for q, _ in parts)))
+
+    def hand_tip(wrist: np.ndarray, hand: np.ndarray) -> np.ndarray:
+        return np.array((*(hand[:2] + (hand[:2] - wrist[:2]) * 0.6), hand[2]))
+
+    def thumb_tip(wrist: np.ndarray, hand: np.ndarray, thumb: int) -> np.ndarray:
+        if p[thumb, 2] >= 0.25:
+            return np.array((p[thumb, 0], p[thumb, 1], min(hand[2], max(0.42, p[thumb, 2]))))
+        return np.array((*(wrist[:2] + (hand[:2] - wrist[:2]) * 0.65), hand[2]))
+
+    hip_c, sh_c = lerp(p[23], p[24], 0.5), lerp(p[11], p[12], 0.5)
+    head = lerp(lerp(p[7], p[8], 0.5), p[0], 0.5)
+    hand_l, hand_r = palm(19, 17, 21), palm(20, 18, 22)
+    return np.array((
+        hip_c, lerp(hip_c, sh_c, 0.52), lerp(sh_c, head, 0.52), head,
+        p[11], p[13], p[15], hand_l,
+        p[12], p[14], p[16], hand_r,
+        p[23], p[25], p[27], p[31],
+        p[24], p[26], p[28], p[32],
+        sh_c, hand_tip(p[15], hand_l), thumb_tip(p[15], hand_l, 21), hand_tip(p[16], hand_r), thumb_tip(p[16], hand_r, 22),
+    ))
+
+
+def _draw_kinect_skeleton(vis: np.ndarray, joints: np.ndarray) -> None:
+    """Thin bones and small square joints: green / white = Tracked, orange = Inferred, nothing = NotTracked."""
+    h, w = vis.shape[:2]
+    conf = joints[:, 2]
+    shown = (conf >= INFERRED_MIN_CONF) & np.isfinite(joints).all(axis=1) & (np.abs(joints[:, :2]) < 4.0).all(axis=1)
+    pts = [(int(u * w), int(v * h)) if ok else (0, 0) for (u, v, _), ok in zip(joints, shown, strict=True)]
+    scale = min(w, h) / 330.0
+    thick, half = max(1, round(scale)), max(2, round(scale * 1.6))
+    for a, b in KINECT_BONES:
+        if shown[a] and shown[b]:
+            tracked = min(conf[a], conf[b]) >= TRACKED_MIN_CONF
+            cv2.line(vis, pts[a], pts[b], BONE_TRACKED_BGR if tracked else BONE_INFERRED_BGR, thick, cv2.LINE_AA)
+    for (x, y), c, ok in zip(pts, conf, shown, strict=True):
+        if ok:
+            color = JOINT_TRACKED_BGR if c >= TRACKED_MIN_CONF else BONE_INFERRED_BGR
+            cv2.rectangle(vis, (x - half, y - half), (x + half, y + half), color, -1)
 
 
 def _draw_depth_radar(
@@ -193,7 +216,7 @@ def _draw_depth_radar(
         py = max(y0 + 18, min(cy - 4, py))
 
         slot_id = _slot_number(b)
-        fill_bgr, contour_bgr, _ = _SLOT_COLORS_BGR.get(slot_id, _SLOT_COLORS_BGR[1])
+        fill_bgr, contour_bgr = _SLOT_COLORS_BGR.get(slot_id, _SLOT_COLORS_BGR[1])
         cv2.circle(vis, (px, py), 7, fill_bgr, -1, cv2.LINE_AA)
         cv2.circle(vis, (px, py), 4, contour_bgr, -1, cv2.LINE_AA)
         cv2.circle(vis, (px, py), 2, (255, 255, 255), -1, cv2.LINE_AA)
@@ -221,7 +244,7 @@ def render_body_canvas(
     mirror: bool = True,
 ) -> np.ndarray:
     """
-    Renders a pure silhouette + 33-landmark skeleton studio frame (NO RGB camera image).
+    Renders a pure silhouette + Kinect v2 skeleton frame in the Kinect Studio look (NO RGB camera image).
     Draws in raw unmirrored coordinates first and applies horizontal mirror at the end
     so mask and skeleton stay 100% pixel-aligned.
     """
@@ -233,7 +256,8 @@ def render_body_canvas(
     if show_silhouette and mask is not None and mask.size > 0 and np.any(mask > 0):
         unique_ids = [int(v) for v in np.unique(mask) if v > 0]
         for slot_id in unique_ids:
-            fill_bgr, contour_bgr, _ = _SLOT_COLORS_BGR.get(slot_id, _SLOT_COLORS_BGR[1])
+            several = len(unique_ids) >= 2
+            edge_bgr = _SLOT_COLORS_BGR.get(slot_id, _SLOT_COLORS_BGR[1])[1] if several else PLAYER_EDGE_BGR
             bin_small = (mask == slot_id).astype(np.uint8) * 255
             smooth = cv2.resize(bin_small, (w, h), interpolation=cv2.INTER_LINEAR)
             smooth = cv2.GaussianBlur(smooth, (5, 5), 0)
@@ -241,59 +265,29 @@ def render_body_canvas(
             if not np.any(fg):
                 continue
 
-            # Luminous body fill blended over dark studio backdrop
-            alpha = (smooth.astype(np.float32) / 255.0) * 0.72
+            # Flat light grey cutout, like the player in a depth image
+            alpha = (smooth.astype(np.float32) / 255.0) * 0.94
             alpha = np.where(fg, alpha, 0.0)[:, :, None]
             fill_layer = np.empty_like(vis)
-            fill_layer[:, :] = fill_bgr
+            fill_layer[:, :] = PLAYER_GREY_BGR
             vis = np.clip(
                 vis.astype(np.float32) * (1.0 - alpha) + fill_layer.astype(np.float32) * alpha,
                 0,
                 255,
             ).astype(np.uint8)
 
-            # Crisp neon silhouette outline
+            # Dark edge alone, slot color with two or more players
             contours, _ = cv2.findContours(fg.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             if contours:
-                cv2.drawContours(vis, contours, -1, contour_bgr, 2, cv2.LINE_AA)
+                cv2.drawContours(vis, contours, -1, edge_bgr, 2, cv2.LINE_AA)
 
-    # 2. High-contrast 33-landmark skeleton
+    # 2. The skeleton a game reads
     bodies = (body_frame or {}).get("bodies") or ()
-    if show_skeleton and bodies:
+    if show_skeleton:
         for body in bodies:
             lm = body.get("landmarks")
-            if lm is None or lm.shape[0] < 33:
-                continue
-            slot_id = _slot_number(body)
-            fill_bgr, contour_bgr, bone_bgr = _SLOT_COLORS_BGR.get(slot_id, _SLOT_COLORS_BGR[1])
-
-            # Soft outer glow + crisp inner skeleton bones
-            for a, b in BODY_SKELETON_BONES:
-                if lm[a, 3] > 0.35 and lm[b, 3] > 0.35:
-                    p1 = (int(lm[a, 0] * w), int(lm[a, 1] * h))
-                    p2 = (int(lm[b, 0] * w), int(lm[b, 1] * h))
-                    cv2.line(vis, p1, p2, fill_bgr, 6, cv2.LINE_AA)
-                    cv2.line(vis, p1, p2, bone_bgr, 2, cv2.LINE_AA)
-
-            # Clean head ring anchored on nose (0), scaled by shoulder width
-            if lm[0, 3] > 0.35:
-                hx, hy = int(lm[0, 0] * w), int(lm[0, 1] * h)
-                head_r = 16
-                if lm[11, 3] > 0.35 and lm[12, 3] > 0.35:
-                    sh_dist = float(np.hypot((lm[11, 0] - lm[12, 0]) * w, (lm[11, 1] - lm[12, 1]) * h))
-                    head_r = int(max(10, min(28, sh_dist * 0.26)))
-                cv2.circle(vis, (hx, hy), head_r, fill_bgr, 4, cv2.LINE_AA)
-                cv2.circle(vis, (hx, hy), head_r, contour_bgr, 2, cv2.LINE_AA)
-
-            # Layered joint circles (skip tiny face sub-points 1..10 for a clean Kinect-style look)
-            for idx in range(33):
-                if 1 <= idx <= 10:
-                    continue
-                if lm[idx, 3] > 0.35:
-                    px, py = int(lm[idx, 0] * w), int(lm[idx, 1] * h)
-                    cv2.circle(vis, (px, py), 6, (18, 26, 44), -1, cv2.LINE_AA)
-                    cv2.circle(vis, (px, py), 4, contour_bgr, -1, cv2.LINE_AA)
-                    cv2.circle(vis, (px, py), 2, (255, 255, 255), -1, cv2.LINE_AA)
+            if lm is not None and lm.shape[0] >= 33:
+                _draw_kinect_skeleton(vis, kinect_image_joints(lm))
 
     if mirror:
         vis = cv2.flip(vis, 1)
@@ -594,4 +588,4 @@ class BodyPage(QWidget):
             w.refresh_theme()
 
 
-__all__ = ["BODY_SKELETON_BONES", "BodyPage", "render_body_canvas", "render_body_overlay"]
+__all__ = ["KINECT_BONES", "BodyPage", "kinect_image_joints", "render_body_canvas", "render_body_overlay"]

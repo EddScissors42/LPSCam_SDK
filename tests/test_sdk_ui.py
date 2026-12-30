@@ -407,8 +407,9 @@ class TestLPSCamSDKUI(unittest.TestCase):
                     mirror=True,
                 )
                 self.assertEqual(over.shape, (200, 320, 3))
-                # Corner background pixel must remain dark studio navy, NOT bright red from RGB
-                self.assertLess(int(over[2, 2, 2]), 40)
+                # Corner background pixel must remain dark grey, NOT bright red from RGB
+                self.assertLess(int(over[2, 2, 2]), 50)
+                self.assertEqual(over[2, 2, 0], over[2, 2, 2])
 
                 # Leave Body Tracking back to Camera Preview -> disables body tracking (off the UI thread), keeps video
                 win.switch_page("preview", animate=False)
