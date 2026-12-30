@@ -12,6 +12,7 @@
  *   - Smoothed torso frame (`_update_torso_frame`): hidden limbs are carried with the torso's linear velocity
  *     AND its rotation (`_predict`), and the post-filter body fit (`_fit_body`: `_limit_arm` on hidden arms,
  *     `_limit_knee`, eased by `_ease_fit`)
+ *   - Latency prediction (`_prediction_horizon` / `_prediction`) and eased return after a short loss (`_start`)
  *   - Non-finite landmark guard (a NaN/Inf landmark is treated as hidden; a poisoned state resets)
  *
  * Coordinates: the BlazePose world landmarks here are (x image-right, +Y up, +Z away from the camera), i.e. the
@@ -19,7 +20,7 @@
  * right x up in its frame), so local (right, up, back) components mean the same physical thing on both sides.
  *
  * Kinect v2 (Python, 20 measured joints) -> BlazePose 33 (C++) map used by the noise statistic:
- *   SpineBase = hip midpoint, SpineMid = mid(hip mid, shoulder mid), SpineShoulder = shoulder midpoint,
+ *   SpineBase = hip midpoint, SpineMid = 52 % of the way from hip mid to shoulder mid, SpineShoulder = shoulder midpoint,
  *   Head = NOSE, Shoulder/Elbow/Wrist/Hand(=INDEX) L+R, Hip/Knee/Ankle/Foot(=FOOT_INDEX) L+R.
  *   Pinky / thumb (HandTip / Thumb, DERIVED in Python) and heels are rebuilt from the filtered wrist / ankle.
  *
@@ -32,9 +33,11 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <vector>
 
 #include "vec3.hpp"
+#include "arm_guards.hpp"
 
 namespace skalitz {
 
@@ -93,6 +96,23 @@ public:
     static constexpr double kHidden2DCoastTau    = 0.1026;  // 0.15 per frame at 60 FPS, dt-invariant
     static constexpr double kJitter2DDeadzone    = 0.0028;  // fraction of the image WIDTH (3.6 px at 1280)
     static constexpr double kDerivedOffsetTau    = 0.04;    // pinky/thumb/heel offset smoothing
+
+    // Latency prediction (_prediction_horizon / _prediction) and re-acquisition blend (_start)
+    static constexpr double kPredictionCaution   = 4.0;
+    static constexpr double kMaxPredictionS      = 0.060;
+    static constexpr double kMaxPredictionM      = 0.14;
+    static constexpr double kReacquireTau        = 0.05;
+    static constexpr double kReacquireKeep       = 0.65;
+    static constexpr double kReacquireMaxAgeS    = 2.0;
+    static constexpr double kBiasXY              = 0.004;   // learned-body fit: position bias added to the variance
+    static constexpr double kBiasZ               = 0.040;
+
+    /*
+     * Learned-body step of Python's `_fit_body` (z-thrust + bone lengths). Runs after the hidden-arm limit and before
+     * the knee limit, on the fused (and predicted) joints; `var` is the per-axis position variance.
+     */
+    using BodyFitFn = std::function<void(std::array<Vec3, kJoints>& p, const std::array<Vec3, kJoints>& var,
+                                         const std::array<double, kJoints>& hidden)>;
 
     /*
      * Smoothed orthonormal torso frame, port of `_update_torso_frame`: u_up = hip mid -> shoulder mid,
@@ -229,7 +249,38 @@ public:
         reset();
     }
 
+    /* Python `reset(preserve_reacquire=True)`: a transient loss keeps the last fused pose to ease the return. */
+    void reset_transient() {
+        const bool had = initialized_;
+        std::array<Vec3, kJoints> saved = reacq_from_;
+        const bool keep_old = has_reacq_;
+        const double age = reacq_age_s_;
+        if (had) saved = filtered_;
+        reset();
+        reacq_from_ = saved;
+        has_reacq_ = had || keep_old;
+        reacq_age_s_ = had ? 0.0 : age;
+    }
+    /* Time spent without a body since reset_transient(). */
+    void age_reacquire(double dt_sec) { if (has_reacq_ && dt_sec > 0.0) reacq_age_s_ += dt_sec; }
+
+    /* Left/right arm guards (arm_guards.hpp), run on every measurement. Settings are kept across reset(). */
+    void set_arm_guards_enabled(bool on) { arm_guards_on_ = on; }
+    void set_cross_trajectory_enabled(bool on) { arm_guards_.set_cross_trajectory_enabled(on); }
+    const ArmGuardsCpp& arm_guards() const { return arm_guards_; }
+
+    bool ready() const { return initialized_; }
+    /* Fused positions of the last frame (Python `prev_joints`): no prediction, no body fit. Valid when ready(). */
+    const std::array<Vec3, kJoints>& filtered() const { return filtered_; }
+    double last_prediction_s() const { return last_prediction_s_; }
+
     void reset() {
+        has_reacq_ = false;
+        reacq_age_s_ = 0.0;
+        reacq_offset_.fill({ 0.0, 0.0, 0.0 });
+        filtered_.fill({ 0.0, 0.0, 0.0 });
+        last_prediction_s_ = 0.0;
+        arm_guards_.reset();
         initialized_ = false;
         noise_scale_ = 1.0;
         has_noise_rough_ = false;
@@ -265,11 +316,15 @@ public:
     /*
      * Runs one full 3-model IMM Kalman fusion step on the 33 metric 3D joints.
      * `depth_sigma_m[j] > 0` provides real stereo depth uncertainty for joint j.
+     * `horizon_s` > 0 publishes the pose that far ahead of the capture (Python latency compensation, <= 60 ms).
+     * `body_fit` is the optional learned-body step (see BodyFitFn).
      */
     std::array<Joint3D, kJoints> apply_3d(
         const std::array<Joint3D, kJoints>& joints,
         double dt_sec,
-        const std::array<double, kJoints>* depth_sigma_m = nullptr
+        const std::array<double, kJoints>* depth_sigma_m = nullptr,
+        double horizon_s = 0.0,
+        const BodyFitFn* body_fit = nullptr
     ) {
         dt_sec = std::isfinite(dt_sec) ? std::clamp(dt_sec, 0.004, 0.25) : (1.0 / 60.0);
 
@@ -293,8 +348,21 @@ public:
 
         if (!initialized_) {
             init_state(in);
+            arm_guards_.start_blazepose_33(in);
+            // Python `_start`: ease from the pose held before a short loss instead of jumping to the new one
+            if (has_reacq_ && reacq_age_s_ <= kReacquireMaxAgeS) {
+                for (int j = 0; j < kJoints; ++j) {
+                    reacq_offset_[j] = (reacq_from_[j] - in[j].pos) * kReacquireKeep;
+                    in[j].pos += reacq_offset_[j];
+                    out_[j] = in[j].pos;
+                }
+            }
+            has_reacq_ = false;
             return in;
         }
+
+        // Left/right identity is a discrete decision, taken before any measurement is fused
+        if (arm_guards_on_) arm_guards_.process_blazepose_33(in, dt_sec);
 
         std::array<Vec3, kJoints> z{};
         std::array<double, kJoints> conf{};
@@ -333,12 +401,38 @@ public:
             if (!finite3(x_comb[j]) || !finite3(v_comb[j])) {
                 reset();
                 init_state(in);
+                arm_guards_.start_blazepose_33(in);
                 return in;
             }
         }
 
-        std::array<Vec3, kJoints> out = absorb_jolts(x_comb, v_comb, dt_sec);
-        fit_body(out, v_comb, hidden, dt_sec);
+        filtered_ = x_comb;
+        {
+            std::array<Joint3D, kJoints> prev{};
+            for (int j = 0; j < kJoints; ++j) { prev[j].pos = x_comb[j]; prev[j].conf = in[j].conf; }
+            arm_guards_.set_prev_blazepose_33(prev);
+        }
+
+        std::array<Vec3, kJoints> lead = x_comb;
+        predict_ahead(lead, v_comb, vv_comb, horizon_s);
+        const double off_keep = std::exp(-dt_sec / kReacquireTau);
+        for (int j = 0; j < kJoints; ++j) {
+            reacq_offset_[j] *= off_keep;
+            for (int k = 0; k < 3; ++k) if (std::fabs(reacq_offset_[j][k]) < 1e-4) reacq_offset_[j][k] = 0.0;
+            lead[j] += reacq_offset_[j];
+        }
+
+        std::array<Vec3, kJoints> out = absorb_jolts(lead, v_comb, dt_sec);
+        std::array<Vec3, kJoints> spread = pp_comb;
+        if (body_fit && *body_fit) {
+            for (int j = 0; j < kJoints; ++j) {
+                spread[j].x += kBiasXY * kBiasXY;
+                spread[j].y += kBiasXY * kBiasXY;
+                const double ds = depth_sigma_m ? (*depth_sigma_m)[j] : 0.0;
+                spread[j].z = pp_comb[j].z + (ds > 0.0 ? ds * ds : kBiasZ * kBiasZ);
+            }
+        }
+        fit_body(out, v_comb, hidden, dt_sec, spread, body_fit);
         rest_arm_depth(out, dt_sec);
         rest_leg_depth(out, dt_sec);
         jitter_radius(out, v_comb, dt_sec);
@@ -368,6 +462,11 @@ public:
         const double y_to_x = (image_w > 0u && image_h > 0u)
             ? static_cast<double>(image_h) / static_cast<double>(image_w) : 1.0;
         const double coast_a = 1.0 - std::exp(-dt_sec / kHidden2DCoastTau);
+        for (int j = 0; j < kJoints; ++j) {   // a non-finite point keeps the last position (one would stick for ever)
+            for (int k = 0; k < 3; ++k) {
+                if (!std::isfinite(lm_xycvp[j][k])) lm_xycvp[j][k] = has_2d_ ? static_cast<float>(prev_2d_[j][k]) : 0.0f;
+            }
+        }
         if (!has_2d_) {
             for (int j = 0; j < kJoints; ++j) {
                 prev_2d_[j] = { lm_xycvp[j][0], lm_xycvp[j][1], lm_xycvp[j][2] };
@@ -447,6 +546,7 @@ private:
         for (int j = 0; j < kJoints; ++j) {
             prev_meas_[j] = joints[j].pos;
             out_[j] = joints[j].pos;
+            filtered_[j] = joints[j].pos;
             for (int m = 0; m < kModels; ++m) {
                 x_[m][j]  = joints[j].pos;
                 v_[m][j]  = { 0.0, 0.0, 0.0 };
@@ -493,7 +593,7 @@ private:
         const Vec3 hip_c = (t[lm::LEFT_HIP] + t[lm::RIGHT_HIP]) * 0.5;
         const Vec3 sh_c  = (t[lm::LEFT_SHOULDER] + t[lm::RIGHT_SHOULDER]) * 0.5;
         out = {
-            hip_c, (hip_c + sh_c) * 0.5, sh_c, t[lm::NOSE],
+            hip_c, lerp(hip_c, sh_c, 0.52), sh_c, t[lm::NOSE],
             t[lm::LEFT_SHOULDER],  t[lm::LEFT_ELBOW],  t[lm::LEFT_WRIST],  t[lm::LEFT_INDEX],
             t[lm::RIGHT_SHOULDER], t[lm::RIGHT_ELBOW], t[lm::RIGHT_WRIST], t[lm::RIGHT_INDEX],
             t[lm::LEFT_HIP],  t[lm::LEFT_KNEE],  t[lm::LEFT_ANKLE],  t[lm::LEFT_FOOT_INDEX],
@@ -812,9 +912,32 @@ private:
         return out_;
     }
 
-    /* Python `_fit_body` (without the body-cache bone fit) followed by `_ease_fit`. */
+    /*
+     * Port of `_prediction_horizon` + `_prediction`: moves every joint along its velocity by the pose's age, shrunk
+     * by the share of the speed that the velocity variance cannot explain, at most 14 cm.
+     */
+    void predict_ahead(std::array<Vec3, kJoints>& x, const std::array<Vec3, kJoints>& v,
+                       const std::array<Vec3, kJoints>& vv, double horizon_s) {
+        const double h = std::isfinite(horizon_s) ? std::clamp(horizon_s, 0.0, kMaxPredictionS) : 0.0;
+        last_prediction_s_ = h;
+        if (h <= 1e-4) return;
+        for (int j = 0; j < kJoints; ++j) {
+            const double s_xy = v[j].x * v[j].x + v[j].y * v[j].y;
+            const double n_xy = vv[j].x + vv[j].y;
+            const double s_z = v[j].z * v[j].z;
+            const double w_xy = s_xy / (s_xy + kPredictionCaution * n_xy + 1e-9);
+            const double w_z = s_z / (s_z + kPredictionCaution * vv[j].z + 1e-9);
+            Vec3 d{ v[j].x * h * w_xy, v[j].y * h * w_xy, v[j].z * h * w_z };
+            const double n = d.norm();
+            if (n > kMaxPredictionM) d *= kMaxPredictionM / n;
+            if (finite3(d)) x[j] += d;
+        }
+    }
+
+    /* Python `_fit_body` (the learned-body step comes from the pipeline) followed by `_ease_fit`. */
     void fit_body(std::array<Vec3, kJoints>& p, const std::array<Vec3, kJoints>& v,
-                  const std::array<double, kJoints>& hidden, double dt) {
+                  const std::array<double, kJoints>& hidden, double dt,
+                  const std::array<Vec3, kJoints>& var, const BodyFitFn* body_fit) {
         std::array<Vec3, kJoints> fitted = p;
         const TorsoFrameCpp& tf = torso_.frame();
         const Vec3 c = (fitted[lm::LEFT_SHOULDER] + fitted[lm::RIGHT_SHOULDER]) * 0.5;
@@ -828,6 +951,7 @@ private:
             limit_arm_joints(fitted[lm::RIGHT_SHOULDER], c, fitted[lm::RIGHT_ELBOW], fitted[lm::RIGHT_WRIST], hand, 3,
                              (std::max)(hidden[lm::RIGHT_ELBOW], hidden[lm::RIGHT_WRIST]), tf);
         }
+        if (body_fit && *body_fit) (*body_fit)(fitted, var, hidden);
         limit_knee_joint(fitted[lm::LEFT_HIP],  fitted[lm::LEFT_KNEE],  fitted[lm::LEFT_ANKLE],  tf.b);
         limit_knee_joint(fitted[lm::RIGHT_HIP], fitted[lm::RIGHT_KNEE], fitted[lm::RIGHT_ANKLE], tf.b);
 
@@ -1009,6 +1133,15 @@ private:
     bool has_2d_ = false;
     std::array<Vec3, kJoints> prev_2d_{};
     std::array<Vec3, kJoints> vel_2d_{};
+
+    ArmGuardsCpp arm_guards_{};
+    bool arm_guards_on_ = true;
+    std::array<Vec3, kJoints> filtered_{};
+    std::array<Vec3, kJoints> reacq_from_{};
+    std::array<Vec3, kJoints> reacq_offset_{};
+    bool   has_reacq_ = false;
+    double reacq_age_s_ = 0.0;
+    double last_prediction_s_ = 0.0;
 
     std::array<double, kJoints> hidden_{};
     TorsoFrameTrackerCpp torso_{};

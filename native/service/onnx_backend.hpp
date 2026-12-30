@@ -30,6 +30,7 @@
 #include "../include/lpscam_ipc.h"
 #include "../common/ipc_win32.hpp"
 #include "track_roi_state.hpp"
+#include "../skalitz_cpp/silhouette_mask.hpp"
 
 namespace lpscam {
 
@@ -43,6 +44,9 @@ public:
 
     uint32_t provider_id() const { return provider_id_; }
     bool is_ready() const { return ready_; }
+
+    /* Person probability of the last infer_roi / infer_yuy2 (80x60, row-major, full frame), null without one. */
+    const float* mask_probability() const { return mask_grid_valid_ ? mask_grid_.data() : nullptr; }
 
     /* The loaded ORT API and environment, borrowed by PoseDetectorOnnx (one DLL load, one OrtEnv). */
     const OrtApi* ort_api() const { return ort_; }
@@ -200,6 +204,7 @@ public:
         uint8_t* out_mask_320x240,
         float& out_inference_ms
     ) {
+        mask_grid_valid_ = false;
         if (!ready_ || !yuy2 || src_w < 16u || src_h < 16u) return false;
 
         // Compute square crop ROI in pixel space of source image
@@ -370,11 +375,16 @@ public:
                 out_slot.energy_raw = energy_sum;
                 out_slot.energy_norm = std::clamp(energy_sum * 1.8f, 0.0f, 1.0f);
 
-                // Project 256x256 segmentation mask back to full-frame 320x240
-                if (out_mask_320x240 && idx_mask_ >= 0 && outs[idx_mask_]) {
+                // Project the 256x256 segmentation back to the full frame: 80x60 probabilities + 320x240 binary mask
+                if (idx_mask_ >= 0 && outs[idx_mask_]) {
                     float* m_ptr = nullptr;
                     if (check_ok(ort_->GetTensorMutableData(outs[idx_mask_], reinterpret_cast<void**>(&m_ptr))) && m_ptr) {
-                        project_mask_to_320x240(m_ptr, src_w, src_h, roi_x0, roi_y0, roi_side, out_mask_320x240);
+                        if (mask_is_logits(m_ptr)) {   // the activation MediaPipe applies before resizing
+                            mask_sigmoid(m_ptr, 65536u);
+                        }
+                        skalitz::crop_probability_to_grid(m_ptr, 256, src_w, src_h, roi_x0, roi_y0,
+                                                          roi_side, mask_grid_.data(), out_mask_320x240);
+                        mask_grid_valid_ = true;
                     }
                 }
 
@@ -865,40 +875,31 @@ private:
         }
     }
 
-    void project_mask_to_320x240(
-        const float* mask256,
-        uint32_t src_w,
-        uint32_t src_h,
-        float roi_x0,
-        float roi_y0,
-        float roi_side,
-        uint8_t* dst_320x240
-    ) const {
-        // Auto-detect whether mask256 emits raw logits (threshold > 0.0) or sigmoid probabilities (threshold > 0.5)
-        bool is_logits = false;
-        for (size_t i = 0; i < 65536u; i += 31u) {
-            if (mask256[i] < -0.05f || mask256[i] > 1.05f) {
-                is_logits = true;
-                break;
+    /* In-place sigmoid by table (step 1/128, linear interpolation, error < 1e-6): 65536 calls to exp() cost ~8 ms. */
+    static void mask_sigmoid(float* v, size_t n) {
+        static constexpr int   kHalf = 12 * 128;
+        static const auto kTable = [] {
+            std::array<float, 2 * kHalf + 2> t{};
+            for (size_t i = 0; i < t.size(); ++i) {
+                t[i] = static_cast<float>(1.0 / (1.0 + std::exp(-(static_cast<double>(i) - kHalf) / 128.0)));
             }
+            return t;
+        }();
+        for (size_t i = 0; i < n; ++i) {
+            const float x = std::isfinite(v[i]) ? std::clamp(v[i], -12.0f, 12.0f) : -12.0f;
+            const float p = (x + 12.0f) * 128.0f;
+            const int   k = static_cast<int>(p);
+            const float a = kTable[static_cast<size_t>(k)], b = kTable[static_cast<size_t>(k) + 1u];
+            v[i] = a + (b - a) * (p - static_cast<float>(k));
         }
-        const float thresh = is_logits ? 0.0f : 0.5f;
+    }
 
-        const float inv_side = 256.0f / (std::max)(roi_side, 1.0f);
-        for (uint32_t my = 0; my < LPSCAM_MASK_HEIGHT; ++my) {
-            const float sy = (static_cast<float>(my) + 0.5f) * (static_cast<float>(src_h) / static_cast<float>(LPSCAM_MASK_HEIGHT));
-            const int cy = static_cast<int>((sy - roi_y0) * inv_side);
-            if (cy < 0 || cy >= 256) continue;
-            const float* mrow = mask256 + static_cast<size_t>(cy) * 256u;
-            uint8_t* drow = dst_320x240 + static_cast<size_t>(my) * LPSCAM_MASK_WIDTH;
-            for (uint32_t mx = 0; mx < LPSCAM_MASK_WIDTH; ++mx) {
-                const float sx = (static_cast<float>(mx) + 0.5f) * (static_cast<float>(src_w) / static_cast<float>(LPSCAM_MASK_WIDTH));
-                const int cx = static_cast<int>((sx - roi_x0) * inv_side);
-                if (cx >= 0 && cx < 256 && mrow[cx] > thresh) {
-                    drow[mx] = 1u;
-                }
-            }
+    /* The 256x256 mask holds raw logits (any value outside [0, 1]) or sigmoid probabilities, depending on the export. */
+    static bool mask_is_logits(const float* mask256) {
+        for (size_t i = 0; i < 65536u; i += 31u) {
+            if (mask256[i] < -0.05f || mask256[i] > 1.05f) return true;
         }
+        return false;
     }
 
     HMODULE       h_ort_       = nullptr;
@@ -921,6 +922,8 @@ private:
     int                       idx_world_     = -1;
 
     std::vector<float>        input_tensor_buf_;   // landmark input, reused by every infer_roi call (body thread)
+    std::array<float, skalitz::SilhouetteGrid::kN> mask_grid_{};   // person probability of the last infer_roi
+    bool                      mask_grid_valid_ = false;
     TrackRoiState             legacy_roi_{};       // infer_yuy2 (single-body) crop state
 };
 

@@ -108,16 +108,17 @@ public:
     /*
      * Applies the anatomical hand anchor across the 33 BlazePose metric world landmarks: the index tip is the
      * primary hand joint, pinky and thumb use their own nominal lengths (default limits, not the learned branch).
+     * `learned_hand_length` (raw world metres, -1 = not learned) is the wrist-to-index length of BodyModelCpp.
      * Runs before the IMM filter, like HandAnchorFilter in the Python pipeline.
      */
-    void apply_blazepose_33(std::array<Joint3D, lm::COUNT>& joints) const {
+    void apply_blazepose_33(std::array<Joint3D, lm::COUNT>& joints, double learned_hand_length = -1.0) const {
         struct ArmSpec { int el; int wr; int idx; int pinky; int thumb; };
         static constexpr ArmSpec kArms[2] = {
             { lm::LEFT_ELBOW,  lm::LEFT_WRIST,  lm::LEFT_INDEX,  lm::LEFT_PINKY,  lm::LEFT_THUMB  },
             { lm::RIGHT_ELBOW, lm::RIGHT_WRIST, lm::RIGHT_INDEX, lm::RIGHT_PINKY, lm::RIGHT_THUMB }
         };
         for (const auto& a : kArms) {
-            joints[a.idx]   = guard_hand_triplet(joints[a.el], joints[a.wr], joints[a.idx]);
+            joints[a.idx]   = guard_hand_triplet(joints[a.el], joints[a.wr], joints[a.idx], learned_hand_length);
             joints[a.pinky] = guard_hand_triplet(joints[a.el], joints[a.wr], joints[a.pinky], -1.0, kPinkyLengthM);
             joints[a.thumb] = guard_hand_triplet(joints[a.el], joints[a.wr], joints[a.thumb], -1.0, kThumbLengthM);
         }

@@ -145,7 +145,7 @@ def _kinect_from_lm33(pose33):
         out[k] = (x, y, z, pose33[j][3])
     out[0] = (*_mirror(hip_c), min(pose33[23][3], pose33[24][3]))
     out[20] = (*_mirror(sh_c), min(pose33[11][3], pose33[12][3]))
-    sm = tuple(0.5 * (hip_c[k] + sh_c[k]) for k in range(3))
+    sm = tuple(hip_c[k] + 0.52 * (sh_c[k] - hip_c[k]) for k in range(3))
     out[1] = (*_mirror(sm), out[0][3])
     out[2] = (*_mirror(tuple(0.7 * sh_c[k] + 0.3 * pose33[0][k] for k in range(3))), out[20][3])
     return out
@@ -220,7 +220,7 @@ def _build_parity_cli() -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     exe = out_dir / "skalitz_parity_cli.exe"
     src = SKALITZ_CPP_DIR / "parity_cli.cpp"
-    headers = list(SKALITZ_CPP_DIR.glob("*.hpp")) + [
+    headers = list(SKALITZ_CPP_DIR.glob("*.hpp")) + list(SKALITZ_CPP_DIR.glob("parity/*.hpp")) + [
         ROOT_DIR / "native" / "include" / "lpscam.h",
         ROOT_DIR / "native" / "service" / "pose_detector_math.hpp",
         ROOT_DIR / "native" / "service" / "multi_body_tracker.hpp",
@@ -253,6 +253,12 @@ def _build_parity_cli() -> Path:
     if proc.returncode != 0:
         raise RuntimeError(f"Failed to compile skalitz_parity_cli.exe:\n{proc.stderr}")
     return exe
+
+
+def parity_exe() -> Path:
+    """The CLI for the tests/test_port_*.py modules: LPSCAM_PORT_EXE, else built here when it is out of date."""
+    override = os.environ.get("LPSCAM_PORT_EXE", "").strip()
+    return Path(override) if override else _build_parity_cli()
 
 
 def _run_cli(exe: Path, flag: str) -> dict:
@@ -489,8 +495,8 @@ class TestSkalitzCppParity(unittest.TestCase):
         self.assertAlmostEqual(cpp["la_z"], 0.05, delta=0.01)
         # The bias filter moves the wrist smoothly (no per-frame stereo jumps into the IMM)
         self.assertLess(cpp["max_rw_step"], 0.05)
-        # F5: 0.2 s without stereo (monocular says 3.0 m / 0.40 / 0.30): the held stereo-minus-mono offset keeps
-        # the published root where stereo had it
+        # F5: 0.2 s without stereo (monocular says 3.0 m / 0.40 / 0.30): the last stereo depth is held and the
+        # lateral / height position comes from the 2D hips, so the published root stays where stereo had it
         self.assertEqual(cpp["dropout_source"], cpp["mono_const"])
         self.assertLess(cpp["max_depth_dev"], 0.03)
         self.assertLess(cpp["max_cx_dev"], 0.03)
@@ -836,7 +842,8 @@ class TestSkalitzCppParity(unittest.TestCase):
         self.assertTrue(all(v >= 0.9 for v in sh[220:235]), sh[218:240])
         self.assertEqual(tr[-1], 0)
         coast_end = tr.index(0, 220)
-        self.assertLess(sh[coast_end - 1], 0.5)
+        # Coasting lasts 450 ms (Python on the PS4 Camera): 0.25 s of hold, then 0.2 s of decay
+        self.assertLess(sh[coast_end - 1], 0.55)
 
     # ------------------------------------------------------------------------------------------------ F7: identity
 

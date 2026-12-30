@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -49,6 +50,11 @@ struct StereoJointObservation {
     double sigma_z_m = 0.04;
 };
 
+/*
+ * torso_depth_m / center_x_m / center_y_m as triangulate_* leaves them are per-axis medians over whichever of
+ * nose, shoulders and hips matched: the body point they describe changes with the set of matched joints. Use
+ * StereoMatcherCpp::recenter_torso() (or RootTrackerCpp, which needs only joints[]) for a fixed body point.
+ */
 struct StereoFrameResult {
     bool   has_stereo_depth = false;
     double torso_depth_m = 0.0;
@@ -161,6 +167,40 @@ public:
             left_yuy2, right_yuy2, /*yuy2_stride=*/2u,
             width, height, lm_norm_xyc, timestamp_s
         );
+    }
+
+    /*
+     * Rewrites torso_depth_m / center_x_m / center_y_m as the slot anchor (mean of 2 shoulders + 2 hips, the point
+     * kinect_body_mapping.hpp subtracts), whichever torso joints matched: each matched joint votes with its measured
+     * position minus its own offset from the anchor in the hip-centred world landmarks (x image-right, +Y up,
+     * +Z away). Per-axis median of the votes. Returns false and changes nothing without a usable joint.
+     */
+    static bool recenter_torso(StereoFrameResult& res, const std::array<Vec3, lm::COUNT>& world) {
+        static constexpr int kTorso[] = {
+            lm::NOSE, lm::LEFT_SHOULDER, lm::RIGHT_SHOULDER, lm::LEFT_HIP, lm::RIGHT_HIP
+        };
+        const Vec3 anchor = (world[lm::LEFT_SHOULDER] + world[lm::RIGHT_SHOULDER] +
+                             world[lm::LEFT_HIP] + world[lm::RIGHT_HIP]) * 0.25;
+        std::array<std::array<double, 5>, 3> votes{};
+        size_t n = 0;
+        for (int j : kTorso) {
+            const auto& o = res.joints[static_cast<size_t>(j)];
+            const Vec3 v = Vec3{ o.x_m, o.y_m, o.z_m } - (world[static_cast<size_t>(j)] - anchor);
+            if (!o.valid || !std::isfinite(v.norm_sq())) continue;
+            votes[0][n] = v.x;
+            votes[1][n] = v.y;
+            votes[2][n] = v.z;
+            ++n;
+        }
+        if (n == 0) return false;
+        auto median = [n](std::array<double, 5>& v) {
+            std::sort(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(n));
+            return (n % 2) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+        };
+        res.center_x_m = median(votes[0]);
+        res.center_y_m = median(votes[1]);
+        res.torso_depth_m = median(votes[2]);
+        return true;
     }
 
     /* Grayscale 1-byte-per-pixel entry point (ideal for synthetic & parity unit tests). */
@@ -378,7 +418,8 @@ private:
             lm::LEFT_ELBOW,    lm::RIGHT_ELBOW,
             lm::LEFT_WRIST,    lm::RIGHT_WRIST,
             lm::LEFT_HIP,      lm::RIGHT_HIP,
-            lm::LEFT_KNEE,     lm::RIGHT_KNEE
+            lm::LEFT_KNEE,     lm::RIGHT_KNEE,
+            lm::LEFT_ANKLE,    lm::RIGHT_ANKLE     // camera pitch (skeleton_calibration.hpp)
         };
 
         std::vector<float> tpl_zm;

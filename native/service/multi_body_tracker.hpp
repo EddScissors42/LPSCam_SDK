@@ -7,13 +7,20 @@
  *
  * Ported from the Python 1P-4P engine (LegacyPSCam_Sensor/skalitz):
  *   - second_player_probe.py   probe every 0.30 s, two hits in a row confirm a newcomer, |dx shoulders| >= 0.20
- *   - player_reid.py           _evaluate_plausibility (acquisition gate), 15 s re-entry memory + re-entry cost
+ *   - player_reid.py           _evaluate_plausibility on every pose (strict in an empty room and for newcomers, looser
+ *                              for tracked bodies), pose NMS, 15 s re-entry memory + re-entry cost, detection-to-dancer
+ *                              association and the post-crossover swap audit (skalitz_cpp/person_lock.hpp)
  *   - game_slots.py            _release_duplicate_slots (one person followed by two slots for 0.3 s)
  *   - crop_scheduler.py        fair-share crop credits (the crossover full-picture pass is not ported yet)
- *   - body_mask.py             accurate mask: keep components anchored to the body's own landmarks
+ *   - body_mask.py             fast mask: temporal probability EMA, split between overlapping dancers
+ *   - body_mask.py (accurate)  mask ownership: keep components anchored to the body's own landmarks
  *   - player_slot.py           compose_player_index_mask (paint far -> near, value slot + 1)
  * Game policy (motion admission, ghost rejection, OUT_STILL_S) stays out of the SDK: every plausible body is
  * published and the client decides.
+ *
+ * Per frame, for the tracked bodies: landmarks on every body's crop -> plausibility gate -> pose NMS -> association
+ * (detections may change track, or two tracks exchange what follows a body) -> silhouette -> that body's pipeline.
+ * A body whose crop gave nothing usable is coasted (450 ms, 650 ms while it overlaps another one).
  *
  * Rules:
  *   - Slots are stable: a body keeps its slot until it is lost (coasting expired) or released as a duplicate.
@@ -23,10 +30,12 @@
  *     taken (tracks < phase limit) every 0.30 s and on the frame after a loss, and while one of 2+ tracks is lost
  *     (to re-anchor it on a nearby detection).
  *   - 1P regression guard: while nobody is tracked the pre-tracker search runs every frame (full-frame landmark
- *     crop into slot 0, no gate, no confirmation, the slot-0 pipeline fed every frame), and a lone track that is
- *     lost is searched on the full frame again, as before. The detector only adds the 2nd and later bodies.
- *   - No detector model (or phase limit 1): exactly the single-body behaviour that predates this tracker
- *     (slot 0, full-frame search while nobody is tracked, no gate, no ownership, mask value 1).
+ *     crop into slot 0, no confirmation, the slot-0 pipeline fed every frame), and a lone track that is lost is
+ *     searched on the full frame again, as before. The detector only adds the 2nd and later bodies. The first body
+ *     passes Python's empty-room gate; near where a dancer was lost in the last 6 s the tracking gate is enough.
+ *   - A lone body never changes slot, whatever its appearance memory says.
+ *   - No detector model (or phase limit 1): the single-body behaviour that predates this tracker (slot 0, full-frame
+ *     search while nobody is tracked, no ownership, mask value 1) plus the same gate and silhouette.
  *   - With one body the published mask is not touched by the ownership step.
  *
  * SPDX-License-Identifier: MIT
@@ -39,6 +48,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -77,6 +87,11 @@ inline constexpr double kReseedMinRadius    = 0.15;   // lost track re-anchor: d
 inline constexpr double kReseedReach        = 1.5;    //   max(0.15, 1.5 * shoulder width)
 inline constexpr double kReseedGrowthPerS   = 0.50;   //   + 0.50 per second of coasting
 inline constexpr double kReseedMaxRadius    = 0.40;   //   (capped) of the last live hip centre
+inline constexpr double kFreshS             = 0.30;   // SOLO_2P_FRESH_S: a dancer seen this recently is "in view"
+inline constexpr double kWarmReacquireS     = 6.0;    // WARM_REACQUIRE_S
+inline constexpr double kWarmRadiusBase     = 0.20;
+inline constexpr double kWarmRadiusPerS     = 0.20;
+inline constexpr double kWarmRadiusMax      = 0.45;
 inline constexpr double kCreditCap          = 2.0;
 inline constexpr double kCreditCost         = 1.0;
 inline constexpr float  kOwnerMinVis        = 0.25f;  // body_mask.py anchor landmarks: min(vis, pres) >= 0.25
@@ -94,6 +109,7 @@ struct FrameView {
     uint32_t       width = 0;
     uint32_t       height = 0;
     double         timestamp_s = 0.0;
+    double       (*now_s)() = nullptr; // clock of timestamp_s: the frame age for the latency prediction (null = off)
     bool           synthetic = false; // synthetic video: no stereo, no identity gate (SkalitzPipelineCpp)
 };
 
@@ -106,6 +122,9 @@ public:
     /// One body's landmarks (see OnnxPoseBackend::infer_roi). False only on a backend failure.
     virtual bool infer_roi(const FrameView& f, TrackRoiState& roi, const float* seed_roi, LPSCamBodySlot& slot,
                            uint8_t* private_mask, float& ms) = 0;
+    /// Person probability of the last infer_roi (80x60 row-major, full frame: skalitz::SilhouetteGrid), or null when
+    /// the backend has none (the binary `private_mask` is then used as it is, without temporal smoothing or split).
+    virtual const float* mask_probability() const { return nullptr; }
 };
 
 // ============================================================================
@@ -214,6 +233,140 @@ inline Plausibility evaluate_plausibility(const LPSCamBodySlot& s, int w, int h,
     if (score < min_score) return r;
     r.ok = true;
     return r;
+}
+
+/*
+ * Joint confidence as Python reads it (_LandmarkReader.joint, extract_joints_2d): min(visibility, presence) in
+ * [0, 1]. Applied to a detection right before the filters; the plausibility gate and the identity features read the
+ * raw visibility, as Python does.
+ */
+inline void fold_presence(LPSCamBodySlot& s) {
+    for (auto& l : s.landmarks) {
+        const float c = (std::min)(l.visibility, l.presence);
+        l.visibility = (std::isfinite(l.visibility) && std::isfinite(l.presence)) ? std::clamp(c, 0.0f, 1.0f) : 0.0f;
+    }
+}
+
+/*
+ * _torso_segmentation_human_ratio + its acquisition rule: false when the network sees almost no person inside the
+ * torso box (curtains, bedsheets, a fan). `prob` = mw x mh person probabilities of the full frame. Mean probability
+ * and share >= 0.35 are returned when asked for.
+ */
+inline bool torso_segmentation_human(const LPSCamBodySlot& s, const float* prob, int mw, int mh,
+                                     double* out_mean = nullptr, double* out_cov = nullptr) {
+    const auto& a = s.landmarks[lm::LEFT_SHOULDER];
+    const auto& b = s.landmarks[lm::RIGHT_SHOULDER];
+    const auto& c = s.landmarks[lm::LEFT_HIP];
+    const auto& d = s.landmarks[lm::RIGHT_HIP];
+    const double sum = static_cast<double>(a.x) + a.y + b.x + b.y + c.x + c.y + d.x + d.y;
+    if (!prob || !std::isfinite(sum) || std::fabs(sum) > 1e4) return true;   // no evidence
+    const double scx = 0.5 * (static_cast<double>(a.x) + b.x), scy = 0.5 * (static_cast<double>(a.y) + b.y);
+    const double shw = (std::max)(0.05, std::hypot(static_cast<double>(b.x) - a.x, static_cast<double>(b.y) - a.y));
+    double hcx = scx, hcy = (std::min)(0.96, scy + shw * 1.15);
+    if ((std::max)(c.visibility, d.visibility) >= 0.30) {
+        hcx = 0.5 * (static_cast<double>(c.x) + d.x);
+        hcy = 0.5 * (static_cast<double>(c.y) + d.y);
+    }
+    const double cx = 0.5 * (scx + hcx);
+    const double y_top = (std::max)(0.0, (std::min)(scy, hcy));
+    double y_bot = (std::min)(1.0, (std::max)(scy, hcy));
+    if (y_bot - y_top < 0.04) y_bot = (std::min)(1.0, y_top + (std::max)(0.08, shw * 0.9));
+    const double half_w = (std::max)(0.03, shw * 0.38);
+    const auto px = [](double v) { return static_cast<int>(std::nearbyint(v)); };
+    const int x0 = (std::max)(0, (std::min)(mw - 1, px((cx - half_w) * mw)));
+    const int x1 = (std::max)(x0 + 1, (std::min)(mw, px((cx + half_w) * mw)));
+    const int y0 = (std::max)(0, (std::min)(mh - 1, px(y_top * mh)));
+    const int y1 = (std::max)(y0 + 1, (std::min)(mh, px(y_bot * mh)));
+    double total = 0.0;
+    int hits = 0;
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const float p = prob[static_cast<size_t>(y) * static_cast<size_t>(mw) + static_cast<size_t>(x)];
+            total += p;
+            hits += p >= 0.35f ? 1 : 0;
+        }
+    }
+    const double n = static_cast<double>(x1 - x0) * (y1 - y0);
+    const double mean = total / n, cov = hits / n;
+    if (out_mean) *out_mean = mean;
+    if (out_cov) *out_cov = cov;
+    return !(mean < 0.28 && cov < 0.25);
+}
+
+// ============================================================================
+// Pose NMS (player_reid.suppress_duplicate_poses): two crops that settled on one person give one detection
+// ============================================================================
+struct TorsoGeometry {
+    bool   ok = false;
+    double cx = 0.0, cy = 0.0, sh_cx = 0.0, sh_cy = 0.0, sh_w = 0.0;
+    std::array<double, 4> box{};
+
+    static constexpr int kCore[5] = { lm::NOSE, lm::LEFT_SHOULDER, lm::RIGHT_SHOULDER, lm::LEFT_HIP, lm::RIGHT_HIP };
+    static constexpr int kLimb[4] = { lm::LEFT_ELBOW, lm::RIGHT_ELBOW, lm::LEFT_WRIST, lm::RIGHT_WRIST };
+
+    static TorsoGeometry of(const LPSCamBodySlot& s) {
+        TorsoGeometry g;
+        const auto& a = s.landmarks[lm::LEFT_SHOULDER];
+        const auto& b = s.landmarks[lm::RIGHT_SHOULDER];
+        const auto& c = s.landmarks[lm::LEFT_HIP];
+        const auto& d = s.landmarks[lm::RIGHT_HIP];
+        g.sh_cx = 0.5 * (static_cast<double>(a.x) + b.x);
+        g.sh_cy = 0.5 * (static_cast<double>(a.y) + b.y);
+        g.sh_w = (std::max)(0.04, std::hypot(static_cast<double>(b.x) - a.x, static_cast<double>(b.y) - a.y));
+        double x0 = (std::min)(a.x, b.x), x1 = (std::max)(a.x, b.x), y0 = (std::min)(a.y, b.y), y1 = (std::max)(a.y, b.y);
+        double hcx = g.sh_cx, hcy = (std::min)(0.95, g.sh_cy + g.sh_w * 1.35);
+        if ((std::max)(c.visibility, d.visibility) >= 0.20) {
+            hcx = 0.5 * (static_cast<double>(c.x) + d.x);
+            hcy = 0.5 * (static_cast<double>(c.y) + d.y);
+            x0 = (std::min)({ x0, static_cast<double>(c.x), static_cast<double>(d.x) });
+            x1 = (std::max)({ x1, static_cast<double>(c.x), static_cast<double>(d.x) });
+            y0 = (std::min)({ y0, static_cast<double>(c.y), static_cast<double>(d.y) });
+            y1 = (std::max)({ y1, static_cast<double>(c.y), static_cast<double>(d.y) });
+        } else {
+            y0 = (std::min)(y0, hcy);
+            y1 = (std::max)(y1, hcy);
+        }
+        g.cx = 0.5 * (g.sh_cx + hcx);
+        g.cy = 0.5 * (g.sh_cy + hcy);
+        const double pad = (std::max)(0.02, g.sh_w * 0.15);
+        g.box = { (std::max)(0.0, x0 - pad), (std::max)(0.0, y0 - 0.02), (std::min)(1.0, x1 + pad), (std::min)(1.0, y1 + 0.02) };
+        g.ok = std::isfinite(g.cx) && std::isfinite(g.cy) && std::isfinite(g.sh_w);
+        return g;
+    }
+};
+
+/// True when `cur` is a second pose on the person of `ref`. `extra` = more poses than dancers seen just now.
+inline bool is_duplicate_pose(const LPSCamBodySlot& cur, const LPSCamBodySlot& ref, bool extra) {
+    const TorsoGeometry g = TorsoGeometry::of(cur), r = TorsoGeometry::of(ref);
+    if (!g.ok || !r.ok) return false;
+    std::array<double, 9> d{};
+    int n = 0;
+    const auto collect = [&](int j, float min_vis) {
+        const auto& p = cur.landmarks[j];
+        const auto& q = ref.landmarks[j];
+        if (!(p.visibility >= min_vis) || !(q.visibility >= min_vis)) return;
+        const double v = std::hypot(static_cast<double>(p.x) - q.x, static_cast<double>(p.y) - q.y);
+        if (std::isfinite(v)) d[static_cast<size_t>(n++)] = v;
+    };
+    const auto median = [&](double fallback) {
+        if (n == 0) return fallback;
+        std::array<double, 9> s = d;
+        std::sort(s.begin(), s.begin() + n);
+        const size_t h = static_cast<size_t>(n / 2);
+        return (n % 2) ? s[h] : 0.5 * (s[h - 1] + s[h]);
+    };
+    const double torso_dist = std::hypot(g.cx - r.cx, g.cy - r.cy);
+    const double sh_dist = std::hypot(g.sh_cx - r.sh_cx, g.sh_cy - r.sh_cy);
+    const double iou = skalitz::identity_bbox_iou(g.box, r.box);
+    for (int j : TorsoGeometry::kCore) collect(j, 0.15f);
+    const double core = median(torso_dist);
+    if (extra) {
+        const double w = (std::max)(0.06, 0.5 * (g.sh_w + r.sh_w));
+        return (torso_dist < (std::max)(0.042, 0.45 * w) && sh_dist < (std::max)(0.046, 0.50 * w)) ||
+               (iou > 0.55 && core < (std::max)(0.046, 0.48 * w));
+    }
+    for (int j : TorsoGeometry::kLimb) collect(j, 0.20f);
+    return torso_dist < 0.032 && sh_dist < 0.032 && iou > 0.72 && median(core) < 0.042;
 }
 
 struct ShoulderCentre {
@@ -600,6 +753,9 @@ struct TrackerStats {
     double   det_ms = 0.0;
     double   skalitz_ms = 0.0;   // SkalitzPipelineCpp::process (stereo + filters), wall time
     uint32_t body_frames = 0;    // sum over frames of the tracked bodies
+    uint32_t implausible = 0;    // poses rejected by the plausibility gate
+    uint32_t duplicate_poses = 0;  // second poses on one person (pose NMS)
+    uint32_t identity_swaps = 0;   // post-crossover audits that gave two dancers their slots back
     void clear() { *this = TrackerStats{}; }
 };
 
@@ -628,6 +784,18 @@ public:
         double                                       acquired_s = 0.0;
         double                                       last_seen_s = 0.0;
         skalitz::TorsoSignatureYuv                   sig{};
+        skalitz::SilhouetteMaskBuilderCpp            silhouette{};
+    };
+
+    /// One landmark-model result of this frame, not yet given to a track.
+    struct Candidate {
+        bool                                           valid = false;
+        bool                                           failed = false;     // backend failure
+        bool                                           has_prob = false;
+        LPSCamBodySlot                                 slot{};             // raw visibility and presence
+        TrackRoiState                                  roi{};
+        std::vector<uint8_t>                           mask;
+        std::array<float, skalitz::SilhouetteGrid::kN> prob{};
     };
 
     struct ReentryMemory {
@@ -649,6 +817,7 @@ public:
             apply_energy_shaping(t);
             t.mask.assign(LPSCAM_MASK_BYTES, 0u);
         }
+        for (auto& c : cand_) c.mask.assign(LPSCAM_MASK_BYTES, 0u);
         reset();
     }
 
@@ -665,9 +834,15 @@ public:
         for (auto& t : tracks_) apply_energy_shaping(t);
     }
 
+    /* Switches of the ported Python stages for every slot's pipeline; kept across reset(). */
+    void set_features(const skalitz::PipelineFeaturesCpp& on) {
+        for (auto& t : tracks_) t.pipeline->set_features(on);
+    }
+
     int phase_limit() const { return phase_limit_; }
     const Track& track(int s) const { return tracks_[static_cast<size_t>(s)]; }
     const ReentryMemory& memory(int s) const { return memory_[static_cast<size_t>(s)]; }
+    const skalitz::IdentityProfileCpp& identity_profile(int s) const { return profiles_[static_cast<size_t>(s)]; }
     const uint8_t* private_mask(int s) const { return tracks_[static_cast<size_t>(s)].mask.data(); }
     const TrackerStats& stats() const { return stats_; }
     void clear_stats() { stats_.clear(); }
@@ -677,6 +852,10 @@ public:
     void reset() {
         for (auto& t : tracks_) free_track(t);
         for (auto& m : memory_) m = ReentryMemory{};
+        for (auto& p : profiles_) p.reset();
+        for (auto& w : warm_) w = WarmAnchor{};
+        assoc_.reset();
+        last_frame_s_ = -1e9;
         pending_.clear();
         dup_.reset();
         sched_.reset();
@@ -749,12 +928,15 @@ private:
         t.acquired_s = 0.0;
         t.last_seen_s = 0.0;
         t.sig = skalitz::TorsoSignatureYuv{};
+        t.silhouette.reset();
         std::fill(t.mask.begin(), t.mask.end(), 0u);
     }
 
     /// Runs the track's Skalitz pipeline on `t.slot` (fresh backend output, or untracked to coast).
     void run_pipeline(Track& t, int s, const FrameView& f) {
+        if (t.slot.tracked) fold_presence(t.slot);
         if (has_v_off_) t.pipeline->set_stereo_vertical_offset_px(v_off_);
+        if (f.now_s) t.pipeline->set_pipeline_latency_ms((f.now_s() - f.timestamp_s) * 1000.0);
         const auto t0 = Clock::now();
         t.pipeline->process(f.left, f.right, f.width, f.height, f.timestamp_s, t.slot, t.mask.data(), f.synthetic,
                             static_cast<uint8_t>(s + 1));
@@ -773,17 +955,242 @@ private:
         }
     }
 
-    void note_live(Track& t, const FrameView& f) {
+    void note_live(Track& t, int s, const FrameView& f) {
         t.live = t.slot.tracked && !t.pipeline->person_lock().is_coasting();
         if (t.live) {
             t.last_live = t.slot;
             t.has_live = true;
             t.last_seen_s = f.timestamp_s;
             if (t.pipeline->person_lock().signature().valid) t.sig = t.pipeline->person_lock().signature();
+            double x, y;
+            if (body_anchor(t.slot, x, y)) warm_[static_cast<size_t>(s)] = WarmAnchor{ true, x, y, f.timestamp_s };
         }
     }
 
-    // ---- single-body fallback: the pre-tracker 1P service, bit for bit (except the monotonic body id) ----
+    // ---- one frame's detections: inference, gate, association ----
+
+    /// Runs the landmark model on one crop into `c` (own crop state, mask and probabilities; the track is untouched).
+    void infer_candidate(BodyInferenceBackend& be, const FrameView& f, const TrackRoiState& roi, const float* seed,
+                         Candidate& c, TrackerOutput& out) {
+        c.roi = roi;
+        std::memset(&c.slot, 0, sizeof(c.slot));
+        c.has_prob = false;
+        float ms = 0.0f;
+        const bool ok = be.infer_roi(f, c.roi, seed, c.slot, c.mask.data(), ms);
+        c.failed = !ok;
+        c.valid = ok && c.slot.tracked;
+        if (c.valid) {
+            if (const float* p = be.mask_probability()) {
+                std::copy(p, p + c.prob.size(), c.prob.begin());
+                c.has_prob = true;
+            }
+        }
+        ++out.roi_runs;
+        out.inference_ms += ms;
+        ++stats_.roi_runs;
+        stats_.roi_ms += ms;
+    }
+
+    static bool plausible(const Candidate& c, const FrameView& f, bool acquiring) {
+        if (!evaluate_plausibility(c.slot, static_cast<int>(f.width), static_cast<int>(f.height), acquiring).ok) return false;
+        return !acquiring || !c.has_prob ||
+               torso_segmentation_human(c.slot, c.prob.data(), skalitz::SilhouetteGrid::kW, skalitz::SilhouetteGrid::kH);
+    }
+
+    /*
+     * tracker._extract_valid_candidates + associator.match: drops a second pose on the same person, then gives every
+     * detection to the dancer it belongs to and, when the audit finds two dancers exchanged, swaps what follows them.
+     * det_of_slot[s] = index into cand_ or -1. A lone body keeps its own detection (it never changes slot).
+     */
+    void associate(const FrameView& f, uint32_t occupied, int n_tracks, std::array<int, kMaxBodies>& det_of_slot,
+                   std::array<bool, kMaxBodies>& crowded) {
+        det_of_slot.fill(-1);
+        const double now = f.timestamp_s;
+        const double dt = last_frame_s_ > -1e8 ? now - last_frame_s_ : 0.0;   // 0 = unknown
+        last_frame_s_ = now;
+
+        std::array<int, kMaxBodies> order{};   // valid candidates, best plausibility first
+        std::array<double, kMaxBodies> score{};
+        int n = 0, n_fresh = 0;
+        for (int s = 0; s < kMaxBodies; ++s) {
+            const Track& t = tracks_[static_cast<size_t>(s)];
+            if (t.occupied && t.has_live && now - t.last_seen_s < kFreshS) ++n_fresh;
+            if (!cand_[static_cast<size_t>(s)].valid) continue;
+            score[static_cast<size_t>(s)] = evaluate_plausibility(cand_[static_cast<size_t>(s)].slot, static_cast<int>(f.width),
+                                                                  static_cast<int>(f.height), false).score;
+            order[static_cast<size_t>(n++)] = s;
+        }
+        std::stable_sort(order.begin(), order.begin() + n, [&](int a, int b) {
+            return score[static_cast<size_t>(a)] > score[static_cast<size_t>(b)];
+        });
+        const bool extra = n > (std::max)(1, n_fresh);
+        int kept = 0;
+        for (int k = 0; k < n; ++k) {
+            const int c = order[static_cast<size_t>(k)];
+            bool dup = false;
+            for (int j = 0; j < kept && !dup; ++j) {
+                dup = is_duplicate_pose(cand_[static_cast<size_t>(c)].slot,
+                                        cand_[static_cast<size_t>(order[static_cast<size_t>(j)])].slot, extra);
+            }
+            if (dup) { cand_[static_cast<size_t>(c)].valid = false; ++stats_.duplicate_poses; continue; }
+            order[static_cast<size_t>(kept++)] = c;
+        }
+
+        std::array<skalitz::DetectionFeaturesCpp, kMaxBodies>& feats = feats_;
+        for (int k = 0; k < kept; ++k) {
+            const int c = order[static_cast<size_t>(k)];
+            feats[static_cast<size_t>(k)] = skalitz::DetectionFeaturesCpp::extract(cand_[static_cast<size_t>(c)].slot, f.right, f.width, f.height);
+            auto& p = profiles_[static_cast<size_t>(c)];
+            if (!p.enrolled) p.update(feats[static_cast<size_t>(k)], false, dt, now);   // was acquired without shoulders in view
+        }
+        const int pinned = n_tracks == 1 && kept == 1 ? order[0] : -1;
+        const auto m = assoc_.match(profiles_, feats.data(), kept, dt, now, occupied, pinned);
+        for (int k = 0; k < m.n_swaps; ++k) {
+            swap_followed_body(tracks_[static_cast<size_t>(m.swaps[static_cast<size_t>(k)].first)],
+                               tracks_[static_cast<size_t>(m.swaps[static_cast<size_t>(k)].second)]);
+        }
+        if (m.n_swaps > 0) ++stats_.identity_swaps;
+        uint32_t used = 0u;
+        for (int s = 0; s < kMaxBodies; ++s) {
+            if (m.det[static_cast<size_t>(s)] < 0) continue;
+            det_of_slot[static_cast<size_t>(s)] = order[static_cast<size_t>(m.det[static_cast<size_t>(s)])];
+            used |= 1u << det_of_slot[static_cast<size_t>(s)];
+        }
+        // No shoulders in view (no features): Python's matcher ignores the pose and coasts; a lone body, or one
+        // whose slot got nothing else, keeps following its own crop here.
+        for (int k = 0; k < kept; ++k) {
+            const int c = order[static_cast<size_t>(k)];
+            if (!feats[static_cast<size_t>(k)].ok && !((used >> c) & 1u) && det_of_slot[static_cast<size_t>(c)] < 0) det_of_slot[static_cast<size_t>(c)] = c;
+        }
+        for (int s = 0; s < kMaxBodies; ++s) crowded[static_cast<size_t>(s)] = kept > 0 ? assoc_.crowded(s) : assoc_.was_crowded();
+    }
+
+    bool identity_crowded(int a, int b) const {
+        const auto& p = profiles_[static_cast<size_t>(a)];
+        const auto& q = profiles_[static_cast<size_t>(b)];
+        return p.active && q.active && skalitz::MultiPlayerAssociatorCpp::boxes_crowded(p.cx, p.cy, p.bbox, q.cx, q.cy, q.bbox);
+    }
+
+    static double shoulder_mid_x(const LPSCamBodySlot& s) {
+        return 0.5 * (static_cast<double>(s.landmarks[lm::LEFT_SHOULDER].x) + s.landmarks[lm::RIGHT_SHOULDER].x);
+    }
+
+    /// Moves a detection (slot data, crop state, mask) into a track and builds its silhouette.
+    void take_candidate(Track& t, Candidate& c, int s, const std::array<double, kMaxBodies>& shoulders_x, bool crowded) {
+        t.slot = c.slot;
+        t.roi = c.roi;
+        std::swap(t.mask, c.mask);
+        if (!c.has_prob) return;   // no probabilities: the backend's binary mask stands
+        std::array<double, kMaxBodies> others{};
+        int n = 0;
+        for (int o = 0; o < kMaxBodies; ++o) {
+            if (o != s && std::isfinite(shoulders_x[static_cast<size_t>(o)])) others[static_cast<size_t>(n++)] = shoulders_x[static_cast<size_t>(o)];
+        }
+        t.silhouette.build(c.prob.data(), shoulder_mid_x(c.slot), others.data(), n, crowded, t.mask.data());
+    }
+
+    /*
+     * _swap_slot_kinematics: exchanges everything that follows a body (filters, crop, coasting, silhouette EMA, last
+     * detection) between two slots. The slot number, its body id and its identity anchor stay, so each dancer is
+     * back in the slot and under the id they had before the crossover.
+     */
+    static void swap_followed_body(Track& a, Track& b) {
+        std::swap(a.pipeline, b.pipeline);
+        a.pipeline->set_body_id(a.body_id);
+        b.pipeline->set_body_id(b.body_id);
+        std::swap(a.roi, b.roi);
+        std::swap(a.silhouette, b.silhouette);
+        std::swap(a.last_live, b.last_live);
+        std::swap(a.has_live, b.has_live);
+        std::swap(a.last_seen_s, b.last_seen_s);
+        std::swap(a.sig, b.sig);
+        a.last_live.body_id = a.body_id;
+        b.last_live.body_id = b.body_id;
+    }
+
+    static void set_coast_crowded(Track& t, bool on) {
+        t.pipeline->set_coast_crowded(on);
+    }
+
+    // ---- warm re-acquisition (tracker._warm_reacquire_anchors_mp) ----
+    struct WarmAnchor {
+        bool   valid = false;
+        double x = 0.0, y = 0.0, t = 0.0;
+    };
+
+    /// Midpoint of the shoulders, else of the hips, when both are visible (>= 0.30).
+    static bool body_anchor(const LPSCamBodySlot& s, double& x, double& y) {
+        static constexpr int kPairs[2][2] = { { lm::LEFT_SHOULDER, lm::RIGHT_SHOULDER }, { lm::LEFT_HIP, lm::RIGHT_HIP } };
+        for (const auto& p : kPairs) {
+            const auto& a = s.landmarks[p[0]];
+            const auto& b = s.landmarks[p[1]];
+            if (!((std::min)(a.visibility, b.visibility) >= 0.30f)) continue;
+            x = 0.5 * (static_cast<double>(a.x) + b.x);
+            y = 0.5 * (static_cast<double>(a.y) + b.y);
+            return std::isfinite(x) && std::isfinite(y);
+        }
+        return false;
+    }
+
+    bool near_warm_anchor(const LPSCamBodySlot& s, double now) const {
+        double x, y;
+        if (!body_anchor(s, x, y)) return false;
+        for (const auto& a : warm_) {
+            const double gap = now - a.t;
+            if (!a.valid || gap < 0.0 || gap > kWarmReacquireS) continue;
+            const double radius = (std::min)(kWarmRadiusMax, kWarmRadiusBase + kWarmRadiusPerS * gap);
+            if (std::hypot(x - a.x, (y - a.y) * 0.35) <= radius) return true;
+        }
+        return false;
+    }
+
+    /*
+     * Empty room: the strict acquisition gate, or the tracking gate for a pose near where a dancer was lost in the
+     * last 6 s (tracker._extract_valid_candidates). A rejected pose is "nobody" and the full-frame search goes on.
+     */
+    void gate_first_body(Candidate& c, const FrameView& f) {
+        if (!c.valid || plausible(c, f, !near_warm_anchor(c.slot, f.timestamp_s))) return;
+        c.valid = false;
+        ++stats_.implausible;
+    }
+
+    /// Hands `c` to slot 0's track (or an untracked slot to coast / stay empty) before its pipeline runs.
+    void take_or_miss(Track& t, Candidate& c) {
+        std::array<double, kMaxBodies> none;
+        none.fill(std::numeric_limits<double>::quiet_NaN());
+        if (c.valid) {
+            take_candidate(t, c, 0, none, false);
+            return;
+        }
+        t.roi = c.roi;
+        t.roi.prev_tracked = false;
+        std::memset(&t.slot, 0, sizeof(t.slot));
+        std::fill(t.mask.begin(), t.mask.end(), 0u);
+    }
+
+    /*
+     * Identity memory of a slot that has just been given to a body. The memory is kept when it still recognises
+     * them (re-entry cost below the neutral cost of an unknown slot), otherwise a new one starts. Python would keep
+     * the previous dancer's anchor here even after its 15 s memory ran out.
+     */
+    void enroll(int s, const LPSCamBodySlot& raw, const FrameView& f) {
+        auto& p = profiles_[static_cast<size_t>(s)];
+        const auto feat = skalitz::DetectionFeaturesCpp::extract(raw, f.right, f.width, f.height);
+        const double now = f.timestamp_s;
+        if (!feat.ok || !p.has_valid_memory(now) ||
+            skalitz::MultiPlayerAssociatorCpp::pair_cost(p, feat, false, 0.0, now) >= kReentryNeutralCost) {
+            p.reset();
+        }
+        bool crowded = false;
+        for (int o = 0; o < kMaxBodies; ++o) {
+            const auto& q = profiles_[static_cast<size_t>(o)];
+            crowded = crowded || (feat.ok && o != s && tracks_[static_cast<size_t>(o)].occupied && q.active &&
+                                  skalitz::MultiPlayerAssociatorCpp::boxes_crowded(feat.cx, feat.cy, feat.bbox, q.cx, q.cy, q.bbox));
+        }
+        p.update(feat, crowded, 0.0, now);
+    }
+
+    // ---- single-body fallback: the pre-tracker 1P service (+ monotonic body id, plausibility gate, silhouette) ----
     bool process_fallback(BodyInferenceBackend& be, const FrameView& f, TrackerOutput& out) {
         if (!fallback_init_) {
             // Entering the fallback (or first frame): slot 0 is the one permanent body slot.
@@ -791,16 +1198,23 @@ private:
             fallback_init_ = true;
         }
         Track& t = tracks_[0];
-        LPSCamBodySlot slot{};
-        float ms = 0.0f;
-        if (!be.infer_roi(f, t.roi, nullptr, slot, t.mask.data(), ms)) return false;
-        ++stats_.roi_runs;
-        stats_.roi_ms += ms;
-        out.inference_ms = ms;
-        out.roi_runs = 1;
+        Candidate& c = cand_[0];
+        infer_candidate(be, f, t.roi, nullptr, c, out);
+        if (c.failed) {
+            t.roi = c.roi;
+            return false;
+        }
         const bool was_occupied = t.occupied;
-        t.slot = slot;
+        if (!was_occupied) {
+            gate_first_body(c, f);
+        } else if (c.valid && !plausible(c, f, false)) {
+            c.valid = false;
+            ++stats_.implausible;
+        }
+        take_or_miss(t, c);
+        set_coast_crowded(t, false);
         run_pipeline(t, 0, f);
+        if (!t.slot.tracked) t.silhouette.reset();
         t.occupied = t.slot.tracked != 0u;
         if (t.occupied && !was_occupied) {
             // A (re)acquisition: new Kinect-style tracking id (the body was 1 forever before the tracker).
@@ -809,7 +1223,7 @@ private:
             t.slot.body_id = t.body_id;
             t.acquired_s = f.timestamp_s;
         }
-        note_live(t, f);
+        note_live(t, 0, f);
         return true;
     }
 
@@ -885,40 +1299,61 @@ private:
         const uint32_t run = sched_.select(occupied, n_tracks);
         for (int s = 0; s < kMaxBodies; ++s) {
             Track& t = tracks_[static_cast<size_t>(s)];
-            if (!t.occupied) continue;
-            LPSCamBodySlot slot{};
-            if ((run >> s) & 1u) {
-                float seed[3];
-                const float* seed_ptr = nullptr;
-                if (reseed[static_cast<size_t>(s)] >= 0) {
-                    const auto& d = dets[static_cast<size_t>(reseed[static_cast<size_t>(s)])];
-                    seed[0] = d.roi_cx; seed[1] = d.roi_cy; seed[2] = d.roi_side;
-                    seed_ptr = seed;
-                } else if (!t.roi.prev_tracked && t.has_live && n_tracks >= 2) {
-                    // Lost among 2+: keep looking where the body was (the whole frame would find the partner).
-                    // A lone lost track gets the full-frame search (nullptr seed), as the single-body service did.
-                    const RoiSquare r = roi_from_bbox(t.last_live.bbox, static_cast<float>(f.width), static_cast<float>(f.height));
-                    seed[0] = r.cx; seed[1] = r.cy; seed[2] = r.side;
-                    seed_ptr = seed;
-                }
-                float ms = 0.0f;
-                if (!be.infer_roi(f, t.roi, seed_ptr, slot, t.mask.data(), ms)) {
-                    std::memset(&slot, 0, sizeof(slot));
-                    t.roi.prev_tracked = false;
-                }
-                ++out.roi_runs;
-                out.inference_ms += ms;
-                ++stats_.roi_runs;
-                stats_.roi_ms += ms;
+            Candidate& c = cand_[static_cast<size_t>(s)];
+            c.valid = false;
+            if (!t.occupied || !((run >> s) & 1u)) continue;
+            float seed[3];
+            const float* seed_ptr = nullptr;
+            if (reseed[static_cast<size_t>(s)] >= 0) {
+                const auto& d = dets[static_cast<size_t>(reseed[static_cast<size_t>(s)])];
+                seed[0] = d.roi_cx; seed[1] = d.roi_cy; seed[2] = d.roi_side;
+                seed_ptr = seed;
+            } else if (!t.roi.prev_tracked && t.has_live && n_tracks >= 2) {
+                // Lost among 2+: keep looking where the body was (the whole frame would find the partner).
+                // A lone lost track gets the full-frame search (nullptr seed), as the single-body service did.
+                const RoiSquare r = roi_from_bbox(t.last_live.bbox, static_cast<float>(f.width), static_cast<float>(f.height));
+                seed[0] = r.cx; seed[1] = r.cy; seed[2] = r.side;
+                seed_ptr = seed;
             }
-            // Held (not scheduled) tracks get an untracked slot: the pipeline coasts them.
-            t.slot = slot;
+            infer_candidate(be, f, t.roi, seed_ptr, c, out);
+            // Python's per-frame gate on every pose, tracked dancers included: a collapsed pose is "nobody"
+            // and the dancer is coasted over it.
+            if (c.valid && !plausible(c, f, /*acquiring=*/false)) {
+                c.valid = false;
+                ++stats_.implausible;
+            }
+        }
+
+        // 3a. Which detection belongs to which dancer; the pipelines then run on their own dancer
+        std::array<int, kMaxBodies> det_of_slot;
+        std::array<bool, kMaxBodies> crowded{};
+        associate(f, occupied, n_tracks, det_of_slot, crowded);
+        std::array<double, kMaxBodies> shoulders_x;
+        for (int s = 0; s < kMaxBodies; ++s) {
+            const Track& t = tracks_[static_cast<size_t>(s)];
+            const int d = det_of_slot[static_cast<size_t>(s)];
+            shoulders_x[static_cast<size_t>(s)] = d >= 0 ? shoulder_mid_x(cand_[static_cast<size_t>(d)].slot)
+                : (t.occupied && t.has_live ? shoulder_mid_x(t.last_live) : std::numeric_limits<double>::quiet_NaN());
+        }
+        for (int s = 0; s < kMaxBodies; ++s) {
+            Track& t = tracks_[static_cast<size_t>(s)];
+            if (!t.occupied) continue;
+            const int d = det_of_slot[static_cast<size_t>(s)];
+            if (d >= 0) {
+                take_candidate(t, cand_[static_cast<size_t>(d)], s, shoulders_x, crowded[static_cast<size_t>(s)]);
+            } else {
+                // Missed, rejected or not scheduled: an untracked slot makes the pipeline coast the body
+                std::memset(&t.slot, 0, sizeof(t.slot));
+                std::fill(t.mask.begin(), t.mask.end(), 0u);
+                if ((run >> s) & 1u) t.roi.prev_tracked = false;
+            }
+            set_coast_crowded(t, crowded[static_cast<size_t>(s)]);
             run_pipeline(t, s, f);
             if (!t.slot.tracked) {
                 lose_track(s);
                 continue;
             }
-            note_live(t, f);
+            note_live(t, s, f);
         }
 
         // 3b. Nobody tracked at the start of the frame: the pre-tracker full-frame search into slot 0
@@ -971,26 +1406,22 @@ private:
     }
 
     /*
-     * Nobody is tracked: the single-body service's step, unchanged, on slot 0 (full-frame landmark crop, the
-     * slot-0 pipeline fed every frame, no gate, no detector confirmation). A tracked result takes slot 0 with a
-     * new body id. A backend failure is "nobody this frame" (the multi path always publishes).
+     * Nobody is tracked: the single-body service's step on slot 0 (full-frame landmark crop, the slot-0 pipeline
+     * fed every frame, no detector confirmation) behind Python's empty-room gate. A tracked result takes slot 0 with
+     * a new body id. A backend failure is "nobody this frame" (the multi path always publishes).
      */
     void acquire_full_frame(BodyInferenceBackend& be, const FrameView& f, TrackerOutput& out) {
         Track& t = tracks_[0];
-        LPSCamBodySlot slot{};
-        float ms = 0.0f;
-        if (!be.infer_roi(f, t.roi, nullptr, slot, t.mask.data(), ms)) {
-            std::memset(&slot, 0, sizeof(slot));
-            t.roi.prev_tracked = false;
-        }
-        ++out.roi_runs;
-        out.inference_ms += ms;
-        ++stats_.roi_runs;
-        stats_.roi_ms += ms;
-        t.slot = slot;
+        Candidate& c = cand_[0];
+        infer_candidate(be, f, t.roi, nullptr, c, out);
+        gate_first_body(c, f);
+        const LPSCamBodySlot raw = c.slot;
+        take_or_miss(t, c);
+        set_coast_crowded(t, false);
         run_pipeline(t, 0, f);
         if (!t.slot.tracked) {
             std::memset(&t.slot, 0, sizeof(t.slot));
+            t.silhouette.reset();
             return;
         }
         t.occupied = true;
@@ -1001,7 +1432,8 @@ private:
         memory_[0] = ReentryMemory{};
         dup_.forget_slot(0);
         sched_.on_acquire(0);
-        note_live(t, f);
+        enroll(0, raw, f);
+        note_live(t, 0, f);
     }
 
     /// Body-sized box of a detection: square on the hip centre with the full-body radius |kp1 - kp0|.
@@ -1061,51 +1493,52 @@ private:
             if (occupied_count() >= phase_limit_) { keep.push_back(p); continue; }
             if (suppressed_by_tracks(p.det, f, false)) continue;   // an earlier acquisition this frame took it
 
-            TrackRoiState roi{};
-            LPSCamBodySlot slot{};
-            float ms = 0.0f;
             const float seed[3] = { p.det.roi_cx, p.det.roi_cy, p.det.roi_side };
-            uint8_t* scratch = scratch_mask();
-            const bool ok = be.infer_roi(f, roi, seed, slot, scratch, ms);
-            ++out.roi_runs;
-            out.inference_ms += ms;
-            ++stats_.roi_runs;
-            stats_.roi_ms += ms;
-            if (!ok || !slot.tracked) continue;
-            if (!candidate_acceptable(slot, f)) continue;
+            Candidate& c = cand_[0];   // this frame's track results were already handed out
+            infer_candidate(be, f, TrackRoiState{}, seed, c, out);
+            if (!c.valid || !candidate_acceptable(c, f)) continue;
 
+            const LPSCamBodySlot slot = c.slot;
             const int s = choose_slot(slot, f);
             if (s < 0) { keep.push_back(p); continue; }
             Track& t = tracks_[static_cast<size_t>(s)];
             free_track(t);
             t.occupied = true;
             t.body_id = ++id_counter_;
-            t.roi = roi;
             t.acquired_s = f.timestamp_s;
-            std::memcpy(t.mask.data(), scratch, LPSCAM_MASK_BYTES);
             t.pipeline->reset();
             t.pipeline->set_body_id(t.body_id);
             memory_[static_cast<size_t>(s)] = ReentryMemory{};
             dup_.forget_slot(s);
             sched_.on_acquire(s);
-            t.slot = slot;
+            enroll(s, slot, f);
+            std::array<double, kMaxBodies> shoulders_x;
+            bool crowded = false;
+            for (int o = 0; o < kMaxBodies; ++o) {
+                const Track& q = tracks_[static_cast<size_t>(o)];
+                const bool other = o != s && q.occupied && q.has_live;
+                shoulders_x[static_cast<size_t>(o)] = other ? shoulder_mid_x(q.last_live) : std::numeric_limits<double>::quiet_NaN();
+                crowded = crowded || (other && identity_crowded(s, o));
+            }
+            take_candidate(t, c, s, shoulders_x, crowded);
+            set_coast_crowded(t, crowded);
             run_pipeline(t, s, f);
             if (!t.slot.tracked) {
                 free_track(t);
+                profiles_[static_cast<size_t>(s)].mark_missing();
                 sched_.on_release(s);
                 continue;
             }
-            note_live(t, f);
+            note_live(t, s, f);
         }
         pending_ = std::move(keep);
     }
 
-    /// Plausibility gate (strict when another body is already tracked) + not a second pose on a tracked body.
-    bool candidate_acceptable(const LPSCamBodySlot& slot, const FrameView& f) const {
+    /// Strict plausibility gate (tracking gate for a lone dancer back near where they were lost) + not a second pose on a tracked body.
+    bool candidate_acceptable(const Candidate& cand, const FrameView& f) const {
+        const LPSCamBodySlot& slot = cand.slot;
         const bool others = occupied_count() > 0;
-        // The first body uses the tracking gate: the pre-tracker 1P service accepted any pose (regression guard);
-        // a newcomer next to a tracked dancer must pass the strict empty-slot gate of player_reid.py.
-        if (!evaluate_plausibility(slot, static_cast<int>(f.width), static_cast<int>(f.height), others).ok) return false;
+        if (!plausible(cand, f, others || !near_warm_anchor(slot, f.timestamp_s))) return false;
         const ShoulderCentre c = shoulder_centre(slot);
         for (const auto& t : tracks_) {
             if (!t.occupied || !t.slot.tracked) continue;
@@ -1138,11 +1571,6 @@ private:
         return best >= 0 ? best : lowest;
     }
 
-    uint8_t* scratch_mask() {
-        if (scratch_.size() != LPSCAM_MASK_BYTES) scratch_.assign(LPSCAM_MASK_BYTES, 0u);
-        return scratch_.data();
-    }
-
     void lose_track(int s) {
         release_track(s, /*remember=*/true);
         loss_flag_ = true;
@@ -1159,6 +1587,7 @@ private:
         } else if (!remember) {
             memory_[static_cast<size_t>(s)] = ReentryMemory{};
         }
+        if (remember) profiles_[static_cast<size_t>(s)].mark_missing(); else profiles_[static_cast<size_t>(s)].reset();
         free_track(t);
         // A lost body keeps its pipeline state (the identity lock, as the single-body service did when nobody was
         // tracked): slot 0 continues it in the full-frame search, a detector acquisition resets it. A duplicate
@@ -1174,12 +1603,17 @@ private:
     DuplicateReleaser                     dup_;
     FairShareScheduler                    sched_;
     MaskOwnership                         owner_;
-    std::vector<uint8_t>                  scratch_;
+    std::array<Candidate, kMaxBodies>     cand_;
+    std::array<skalitz::DetectionFeaturesCpp, kMaxBodies> feats_{};
+    std::array<skalitz::IdentityProfileCpp, kMaxBodies>   profiles_{};
+    skalitz::MultiPlayerAssociatorCpp     assoc_;
+    std::array<WarmAnchor, kMaxBodies>    warm_{};
     TrackerStats                          stats_{};
 
     int      phase_limit_ = kPhaseLimit;
     uint32_t id_counter_ = 0u;
     double   last_det_s_ = -1e9;
+    double   last_frame_s_ = -1e9;
     bool     loss_flag_ = false;
     bool     has_v_off_ = false;
     double   v_off_ = 0.0;

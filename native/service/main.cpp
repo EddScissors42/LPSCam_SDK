@@ -636,6 +636,7 @@ public:
                    uint8_t* mask, float& ms) override {
         return lm_.infer_roi(f.right, f.width, f.height, roi, seed, slot, mask, ms);
     }
+    const float* mask_probability() const override { return lm_.mask_probability(); }
 
 private:
     OnnxPoseBackend&  lm_;
@@ -859,6 +860,54 @@ static void apply_energy_shaping(skalitz::SkalitzPipelineCpp& pipeline, const En
     pipeline.set_energy_shaping(p.scale, p.z_scale, p.deadzone_deg * kDegToRad, p.fast_keep);
 }
 
+// Switches of the stages ported from the Python engine (skalitz_pipeline.hpp). LPSCAM_SKALITZ_OFF / LPSCAM_SKALITZ_ON
+// take a comma-separated list of the names below, to compare one stage on and off without a rebuild.
+static skalitz::PipelineFeaturesCpp load_skalitz_features() {
+    skalitz::PipelineFeaturesCpp on;
+    const std::pair<const wchar_t*, bool*> names[] = {
+        { L"arm_guards", &on.arm_guards },     { L"cross_trajectory", &on.cross_trajectory },
+        { L"body_model", &on.body_model },     { L"height_scale", &on.height_scale },
+        { L"depth_gain", &on.depth_gain },     { L"pitch_leveling", &on.pitch_leveling },
+        { L"latency_lead", &on.latency_lead }, { L"wrist_flow", &on.wrist_flow },
+        { L"stereo_rescue", &on.stereo_rescue },
+    };
+    auto apply = [&](const wchar_t* var, bool value) {
+        wchar_t buf[256] = {};
+        const DWORD n = GetEnvironmentVariableW(var, buf, 256);
+        if (n == 0) return;
+        if (n >= 256) {
+            service_log("[LPSCamBody] skalitz stages: ignoring %ls (value too long)", var);
+            return;
+        }
+        std::wstring list(buf, n);
+        for (size_t at = 0; at <= list.size();) {
+            const size_t end = (std::min)(list.find(L',', at), list.size());
+            std::wstring item = list.substr(at, end - at);
+            at = end + 1;
+            item.erase(0, (std::min)(item.find_first_not_of(L" \t"), item.size()));
+            item.erase(item.find_last_not_of(L" \t") + 1);
+            if (item.empty()) continue;
+            bool known = false;
+            for (const auto& [name, flag] : names) {
+                if (item == name) { *flag = value; known = true; }
+            }
+            if (!known) service_log("[LPSCamBody] skalitz stages: unknown name '%ls' in %ls", item.c_str(), var);
+        }
+    };
+    apply(L"LPSCAM_SKALITZ_OFF", false);
+    apply(L"LPSCAM_SKALITZ_ON", true);
+    std::string text;
+    for (const auto& [name, flag] : names) {
+        text += text.empty() ? "" : " ";
+        for (const wchar_t* c = name; *c; ++c) text += static_cast<char>(*c);
+        text += *flag ? "=1" : "=0";
+    }
+    service_log("[LPSCamBody] skalitz stages: %s", text.c_str());
+    return on;
+}
+
+static double monotonic_s() { return static_cast<double>(monotonic_us()) * 1e-6; }
+
 static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping) {
     std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
     SyntheticBodyBackend be(g_synthetic_bodies);
@@ -868,6 +917,7 @@ static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping) {
                                                    : static_cast<int>(be.count());
     auto tracker = std::make_unique<mbt::MultiBodyTracker>(limit);
     apply_energy_shaping(*tracker, shaping);
+    tracker->set_features(load_skalitz_features());
     service_log("[LPSCamBody] Synthetic multi-body tracking: %u bodies (phase limit %d).", be.count(),
                 tracker->phase_limit());
     g_body_init_state.store(1);
@@ -968,6 +1018,7 @@ static void run_body_tracking_loop() {
     OnnxBodyBackend be(backend, detector);
     auto tracker = std::make_unique<mbt::MultiBodyTracker>();
     apply_energy_shaping(*tracker, shaping);
+    tracker->set_features(load_skalitz_features());
     service_log("[LPSCamBody] Body tracking: %s (phase limit %d of %u).",
                 detector.available() ? "multi-body" : "single-body (no person detector)",
                 detector.available() ? tracker->phase_limit() : 1, static_cast<unsigned>(LPSCAM_MAX_BODIES));
@@ -991,6 +1042,7 @@ static void run_body_tracking_loop() {
         fv.width = w;
         fv.height = h;
         fv.timestamp_s = static_cast<double>(ts_us ? ts_us : monotonic_us()) * 1e-6;
+        fv.now_s = monotonic_s;
         fv.synthetic = g_synthetic_mode;
         mbt::TrackerOutput out;
         if (tracker->process(be, fv, out, mask_buf.data())) {

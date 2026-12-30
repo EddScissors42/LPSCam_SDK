@@ -568,6 +568,7 @@ static int noise() {
     Reader r{ read_numbers() };
     const int n = r.next_int();
     UnifiedSkeletonEstimatorCpp est(0.75);
+    est.set_arm_guards_enabled(false);   // the statistic alone, on the measurement as given
     std::printf("{\"frames\":[");
     for (int t = 0; t < n; ++t) {
         const double dt = r.next();
@@ -1184,6 +1185,14 @@ static int run_pipeline_stereo_arm() {
     const auto lm_xyc = landmarks(0.0, 0.0);
 
     SkalitzPipelineCpp pipe;
+    {
+        // Only the stereo limb fusion and the root are under test: everything that rescales, levels, completes or
+        // rescues joints has its own tests.
+        PipelineFeaturesCpp only;
+        only.arm_guards = only.body_model = only.height_scale = only.depth_gain = only.pitch_leveling = false;
+        only.wrist_flow = only.stereo_rescue = false;
+        pipe.set_features(only);
+    }
     std::vector<uint8_t> mask(LPSCAM_MASK_BYTES, 0u);
     auto make_slot = [&](LPSCamBodySlot& slot) {
         slot = LPSCamBodySlot{};
@@ -1594,6 +1603,15 @@ static int run_ssd_anchors() {
     return 0;
 }
 
+#include "parity/arm_guards_feed.hpp"
+#include "parity/body_model_feed.hpp"
+#include "parity/calibration_feed.hpp"
+#include "parity/root_tracker_feed.hpp"
+#include "parity/wrist_flow_feed.hpp"
+#include "parity/persistence_feed.hpp"
+#include "parity/pipeline_feed.hpp"
+#include "parity/pipeline_checks.hpp"
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
@@ -1603,7 +1621,8 @@ int main(int argc, char** argv) {
             "--feed-limb-fusion|--feed-energy|--feed-limb-scaler|--feed-limb-scaler-fk|--feed-adaptive-scale|"
             "--feed-noise|--feed-arm-limit|"
             "--feed-torso-frame|--feed-identity|--test-ssd-anchors|--feed-detector-decode|"
-            "--feed-plausibility|--feed-dup-release|--feed-mask-compose|--feed-assign|--feed-fallback|--feed-solo-detector|--feed-tracker-raw-confidence\n");
+            "--feed-plausibility|--feed-dup-release|--feed-mask-compose|--feed-assign|--feed-fallback|--feed-solo-detector|--feed-tracker-raw-confidence|"
+            "--feed-arm_guards|--feed-body_model|--feed-calibration|--feed-root_tracker|--feed-wrist_flow|--feed-persistence|--feed-pipeline|--test-pipeline-live\n");
         return 1;
     }
     std::string mode(argv[1]);
@@ -1641,5 +1660,13 @@ int main(int argc, char** argv) {
     if (mode == "--feed-fallback")     return feed::fallback_regression(false);
     if (mode == "--feed-solo-detector") return feed::fallback_regression(true);
     if (mode == "--feed-tracker-raw-confidence") return feed::tracker_raw_confidence();
+    if (mode == "--feed-arm_guards") return feed_arm_guards();
+    if (mode == "--feed-body_model") return feed_body_model();
+    if (mode == "--feed-calibration") return feed_calibration();
+    if (mode == "--feed-root_tracker") return feed_root_tracker();
+    if (mode == "--feed-wrist_flow") return feed_wrist_flow();
+    if (mode == "--feed-persistence") return feed_persistence();
+    if (mode == "--feed-pipeline") return feed_pipeline();
+    if (mode == "--test-pipeline-live") return pipeline_checks::run();
     return 2;
 }

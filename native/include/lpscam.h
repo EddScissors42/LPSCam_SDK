@@ -140,7 +140,7 @@ typedef struct LPSCamLandmark {
 } LPSCamLandmark;     /* 20 bytes */
 
 typedef struct LPSCamWorldPoint {
-    float x; /* Metric world X (meters, hip-centered) */
+    float x; /* World X (meters, hip-centered, size normalized to a 1.75 m dancer) */
     float y; /* Metric world Y (meters, +Y up)        */
     float z; /* Metric world Z (meters, +Z away)      */
 } LPSCamWorldPoint; /* 12 bytes */
@@ -250,8 +250,14 @@ typedef struct LPSCamMaskMeta {
  * Floor: floor_clip_plane (x, y, z, w) means x*X + y*Y + z*Z + w = 0. The service does not measure the floor, so
  * every frame reports a default level floor LPSCAM_KINECT_ASSUMED_FLOOR_DISTANCE_M below the camera,
  * (0, 1, 0, 1.05), with LPSCAM_KINECT_FRAME_FLAG_FLOOR_ASSUMED set and LPSCAM_KINECT_FRAME_FLAG_FLOOR_VALID
- * clear. Camera tilt and height are not measured either: the joints are not levelled and the feet do not
- * necessarily lie on this plane.
+ * clear. The camera height is not measured either, so the feet do not necessarily lie on this plane. The pose
+ * itself is levelled (an estimated camera tilt is removed from the joints around the body centre); the body centre
+ * is not.
+ *
+ * Size: the skeleton is normalized to a dancer about 1.75 m tall, so bone lengths are not a body measurement. The
+ * body centre (center_x_m / center_y_m / depth_m) is in real metres. The pose is predicted up to 60 ms ahead to
+ * make up for the latency. Hips and legs the camera does not see are completed from the learned body and read
+ * Inferred.
  */
 #define LPSCAM_KINECT_JOINT_COUNT        25u
 #define LPSCAM_KINECT_BODY_COUNT         6u     /* Kinect BODY_COUNT; only slots < LPSCAM_MAX_BODIES are filled */
