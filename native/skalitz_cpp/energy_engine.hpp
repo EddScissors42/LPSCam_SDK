@@ -357,7 +357,8 @@ private:
 };
 
 /*
- * Speed-adaptive One-Euro RootSwayFilter (exact match to skalitz.kinematics.energy_scale.RootSwayFilter).
+ * Speed-adaptive One-Euro RootSwayFilter (exact match to skalitz.kinematics.energy_scale.RootSwayFilter), with a
+ * second, slower stage on the distance to the camera: slow depth sway made about half of the energy of light moves.
  */
 class RootSwayFilterCpp {
 public:
@@ -365,10 +366,14 @@ public:
     static constexpr double kBetaHzPerMps  = 2.0;
     static constexpr double kSpeedCutoffHz = 1.0;
     static constexpr double kMaxGapS       = 0.25;
+    static constexpr double kZMinCutoffHz  = 0.20;
+    static constexpr double kZBetaHzPerMps = 3.0;
+    static constexpr double kZFreeMps      = 0.20;   // depth speed that still counts as sway
 
     void reset() {
         has_state_ = false;
         vel_ = { 0.0, 0.0, 0.0 };
+        z_ = z_vel_ = 0.0;
     }
 
     Vec3 filter_root(const Vec3& raw_root, double dt_sec) {
@@ -376,6 +381,8 @@ public:
             root_ = raw_root;
             raw_  = raw_root;
             vel_  = { 0.0, 0.0, 0.0 };
+            z_ = raw_root.z;
+            z_vel_ = 0.0;
             has_state_ = true;
             return root_;
         }
@@ -383,8 +390,12 @@ public:
         vel_ += ((raw_root - raw_) / dt_sec - vel_) * a_spd;
         raw_ = raw_root;
         const double fc = kMinCutoffHz + kBetaHzPerMps * vel_.norm();
+        const double z_before = root_.z;
         root_ += (raw_root - root_) * alpha(fc, dt_sec);
-        return root_;
+        z_vel_ += ((root_.z - z_before) / dt_sec - z_vel_) * a_spd;
+        const double fz = kZMinCutoffHz + kZBetaHzPerMps * (std::max)(0.0, std::fabs(z_vel_) - kZFreeMps);
+        z_ += (root_.z - z_) * alpha(fz, dt_sec);
+        return { root_.x, root_.y, z_ };
     }
 
     // Note: the root is the ABSOLUTE body position (Python joint 0 = SpineBase in camera space). The pipeline
@@ -400,6 +411,8 @@ private:
     Vec3 root_{};
     Vec3 raw_{};
     Vec3 vel_{};
+    double z_ = 0.0;
+    double z_vel_ = 0.0;
 };
 
 } // namespace skalitz
