@@ -1020,7 +1020,8 @@ class TestPSCamera10SyntheticService(unittest.TestCase):
         self.assertEqual(f.bodies[4].is_tracked + f.bodies[5].is_tracked, 0)
 
     def test_body_frame_carries_the_time_of_its_video_frame(self):
-        # Games take speeds from this spacing: the inference time must not be in it
+        # Games take speeds from this spacing: the inference time must not be in it. A body blended to the 30 Hz of a
+        # Kinect carries the time of its step, up to one step before the frame; the publish time would be after it.
         self._wait_tracked(0b01)
         with mmap.mmap(-1, 64, tagname=f"Local\\LPSCamVideo_{self.ns}") as video:
             f, seen, prev = _new_kinect_frame(), 0, 0
@@ -1032,10 +1033,11 @@ class TestPSCamera10SyntheticService(unittest.TestCase):
                     times[seq] = ts
                 if self.dll.LPSCam_ReadKinectBodies(self.h, ctypes.byref(f), 1) != LPSCAM_OK:
                     continue
-                self.assertGreater(f.timestamp_us, prev)
+                self.assertGreater(f.timestamp_us - prev, 29_000)
                 prev = f.timestamp_us
                 if f.source_video_seq in times:
-                    self.assertEqual(f.timestamp_us, times[f.source_video_seq])
+                    self.assertLessEqual(f.timestamp_us, times[f.source_video_seq])
+                    self.assertLess(times[f.source_video_seq] - f.timestamp_us, 34_000)
                     seen += 1
         self.assertGreaterEqual(seen, 20)
 

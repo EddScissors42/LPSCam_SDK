@@ -173,6 +173,8 @@ typedef struct LPSCamBodySlot {
  *   - body_id is a tracking id, not a slot index: it increases by 1 on every acquisition (also when one
  *     body is lost and re-acquired), so it can exceed 4.
  *   - tracked_mask bit i == bodies[i].tracked.
+ *   - Bodies are published at 30 Hz like a Kinect v2 (timestamp_us at least 29 ms apart), whatever the video
+ *     rate. A body blended to that rate carries the time of its 1/30 s step, not of source_video_seq.
  *   - inference_ms is the sum of every ONNX run of that frame (one landmark run per tracked body, the runs
  *     that check new candidates, and the person detector when it ran); it is not a per-body time.
  *   - The silhouette mask uses value i + 1 for slot i (0 = background); where bodies overlap the nearer one

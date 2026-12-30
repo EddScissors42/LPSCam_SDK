@@ -19,10 +19,12 @@ service run passes `--test-synthetic` (an older exe that ignores the newer flags
 from __future__ import annotations
 
 import json
+import mmap
 import os
 from pathlib import Path
 import random
 import secrets
+import struct
 import subprocess
 import sys
 import tempfile
@@ -256,6 +258,42 @@ class TestSyntheticMultiBodyService(unittest.TestCase):
         m = next(m for _, m in reversed(steady) if m is not None)
         self.assertEqual(set(int(v) for v in set(m.ravel().tolist())), {0, 1})
         self.assertGreater(int((m == 1).sum()), 1000)
+
+    def _published_gaps_ms(self, extra_env=None):
+        """Spacing of the published bodies, read through the real DLL."""
+        with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=2"], extra_env=extra_env) as svc:
+            svc.frames(5.0, until=lambda bf: bf["tracked_mask"] == 0b11)
+            frames = svc.frames(3.0)
+        rows = [(bf["seq"], bf["timestamp_us"]) for bf, _ in frames]
+        # Only neighbours in the service's own numbering: a poll this test missed is not a gap of the service
+        gaps = [(b[1] - a[1]) / 1000.0 for a, b in zip(rows, rows[1:], strict=False) if b[0] - a[0] == 2]
+        self.assertGreater(len(gaps), 30)
+        return gaps, svc.stderr
+
+    def test_bodies_are_published_at_the_rate_of_a_kinect(self):
+        """Legacy Lab skips its update when two bodies are < 20 ms apart, so a faster source goes out at 30 Hz."""
+        gaps, log = self._published_gaps_ms()
+        self.assertGreater(min(gaps), 29.0)
+        self.assertAlmostEqual(sorted(gaps)[len(gaps) // 2], 33.3, delta=3.0)
+        self.assertIn("published body rate: 30 Hz", log)
+
+    def test_body_rate_can_be_switched_off(self):
+        with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=2"], extra_env={"LPSCAM_BODY_HZ": "0"}) as svc:
+            svc.frames(5.0, until=lambda bf: bf["tracked_mask"] == 0b11)
+            times, same = {}, 0
+            with mmap.mmap(-1, 64, tagname=f"Local\\LPSCamVideo_{svc.ns}") as video:
+                deadline = time.monotonic() + 8.0
+                while same < 20 and time.monotonic() < deadline:
+                    seq, ts = struct.unpack_from("<QQ", video, 16)
+                    if not seq & 1 and struct.unpack_from("<Q", video, 16)[0] == seq:
+                        times[seq] = ts
+                    bf = svc.cam.read_body_frame(only_new=True)
+                    if bf is not None and bf["source_video_seq"] in times:
+                        self.assertEqual(bf["timestamp_us"], times[bf["source_video_seq"]])   # never blended
+                        same += 1
+                    time.sleep(0.001)
+        self.assertGreaterEqual(same, 20)
+        self.assertIn("LPSCAM_BODY_HZ=0", svc.stderr)
 
     def test_energy_shaping_default_profile_logged(self):
         """Every service pipeline gets the open-range profile (x0.5 slow -> x1.0 fast) unless env overrides it."""

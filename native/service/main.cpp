@@ -35,6 +35,7 @@
 #include "../common/ipc_win32.hpp"
 #include "../common/winusb_ov580.hpp"
 #include "../common/sensor_clock.hpp"
+#include "../common/body_pacer.hpp"
 #include "../skalitz_cpp/skalitz_pipeline.hpp"
 #include "onnx_backend.hpp"
 #include "pose_detector.hpp"
@@ -473,8 +474,8 @@ static void run_synthetic_capture_loop() {
  * Publishes all LPSCAM_MAX_BODIES slots + the composited 320x240 index mask in one seqlock write.
  * tracked_mask = OR(slots[i].tracked << i); free slots are published zeroed; mask value = slot + 1.
  * inference_ms = sum of this frame's backend runs (landmark ROIs + person detector).
- * timestamp_us = time of the source video frame: games derive speed from it, so the varying inference time must not
- * show up in the spacing.
+ * timestamp_us = time of the source video frame, or of the 30 Hz step the pacer blended the pose to: games derive
+ * speed from it, so the varying inference time must not show up in the spacing.
  */
 static void publish_bodies_to_shm(
     const LPSCamBodySlot* slots_in,
@@ -854,6 +855,16 @@ static EnergyShapingProfile load_energy_shaping_profile() {
     return p;
 }
 
+// Rate of the published bodies: 30 Hz like a Kinect v2 (common/body_pacer.hpp). LPSCAM_BODY_HZ=0 publishes every pose.
+static lpscam::BodyPacer make_body_pacer() {
+    wchar_t buf[8] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LPSCAM_BODY_HZ", buf, 8);
+    const bool every_pose = n == 1u && buf[0] == L'0';
+    if (n > 0u && !every_pose) service_log("[LPSCamBody] ignoring LPSCAM_BODY_HZ (only 0 is accepted)");
+    service_log("[LPSCamBody] published body rate: %s", every_pose ? "every pose (LPSCAM_BODY_HZ=0)" : "30 Hz");
+    return lpscam::BodyPacer(every_pose ? 0.0 : 30.0);
+}
+
 static constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
 
 static void apply_energy_shaping(mbt::MultiBodyTracker& tracker, const EnergyShapingProfile& p) {
@@ -912,7 +923,7 @@ static skalitz::PipelineFeaturesCpp load_skalitz_features() {
 
 static double monotonic_s() { return static_cast<double>(monotonic_us()) * 1e-6; }
 
-static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping) {
+static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping, lpscam::BodyPacer& pacer) {
     std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
     SyntheticBodyBackend be(g_synthetic_bodies);
     // The synthetic path proves the N-body path end to end, so it runs with the phase limit at N unless
@@ -950,7 +961,9 @@ static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping) {
         fv.timestamp_s = static_cast<double>(ts_us ? ts_us : monotonic_us()) * 1e-6;
         fv.synthetic = true;
         mbt::TrackerOutput out;
-        if (tracker->process(be, fv, out, mask_buf.data())) {
+        const bool tracked = tracker->process(be, fv, out, mask_buf.data());
+        if (ts_us == 0u) ts_us = monotonic_us();
+        if (tracked && pacer.push(out.slots.data(), ts_us)) {
             publish_bodies_to_shm(out.slots.data(), mask_buf.data(), last_vseq, ts_us, LPSCAM_PROVIDER_SYNTHETIC,
                                   out.inference_ms, true, true);
         }
@@ -974,9 +987,10 @@ static bool detector_dml_requested() {
 static void run_body_tracking_loop() {
     std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
     const EnergyShapingProfile shaping = load_energy_shaping_profile();
+    lpscam::BodyPacer pacer = make_body_pacer();
 
     if (g_synthetic_mode && !g_force_real_onnx && g_synthetic_bodies > 0u) {
-        run_synthetic_multi_body_loop(shaping);
+        run_synthetic_multi_body_loop(shaping, pacer);
         return;
     }
     if (g_synthetic_mode && !g_force_real_onnx) {
@@ -992,12 +1006,14 @@ static void run_body_tracking_loop() {
                 last_vseq = cur_vseq;
                 LPSCamBodySlot slot{};
                 fill_synthetic_body(++tick, slot, mask_buf.data());
-                const uint64_t ts_us = g_hdr->timestamp_us;
+                uint64_t ts_us = g_hdr->timestamp_us;
                 const double ts_s = static_cast<double>(ts_us) * 1e-6;
                 skalitz_engine->process(nullptr, nullptr, 640u, 400u, ts_s, slot, mask_buf.data(), true);
                 LPSCamBodySlot slots[LPSCAM_MAX_BODIES]{};
                 slots[0] = slot;
-                publish_bodies_to_shm(slots, mask_buf.data(), cur_vseq, ts_us, LPSCAM_PROVIDER_SYNTHETIC, 1.5f, true, true);
+                if (pacer.push(slots, ts_us)) {
+                    publish_bodies_to_shm(slots, mask_buf.data(), cur_vseq, ts_us, LPSCAM_PROVIDER_SYNTHETIC, 1.5f, true, true);
+                }
             } else {
                 Sleep(8);
             }
@@ -1050,7 +1066,9 @@ static void run_body_tracking_loop() {
         fv.now_s = monotonic_s;
         fv.synthetic = g_synthetic_mode;
         mbt::TrackerOutput out;
-        if (tracker->process(be, fv, out, mask_buf.data())) {
+        const bool tracked = tracker->process(be, fv, out, mask_buf.data());
+        if (ts_us == 0u) ts_us = monotonic_us();
+        if (tracked && pacer.push(out.slots.data(), ts_us)) {
             publish_bodies_to_shm(out.slots.data(), mask_buf.data(), last_vseq, ts_us, backend.provider_id(),
                                   out.inference_ms, false, true);
         }
