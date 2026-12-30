@@ -3,8 +3,9 @@
  *
  * Port of convert_slot_to_kinect25 from the integration kit example (lpscam_backend_example.cpp), which
  * itself follows the Python Legacy PSCam Sensor rules:
- *   - SpineBase = hip centre, SpineShoulder = shoulder centre, SpineMid = lerp(hips, shoulders, 0.52),
- *     Head = mean(mean(ears), nose), Neck = lerp(SpineShoulder, Head, 0.52);
+ *   - SpineBase = hip centre, SpineShoulder = shoulder centre, SpineMid = lerp(hips, shoulders, kSpineMid),
+ *     Head = mean(mean(ears), nose) pushed away from SpineShoulder by kHeadReach, Neck = lerp(SpineShoulder, Head,
+ *     kNeck), HipLeft / HipRight pulled towards SpineBase by kHipWidth: the proportions of a real Kinect v2 (below);
  *   - Hand = palm: weighted mean of index / pinky / thumb (weights 0.42 / 0.36 / 0.22 x confidence, points
  *     below 0.25 / 0.25 / 0.28 dropped);
  *   - HandTip = Hand + 7.5 cm towards the fingers (0.55 index + 0.45 pinky from the wrist), or along
@@ -41,6 +42,17 @@ inline uint32_t kinect_tracking_state(float confidence) {
     if (confidence >= LPSCAM_KINECT_TRACKED_MIN_CONF) return LPSCAM_TRACKING_STATE_TRACKED;
     return LPSCAM_TRACKING_STATE_INFERRED;
 }
+
+// BlazePose -> Kinect v2 proportions, same values as to_kinect_v2_proportions in the Python Legacy PSCam Sensor.
+// Medians of 117 upright frontal instants of one dancer, with the Python engine and a real Kinect v2 on the same pictures
+// (torso = SpineBase -> SpineShoulder): hip width 0.29 torso against 0.45, Head 0.432 above the shoulders against 0.369.
+// The image points (u, v) have their own factors: the 2D landmarks have narrower hips than the world ones.
+constexpr float kSpineMid    = 0.573f;
+constexpr float kNeck        = 0.315f;
+constexpr float kHipWidth    = 0.65f;
+constexpr float kHipWidthUv  = 0.79f;
+constexpr float kHeadReach   = 1.17f;
+constexpr float kHeadReachUv = 1.12f;
 
 // Converts one tracked LPSCam slot of the frame stamped `timestamp_us`. `out` is fully overwritten; `hands` is
 // the slot's orientation filter state (one per handle and slot, guarded by the caller).
@@ -117,16 +129,21 @@ inline void convert_slot_to_kinect(const LPSCamBodySlot& s, uint32_t slot_index,
     const P sh_l = lm(11), sh_r = lm(12), hip_l = lm(23), hip_r = lm(24);
     const P sh_c = avg2(sh_l, sh_r);
     const P hip_c = avg2(hip_l, hip_r);
-    const P head = avg2(avg2(lm(7), lm(8)), lm(0));
+    // a + (b - a) * t (world) / * tuv (image), with the confidence of b
+    auto reach = [](const P& a, const P& b, float t, float tuv) -> P {
+        return P{ a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, b.c,
+                  a.u + (b.u - a.u) * tuv, a.v + (b.v - a.v) * tuv };
+    };
+    const P head = reach(sh_c, avg2(avg2(lm(7), lm(8)), lm(0)), kHeadReach, kHeadReachUv);
     const P hand_l = palm(19, 17, 21), hand_r = palm(20, 18, 22);
     const P wrist_l = lm(15), wrist_r = lm(16);
 
     std::array<P, LPSCAM_KINECT_JOINT_COUNT> k{};
     k[LPSCAM_KJ_SPINE_BASE]     = hip_c;
-    k[LPSCAM_KJ_SPINE_MID]      = lerp(hip_c, sh_c, 0.52f);
+    k[LPSCAM_KJ_SPINE_MID]      = lerp(hip_c, sh_c, kSpineMid);
     k[LPSCAM_KJ_SPINE_SHOULDER] = sh_c;
     k[LPSCAM_KJ_HEAD]           = head;
-    k[LPSCAM_KJ_NECK]           = lerp(sh_c, head, 0.52f);
+    k[LPSCAM_KJ_NECK]           = lerp(sh_c, head, kNeck);
     k[LPSCAM_KJ_SHOULDER_LEFT]  = sh_l;     k[LPSCAM_KJ_SHOULDER_RIGHT] = sh_r;
     k[LPSCAM_KJ_ELBOW_LEFT]     = lm(13);   k[LPSCAM_KJ_ELBOW_RIGHT]    = lm(14);
     k[LPSCAM_KJ_WRIST_LEFT]     = wrist_l;  k[LPSCAM_KJ_WRIST_RIGHT]    = wrist_r;
@@ -135,7 +152,8 @@ inline void convert_slot_to_kinect(const LPSCamBodySlot& s, uint32_t slot_index,
     k[LPSCAM_KJ_HAND_TIP_RIGHT] = hand_tip(wrist_r, hand_r, 20, 18);
     k[LPSCAM_KJ_THUMB_LEFT]     = thumb_pt(wrist_l, hand_l, 21);
     k[LPSCAM_KJ_THUMB_RIGHT]    = thumb_pt(wrist_r, hand_r, 22);
-    k[LPSCAM_KJ_HIP_LEFT]       = hip_l;    k[LPSCAM_KJ_HIP_RIGHT]      = hip_r;
+    k[LPSCAM_KJ_HIP_LEFT]       = reach(hip_c, hip_l, kHipWidth, kHipWidthUv);
+    k[LPSCAM_KJ_HIP_RIGHT]      = reach(hip_c, hip_r, kHipWidth, kHipWidthUv);
     k[LPSCAM_KJ_KNEE_LEFT]      = lm(25);   k[LPSCAM_KJ_KNEE_RIGHT]     = lm(26);
     k[LPSCAM_KJ_ANKLE_LEFT]     = lm(27);   k[LPSCAM_KJ_ANKLE_RIGHT]    = lm(28);
     k[LPSCAM_KJ_FOOT_LEFT]      = lm(31);   k[LPSCAM_KJ_FOOT_RIGHT]     = lm(32);

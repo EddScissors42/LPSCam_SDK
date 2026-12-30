@@ -390,14 +390,18 @@ def reference_kinect25(s) -> list[tuple[float, float, float, float]]:
     head = avg2(avg2(lm(7), lm(8)), lm(0))
     hand_l, hand_r = palm(19, 17, 21), palm(20, 18, 22)
     wrist_l, wrist_r = lm(15), lm(16)
+    def reach(a, b, t):
+        return [a[i] + (b[i] - a[i]) * t for i in range(3)] + [b[3]]
+
+    head = reach(sh_c, head, 1.17)
     k = [None] * 25
-    k[SPINE_BASE], k[SPINE_MID], k[SPINE_SHOULDER] = hip_c, lerp(hip_c, sh_c, 0.52), sh_c
-    k[HEAD], k[NECK] = head, lerp(sh_c, head, 0.52)
+    k[SPINE_BASE], k[SPINE_MID], k[SPINE_SHOULDER] = hip_c, lerp(hip_c, sh_c, 0.573), sh_c
+    k[HEAD], k[NECK] = head, lerp(sh_c, head, 0.315)
     k[SHOULDER_L], k[SHOULDER_R], k[ELBOW_L], k[ELBOW_R] = sh_l, sh_r, lm(13), lm(14)
     k[WRIST_L], k[WRIST_R], k[HAND_L], k[HAND_R] = wrist_l, wrist_r, hand_l, hand_r
     k[HAND_TIP_L], k[HAND_TIP_R] = hand_tip(wrist_l, hand_l, 19, 17), hand_tip(wrist_r, hand_r, 20, 18)
     k[THUMB_L], k[THUMB_R] = thumb_pt(wrist_l, hand_l, 21), thumb_pt(wrist_r, hand_r, 22)
-    k[HIP_L], k[HIP_R], k[KNEE_L], k[KNEE_R] = hip_l, hip_r, lm(25), lm(26)
+    k[HIP_L], k[HIP_R], k[KNEE_L], k[KNEE_R] = reach(hip_c, hip_l, 0.65), reach(hip_c, hip_r, 0.65), lm(25), lm(26)
     k[ANKLE_L], k[ANKLE_R], k[FOOT_L], k[FOOT_R] = lm(27), lm(28), lm(31), lm(32)
     ref = [(sh_l[i] + sh_r[i] + hip_l[i] + hip_r[i]) / 4 for i in range(3)]
     return [(-(s.center_x_m + p[0] - ref[0]), s.center_y_m + p[1] - ref[1], s.depth_m + p[2] - ref[2], p[3])
@@ -532,6 +536,24 @@ class TestPSCamera10FakeService(unittest.TestCase):
                     self.assertAlmostEqual(a, b, places=5, msg=f"joint {j}")
                 state = TRACKED if c >= TRACKED_MIN_CONF else INFERRED if c >= INFERRED_MIN_CONF else NOT_TRACKED
                 self.assertEqual(state, jt.tracking_state, f"joint {j}")
+
+    def test_proportions_of_a_kinect_v2(self):
+        """Hips, spine, neck and head sit where a Kinect v2 puts them; the shoulders and the torso do not move."""
+        svc = self._service()
+        h = self._open(svc)
+        slot = pose_slot()
+        svc.publish_bodies([slot, None, None, None], tracked_mask=1)
+        f = _new_kinect_frame()
+        self.assertEqual(self.dll.LPSCam_ReadKinectBodies(h, ctypes.byref(f), 500), LPSCAM_OK)
+        p = [(j.x, j.y, j.z) for j in f.bodies[0].joints]
+        w = [(-q.x, q.y, q.z) for q in slot.world_landmarks]
+        self.assertAlmostEqual(math.dist(p[HIP_L], p[HIP_R]), 0.65 * math.dist(w[23], w[24]), places=5)
+        self.assertAlmostEqual(math.dist(p[SHOULDER_L], p[SHOULDER_R]), math.dist(w[11], w[12]), places=5)
+        torso = math.dist(p[SPINE_BASE], p[SPINE_SHOULDER])
+        self.assertAlmostEqual(math.dist(p[SPINE_BASE], p[SPINE_MID]) / torso, 0.573, places=4)
+        self.assertAlmostEqual(math.dist(p[SPINE_SHOULDER], p[NECK]) / math.dist(p[SPINE_SHOULDER], p[HEAD]), 0.315, places=4)
+        for k in range(3):   # the hips stay centred on SpineBase
+            self.assertAlmostEqual((p[HIP_L][k] + p[HIP_R][k]) / 2, p[SPINE_BASE][k], places=5)
 
     def test_joint_order_states_thresholds_and_ids(self):
         svc = self._service()

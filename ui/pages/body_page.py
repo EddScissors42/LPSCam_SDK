@@ -121,14 +121,18 @@ def kinect_image_joints(lm: np.ndarray) -> np.ndarray:
         return np.array((*(wrist[:2] + (hand[:2] - wrist[:2]) * 0.65), hand[2]))
 
     hip_c, sh_c = lerp(p[23], p[24], 0.5), lerp(p[11], p[12], 0.5)
-    head = lerp(lerp(p[7], p[8], 0.5), p[0], 0.5)
+    def reach(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
+        return np.array((*(a[:2] + (b[:2] - a[:2]) * t), b[2]))
+
+    # Kinect v2 proportions (kHeadReachUv, kSpineMid, kNeck, kHipWidthUv)
+    head = reach(sh_c, lerp(lerp(p[7], p[8], 0.5), p[0], 0.5), 1.12)
     hand_l, hand_r = palm(19, 17, 21), palm(20, 18, 22)
     return np.array((
-        hip_c, lerp(hip_c, sh_c, 0.52), lerp(sh_c, head, 0.52), head,
+        hip_c, lerp(hip_c, sh_c, 0.573), lerp(sh_c, head, 0.315), head,
         p[11], p[13], p[15], hand_l,
         p[12], p[14], p[16], hand_r,
-        p[23], p[25], p[27], p[31],
-        p[24], p[26], p[28], p[32],
+        reach(hip_c, p[23], 0.79), p[25], p[27], p[31],
+        reach(hip_c, p[24], 0.79), p[26], p[28], p[32],
         sh_c, hand_tip(p[15], hand_l), thumb_tip(p[15], hand_l, 21), hand_tip(p[16], hand_r), thumb_tip(p[16], hand_r, 22),
     ))
 

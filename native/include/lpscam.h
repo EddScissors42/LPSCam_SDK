@@ -257,9 +257,10 @@ typedef struct LPSCamMaskMeta {
  * is not.
  *
  * Size: the skeleton is normalized to a dancer about 1.75 m tall, so bone lengths are not a body measurement. The
- * body centre (center_x_m / center_y_m / depth_m) is in real metres. The pose is predicted up to 60 ms ahead to
- * make up for the latency. Hips and legs the camera does not see are completed from the learned body and read
- * Inferred.
+ * proportions of the hips, spine, neck and head are those of a Kinect v2 (measured on one dancer), so HipLeft and
+ * HipRight sit closer together than the hip landmarks of LPSCamBodySlot. The body centre (center_x_m / center_y_m /
+ * depth_m) is in real metres. The pose is predicted up to 60 ms ahead to make up for the latency. Hips and legs the
+ * camera does not see are completed from the learned body and read Inferred.
  */
 #define LPSCAM_KINECT_JOINT_COUNT        25u
 #define LPSCAM_KINECT_BODY_COUNT         6u     /* Kinect BODY_COUNT; only slots < LPSCAM_MAX_BODIES are filled */
