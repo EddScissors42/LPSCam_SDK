@@ -290,6 +290,23 @@ def _load_lpscam_dll() -> Optional[ctypes.CDLL]:
     return dll
 
 
+def client_api_version() -> Optional[int]:
+    """API version of the `PSCamera10.dll` in use, or None when it cannot be loaded (no service needed)."""
+    dll = _load_lpscam_dll()
+    return None if dll is None else int(dll.LPSCam_GetApiVersion())
+
+
+def _frame_meta_dict(meta: _LPSCamFrameMeta) -> dict:
+    return {
+        "seq": int(meta.seq),
+        "timestamp_us": int(meta.timestamp_us),
+        "uvc_pts": int(meta.uvc_pts),
+        "width": int(meta.width),
+        "height": int(meta.height),
+        "fps": int(meta.fps),
+    }
+
+
 def query_service_status() -> Optional[dict]:
     """Queries the native `LPSCamService` via `PSCamera10.dll` without starting USB capture."""
     dll = _load_lpscam_dll()
@@ -365,6 +382,7 @@ class LPSCamServiceBackend:
         self._last_frame: Optional[np.ndarray] = None
         self._last_body: Optional[dict] = None
         self._last_mask: Optional[np.ndarray] = None
+        self.last_frame_meta: Optional[dict] = None  # seq, clocks and size of the last frame read
         self._body_enabled = False
         self.usb_dev = _ServiceUsbDevProxy(self)
 
@@ -485,6 +503,7 @@ class LPSCamServiceBackend:
             self.actual_width = int(meta.width // 2) if self.eye == EYE_BOTH_SBS else int(meta.width)
             self.actual_height = int(meta.height)
             self.actual_fps = int(meta.fps) or self.actual_fps
+            self.last_frame_meta = _frame_meta_dict(meta)
 
             nbytes = int(meta.height) * int(meta.width) * 3
             view = np.frombuffer(self._bgr_buf.data, dtype=np.uint8, count=nbytes).reshape(
@@ -515,6 +534,7 @@ class LPSCamServiceBackend:
             if rc != LPSCAM_OK or meta.width == 0 or meta.height == 0:
                 return None
 
+            self.last_frame_meta = _frame_meta_dict(meta)
             h, w = int(meta.height), int(meta.width)
             n = h * w * 2
             ly = self._left_yuy2[:n].reshape((h, w, 2))
@@ -700,6 +720,11 @@ class AutoPS4CameraBackend:
         return getattr(self._active, "usb_dev", None)
 
     @property
+    def last_frame_meta(self) -> Optional[dict]:
+        """Metadata of the last frame read through LPSCamService (None over direct WinUSB)."""
+        return getattr(self._active, "last_frame_meta", None)
+
+    @property
     def actual_width(self) -> int:
         return int(getattr(self._active, "actual_width", self._kwargs["target_w"]))
 
@@ -724,6 +749,7 @@ __all__ = [
     "LPSCAM_MASK_WIDTH",
     "LPSCAM_MAX_BODIES",
     "LPSCamServiceBackend",
+    "client_api_version",
     "create_camera_backend",
     "find_lpscam_dll",
     "query_service_status",

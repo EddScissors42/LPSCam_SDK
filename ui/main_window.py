@@ -3,6 +3,7 @@ Main PlayStation-Themed Qt 6 Window for LPSCam Preview (LPSCam SDK).
 Features:
 - Tab 0: Camera Preview (instant 60 FPS video, 0% AI/ONNX)
 - Tab 1: Body Tracking (on-demand ONNX Runtime skeleton & silhouette via LPSCamService)
+- Tab 2: Diagnostics (one-click check; releases the camera and only opens it for its own test)
 - Full-window Settings page ("..." next to the version label slides the whole window to it, sidebar
   included; "<" or Esc slides back): General (read-only PlayStation 4 Camera driver status) and About.
   Driver install / repair / removal happen only in LPSCam SDK Setup (the installer).
@@ -37,6 +38,7 @@ from lpscam_sdk import (
 )
 from ui.icons import (
     generate_body_icons_pil,
+    generate_diagnostics_icons_pil,
     generate_more_icon_pil,
     generate_pscam_icons_pil,
     generate_reload_icon_pil,
@@ -44,7 +46,7 @@ from ui.icons import (
     generate_status_icons_pil,
     get_dropdown_arrow_url,
 )
-from ui.pages import BodyPage, PreviewPage, SettingsPage
+from ui.pages import BodyPage, DiagnosticsPage, PreviewPage, SettingsPage
 from ui.pages.body_page import render_body_canvas
 from ui.pages.preview_page import transform_preview_frame
 from ui.styles import build_main_stylesheet
@@ -64,11 +66,13 @@ from version import VERSION_STRING, WINDOW_TITLE
 _PAGE_INDEX = {
     "preview": 0,
     "body": 1,
+    "diagnostics": 2,
 }
+_CAMERA_PAGES = frozenset({"preview", "body"})  # pages that keep the shared camera stream running
 
 
 class LPSCamSDKWindow(QMainWindow):
-    """Primary window for LPSCam Preview (Camera Preview + Body Tracking components)."""
+    """Primary window for LPSCam Preview (one page per component)."""
 
     status_ready_signal = Signal(dict, dict)
     # (generation, ok, error, backend): the backend object is handed to the UI thread, which owns self._backend
@@ -82,6 +86,7 @@ class LPSCamSDKWindow(QMainWindow):
         auto_poll: bool = True,
         initial_page: str = "preview",
         backend_factory: Callable[..., object] = create_camera_backend,
+        diagnostics_probe: Optional[Callable[[], dict]] = None,
     ):
         super().__init__(parent)
         self.setWindowTitle(WINDOW_TITLE)
@@ -98,6 +103,7 @@ class LPSCamSDKWindow(QMainWindow):
         self.font_body = loaded_fonts.get("body", FONT_BODY)
 
         self._backend_factory = backend_factory
+        self._diagnostics_probe = diagnostics_probe
         self._is_closing = False
         self._is_probing = False
         self._is_starting_preview = False
@@ -156,6 +162,7 @@ class LPSCamSDKWindow(QMainWindow):
     def _load_pixmaps(self) -> None:
         p_cam_a, p_cam_i = generate_pscam_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
         p_body_a, p_body_i = generate_body_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
+        p_diag_a, p_diag_i = generate_diagnostics_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
         p_err, p_ok, p_warn = generate_status_icons_pil(size=(38, 38), scale=4, dark_mode=False)
         p_rel_a, p_rel_d = generate_reload_icon_pil(size=(15, 15), scale=4, dark_mode=False)
         p_more_n, p_more_h = generate_more_icon_pil(size=(18, 18), scale=4, dark_mode=False)
@@ -165,6 +172,8 @@ class LPSCamSDKWindow(QMainWindow):
         self.pix_cam_inact = pil_to_qpixmap(p_cam_i, dpr=4.0)
         self.pix_body_act = pil_to_qpixmap(p_body_a, dpr=4.0)
         self.pix_body_inact = pil_to_qpixmap(p_body_i, dpr=4.0)
+        self.pix_diag_act = pil_to_qpixmap(p_diag_a, dpr=4.0)
+        self.pix_diag_inact = pil_to_qpixmap(p_diag_i, dpr=4.0)
         self.pix_status_err = pil_to_qpixmap(p_err, dpr=4.0)
         self.pix_status_ok = pil_to_qpixmap(p_ok, dpr=4.0)
         self.pix_status_warn = pil_to_qpixmap(p_warn, dpr=4.0)
@@ -203,7 +212,7 @@ class LPSCamSDKWindow(QMainWindow):
     # =========================================================================
     # UI LAYOUT
     # root_stack: 0 = main shell (sidebar + components), 1 = full-window Settings page
-    # stacked_view (inside the shell): 0 = CAMERA PREVIEW, 1 = BODY TRACKING
+    # stacked_view (inside the shell): pages in _PAGE_INDEX order
     # =========================================================================
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -252,8 +261,22 @@ class LPSCamSDKWindow(QMainWindow):
             on_display_option_changed=self._on_body_display_option_changed,
         )
 
-        self.stacked_view.addWidget(self.preview_page)
-        self.stacked_view.addWidget(self.body_page)
+        self.diagnostics_page = DiagnosticsPage(
+            self.stacked_view,
+            font_title=self.font_title,
+            font_heading=self.font_heading,
+            font_body=self.font_body,
+            backend_factory=self._backend_factory,
+            probe=self._diagnostics_probe,
+        )
+
+        self._pages: dict[str, QWidget] = {
+            "preview": self.preview_page,
+            "body": self.body_page,
+            "diagnostics": self.diagnostics_page,
+        }
+        for page_id in sorted(_PAGE_INDEX, key=_PAGE_INDEX.__getitem__):
+            self.stacked_view.addWidget(self._pages[page_id])
         content_lay.addWidget(self.stacked_view, stretch=1)
         shell_lay.addWidget(content, stretch=1)
         self.root_stack.addWidget(self.main_shell)
@@ -308,20 +331,21 @@ class LPSCamSDKWindow(QMainWindow):
         lay.addWidget(self.lbl_nav_hdr)
         lay.addSpacing(8)
 
-        self.card_preview = DeviceNavCard(
-            "Camera Preview", "Instant Live Video", self.font_heading, self.font_body, self.sidebar_frame
-        )
-        self.card_preview.set_icons(self.pix_cam_act, self.pix_cam_inact)
-        self.card_preview.clicked.connect(lambda: self.switch_page("preview"))
-        lay.addWidget(self.card_preview)
-        lay.addSpacing(7)
-
-        self.card_body = DeviceNavCard(
-            "Body Tracking", "Skeleton & Silhouette", self.font_heading, self.font_body, self.sidebar_frame
-        )
-        self.card_body.set_icons(self.pix_body_act, self.pix_body_inact)
-        self.card_body.clicked.connect(lambda: self.switch_page("body"))
-        lay.addWidget(self.card_body)
+        self._nav_cards: dict[str, DeviceNavCard] = {}
+        for page_id, title, subtitle, pix_act, pix_inact in (
+            ("preview", "Camera Preview", "Instant Live Video", self.pix_cam_act, self.pix_cam_inact),
+            ("body", "Body Tracking", "Skeleton & Silhouette", self.pix_body_act, self.pix_body_inact),
+            ("diagnostics", "Diagnostics", "One-Click Check", self.pix_diag_act, self.pix_diag_inact),
+        ):
+            card = DeviceNavCard(title, subtitle, self.font_heading, self.font_body, self.sidebar_frame)
+            card.set_icons(pix_act, pix_inact)
+            card.clicked.connect(lambda pid=page_id: self.switch_page(pid))
+            lay.addWidget(card)
+            lay.addSpacing(7)
+            self._nav_cards[page_id] = card
+        self.card_preview = self._nav_cards["preview"]
+        self.card_body = self._nav_cards["body"]
+        self.card_diagnostics = self._nav_cards["diagnostics"]
 
         lay.addStretch()
 
@@ -385,6 +409,7 @@ class LPSCamSDKWindow(QMainWindow):
         self.status_ready_signal.connect(self._on_status_ready)
         self.preview_start_done_signal.connect(self._on_preview_start_done)
         self.body_start_done_signal.connect(self._on_body_start_done)
+        self.diagnostics_page.camera_released.connect(self._maybe_auto_start_stream)
 
     # =========================================================================
     # FULL-WINDOW SETTINGS PAGE (General = read-only driver status, About)
@@ -431,8 +456,8 @@ class LPSCamSDKWindow(QMainWindow):
         prev_page = self._active_page
         self._active_page = target
 
-        self.card_preview.set_active(idx == 0)
-        self.card_body.set_active(idx == 1)
+        for pid, card in self._nav_cards.items():
+            card.set_active(pid == target)
         if animate:
             self.stacked_view.slide_to_index(idx)
         else:
@@ -440,8 +465,14 @@ class LPSCamSDKWindow(QMainWindow):
 
         if prev_page == "body" and target != "body":
             self._disable_body_tracking()
+        if prev_page == "diagnostics" and target != "diagnostics":
+            self.diagnostics_page.cancel()  # a running test gives the camera back through camera_released
 
-        if target == "preview":
+        if target == "diagnostics":
+            if self._backend is not None or self._is_starting_preview:
+                self.stop_preview()
+            self.diagnostics_page.enter()
+        elif target == "preview":
             self._preview_failed_once = False
             if self._backend is not None:
                 # Restore selected eye in case Body Tracking locked it to right eye
@@ -503,14 +534,14 @@ class LPSCamSDKWindow(QMainWindow):
             self._body_failed_once = False
             if self._backend is not None or self._is_starting_preview:
                 self.stop_preview()
-        elif self._active_page in ("preview", "body"):
+        elif self._active_page in _CAMERA_PAGES:
             self._maybe_auto_start_stream()
 
     # =========================================================================
     # INSTANT AUTO-STARTING STREAM & ON-DEMAND BODY TRACKING
     # =========================================================================
     def _maybe_auto_start_stream(self) -> None:
-        if self._is_closing or self._active_page not in ("preview", "body"):
+        if self._is_closing or self._active_page not in _CAMERA_PAGES or self.diagnostics_page.is_camera_busy():
             return
         if self._backend is not None:
             if self._active_page == "body":
@@ -573,7 +604,7 @@ class LPSCamSDKWindow(QMainWindow):
             stale = (
                 self._is_closing
                 or (gen != self._preview_generation)
-                or (self._active_page not in ("preview", "body"))
+                or (self._active_page not in _CAMERA_PAGES)
             )
             handoff: Optional[object] = backend
             if not ok or stale:
@@ -603,7 +634,7 @@ class LPSCamSDKWindow(QMainWindow):
                 self._stop_backend_async(backend)
             return
         self._is_starting_preview = False
-        if self._is_closing or self._active_page not in ("preview", "body"):
+        if self._is_closing or self._active_page not in _CAMERA_PAGES:
             if backend is not None:
                 if self._is_closing:
                     _stop_backend_quietly(backend)
@@ -893,6 +924,7 @@ class LPSCamSDKWindow(QMainWindow):
                 pass
         # Cancels any in-flight overlapped pipe I/O in PSCamera10.dll (<1ms) before closing
         self.stop_preview(closing=True)
+        self.diagnostics_page.shutdown()
         self._body_cmd_queue.put(None)
         for th in (self._body_worker, self._preview_worker):
             if th is not None and th.is_alive():

@@ -32,6 +32,7 @@ from .platform_utils import APP_DIR_NAME, DATA_DIR_ENV, get_app_data_dir, get_lo
 from .service_client import (
     AutoPS4CameraBackend,
     LPSCamServiceBackend,
+    client_api_version,
     create_camera_backend,
     find_lpscam_dll,
     query_service_status,
@@ -75,6 +76,7 @@ __all__ = [
     "PS4_STREAM_PIDS",
     "USB_DEVICE_INTERFACE_GUID",
     "VID_OMNIVISION",
+    "client_api_version",
     "create_camera_backend",
     "demux_stereo_frame_yuy2",
     "depacketize_uvc_packet",

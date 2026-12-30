@@ -1,6 +1,6 @@
 """
 Offscreen Qt 6 smoke & behavioral tests for LPSCam Preview UI:
-- "Components" sidebar with 2 tabs: Camera Preview (default, index 0) and Body Tracking (index 1)
+- "Components" sidebar with one tab per page: Camera Preview (default), Body Tracking, Diagnostics
 - Brand subtitle "for PlayStation©Camera" and no Dark Mode toggle in sidebar
 - Instant auto-starting PreviewPage (0% AI/ONNX) and dedicated on-demand BodyPage
 - "..." settings button on the version row sliding the whole window to a full-window Settings page
@@ -157,6 +157,7 @@ class TestLPSCamSDKUI(unittest.TestCase):
         kwargs.setdefault("auto_poll", False)
         # Never reach the real PS4 Camera / LPSCamService from UI tests
         kwargs.setdefault("backend_factory", lambda **kw: _FakePS4Backend(**kw))
+        kwargs.setdefault("diagnostics_probe", lambda: {})
         with mock.patch.dict(os.environ, {"LPSCAM_SDK_DATA_DIR": data_dir}):
             return LPSCamSDKWindow(**kwargs)
 
@@ -169,8 +170,9 @@ class TestLPSCamSDKUI(unittest.TestCase):
             # Fake backend: READY states below auto-start the preview, which must never open the real camera
             win = self._build_window(td, backend_factory=lambda **kw: _FakePS4Backend(**kw))
             try:
-                # 2 components: Camera Preview (0), Body Tracking (1); no Camera Driver page
-                self.assertEqual(win.stacked_view.count(), 2)
+                # One page and one sidebar card per component; no Camera Driver page
+                self.assertEqual(win.stacked_view.count(), 3)
+                self.assertEqual(list(win._nav_cards), ["preview", "body", "diagnostics"])
                 self.assertEqual(win.stacked_view.currentIndex(), 0)
                 self.assertEqual(win._active_page, "preview")
                 self.assertEqual(win.lbl_nav_hdr.text(), "Components")

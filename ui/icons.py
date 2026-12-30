@@ -173,6 +173,31 @@ def generate_body_icons_pil(target_box=(38, 26), scale: int = 4, dark_mode: bool
     return _draw((255, 255, 255, 255)), _draw((*inact_rgb, 255))
 
 
+def _nav_icon_pair(draw, target_box, scale: int, dark_mode: bool):
+    """`(pil_active, pil_inactive)` of a nav card icon painted by `draw(ImageDraw, w, h, color)`."""
+    inact_rgb = (124, 179, 255) if dark_mode else (0, 67, 156)
+    out = []
+    for color in ((255, 255, 255, 255), (*inact_rgb, 255)):
+        img = Image.new("RGBA", (target_box[0] * scale, target_box[1] * scale), (0, 0, 0, 0))
+        draw(ImageDraw.Draw(img), img.width, img.height, color)
+        out.append(img)
+    return tuple(out)
+
+
+def generate_diagnostics_icons_pil(target_box=(38, 26), scale: int = 4, dark_mode: bool = False):
+    """Returns `(pil_active, pil_inactive)`: a heartbeat line."""
+
+    def _draw(d, w, h, fg):
+        lw = max(2, int(2.4 * scale))
+        pts = [(0.10, 0.55), (0.30, 0.55), (0.40, 0.28), (0.53, 0.86), (0.65, 0.42), (0.71, 0.55), (0.90, 0.55)]
+        px = [(w * x, h * y) for x, y in pts]
+        d.line(px, fill=fg, width=lw, joint="curve")
+        for x, y in (px[0], px[-1]):
+            d.ellipse([x - lw / 2, y - lw / 2, x + lw / 2, y + lw / 2], fill=fg)
+
+    return _nav_icon_pair(_draw, target_box, scale, dark_mode)
+
+
 def generate_more_icon_pil(size=(18, 18), scale: int = 4, dark_mode: bool = False):
     """Returns `(pil_normal, pil_hover)` horizontal three-dots ("more") icons for the settings button."""
     w, h = size[0] * scale, size[1] * scale
@@ -318,6 +343,7 @@ def get_dropdown_arrow_url(arrow_path: Path, dark_mode: bool = False) -> str:
 
 __all__ = [
     "generate_body_icons_pil",
+    "generate_diagnostics_icons_pil",
     "generate_more_icon_pil",
     "generate_pscam_icons_pil",
     "generate_reload_icon_pil",

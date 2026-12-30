@@ -24,11 +24,34 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="store_true", help="Print version and exit")
     p.add_argument("--preview", action="store_true", help="Open directly on Camera Preview (default)")
     p.add_argument("--body", action="store_true", help="Open directly on ONNX Body Tracking")
+    p.add_argument("--diagnostics", action="store_true", help="Open directly on Diagnostics")
+    p.add_argument("--diagnose", action="store_true",
+                   help="Run the full check without a window, print the report and save it to the logs folder")
     p.add_argument("--status", action="store_true", help="Print hardware, WinUSB driver, and firmware status as JSON")
     p.add_argument("--install-driver", action="store_true", help="Install or repair the WinUSB driver (UAC prompt)")
     p.add_argument("--uninstall-driver", action="store_true", help="Uninstall LPSCam's WinUSB driver package")
     p.add_argument("--ensure-firmware", action="store_true", help="Download and SHA-256 verify OV580 firmware.bin")
     return p
+
+
+def _run_diagnose() -> int:
+    """Full check for when the window does not open. Exit code 0 unless a check failed."""
+    from lpscam_sdk import create_camera_backend, get_logs_dir, open_in_shell
+    from lpscam_sdk import diagnostics as diag
+
+    facts = diag.collect_facts()
+    checks = diag.quick_checks(facts)
+    if (facts.get("hardware") or {}).get("state") == "READY":
+        checks += diag.stream_checks(diag.run_stream_test(create_camera_backend))
+    report = diag.build_report(facts, checks, app_version=WINDOW_TITLE)
+    path = get_logs_dir() / "lpscam_diagnostics.txt"
+    path.write_text(report, encoding="utf-8")
+    if sys.stdout is not None:
+        print(report)
+        print(f"Saved to: {path}")
+    else:
+        open_in_shell(path)  # LPSCamViewer.exe has no console of its own
+    return 1 if diag.overall_status(checks) == diag.FAIL else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -48,6 +71,9 @@ def main(argv: list[str] | None = None) -> int:
         }
         print(json.dumps(payload, indent=2))
         return 0
+
+    if args.diagnose:
+        return _run_diagnose()
 
     if args.ensure_firmware:
         from lpscam_sdk import PS4FirmwareManager
@@ -77,6 +103,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.body and not args.preview:
         initial_page = "body"
+    elif args.diagnostics and not args.preview:
+        initial_page = "diagnostics"
     else:
         initial_page = "preview"
     return launch_app(initial_page=initial_page)
