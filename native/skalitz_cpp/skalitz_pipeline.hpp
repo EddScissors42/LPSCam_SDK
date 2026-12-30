@@ -163,6 +163,8 @@ public:
     double energy_deadzone_rad() const { return energy_deadzone_rad_; }
     double energy_fast_keep() const { return energy_fast_keep_; }
     void set_root_sway_enabled(bool on) { root_.config().root_sway_enabled = on; }
+    /// Milliseconds spent refining the mask in the last process() (part of its total).
+    double mask_ms() const { return mask_ms_; }
     void set_identity_lock_enabled(bool on) { identity_enabled_ = on; if (!on) identity_.reset(); }
 
     /*
@@ -183,6 +185,7 @@ public:
         uint8_t mask_pid = 1u
     ) {
         if (mask_pid == 0u) mask_pid = 1u;
+        mask_ms_ = 0.0;
         const auto t_start = std::chrono::steady_clock::now();
         double dt = 1.0 / 60.0;
         double dt_raw = dt;
@@ -216,7 +219,7 @@ public:
                 auto snap = energy_meter_.decay_no_body(dt);
                 slot.energy_raw  = static_cast<float>(snap.mean_rad_s);
                 slot.energy_norm = static_cast<float>(std::clamp(snap.energy_factor, 0.0, 1.0));
-                mask_refiner_.refine(slot, mask_320x240, mask_pid);
+                refine_mask(slot, mask_320x240, mask_pid);
                 conf_hold_.apply(slot, dt, nullptr, /*coasting=*/true);
             } else {
                 // Python reset_transient: what was learned about this dancer (body, scale, pitch, arm depth bias,
@@ -230,7 +233,7 @@ public:
                 pending_dt_s_ = 0.0;
                 conf_hold_.reset();
                 energy_meter_.decay_no_body(dt);
-                mask_refiner_.refine(slot, mask_320x240, mask_pid);
+                refine_mask(slot, mask_320x240, mask_pid);
             }
             return;
         }
@@ -400,7 +403,7 @@ public:
         }
 
         // 9. Refine 320x240 silhouette mask (morphological close/open + fallback)
-        mask_refiner_.refine(slot, mask_320x240, mask_pid);
+        refine_mask(slot, mask_320x240, mask_pid);
 
         // 8. Update PersonLock (inertial velocity history, re-entry LERP, YUY2 torso appearance signature)
         person_lock_.record_valid(slot, mask_320x240, right_yuy2, width, height, dt);
@@ -556,6 +559,13 @@ private:
     LimbEnergyScalerCpp         limb_scaler_;
     InertialCoastingFilterCpp   person_lock_;
     DancerIdentityGateCpp       identity_;
+    void refine_mask(const LPSCamBodySlot& slot, uint8_t* mask, uint8_t pid) {
+        const auto t0 = std::chrono::steady_clock::now();
+        mask_refiner_.refine(slot, mask, pid);
+        mask_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    double                      mask_ms_ = 0.0;
     SilhouetteMaskRefinerCpp    mask_refiner_;
     LimbDepthFusionCpp          limb_depth_;
     ConfidenceHoldCpp           conf_hold_;

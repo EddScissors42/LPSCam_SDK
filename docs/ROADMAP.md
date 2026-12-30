@@ -67,7 +67,8 @@ O **LPSCam SDK** é uma plataforma nativa e independente para a **PlayStation 4 
 - **Em aberto:**
   - Validação ao vivo com 1 e 2 pessoas (slots num cruzamento, sem duplicata, máscara sem engolir o parceiro) e medida dos Hz reais por corpo na CPU (`--log-body-timing`).
   - Comparação do detector com o `pose_detector.tflite` do MediaPipe numa imagem real de pessoa (não feita: não havia imagem de teste). O pré-processamento usa amostragem por vizinho mais próximo, e o MediaPipe usa bilinear.
-  - Sala vazia: a busca na imagem inteira roda todo quadro (como antes) e o detector a cada 0,30 s.
+  - Sala vazia: a busca na imagem inteira roda todo quadro (como antes) e o detector a cada 0,30 s (0,60 s se o PC não estiver dando conta, `QualityGovernor`).
+  - 3P/4P: o controle de qualidade só mexe no detector. Com mais corpos, o que pesa são os landmarks, e o corte útil seria revezar os recortes (`FairShareScheduler` já aceita menos `Run`s que corpos).
   - No cruzamento os tracks vivos não são reancorados pela detecção; a similaridade de reentrada (Bhattacharyya Y/U/V) ainda não foi ajustada em roupas reais; o travamento ao criar a sessão DirectML do detector não tem causa conhecida.
   - Política de jogo (admissão por movimento, fantasmas) fica fora do SDK, no cliente.
 

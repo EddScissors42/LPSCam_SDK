@@ -1059,6 +1059,71 @@ static int fallback_regression(bool with_detector) {
 }
 
 /*
+ * MultiBodyTracker::set_quality_level: the same scripted scenes at level 0 and 1 (the level is set at frame 60, once
+ * everybody is tracked). Prints per scene and level: frames whose bodies equal level 0 byte for byte, frames whose mask
+ * differs, frames where a body's own chest carries another value than its slot's, and detector runs after frame 60.
+ *   solo   one person walks slowly          duo    two people apart
+ *   cross  two people walk past each other  lost   the second of two is hidden for 0.4 s (still coasting)
+ */
+static int quality_levels() {
+    namespace mbt = lpscam::mbt;
+    (void)read_numbers();
+    static const char* const scenes[] = { "solo", "duo", "cross", "lost" };
+    const uint32_t W = 320, H = 200;
+    constexpr int kFrames = 240;
+    std::printf("{");
+    for (int sc = 0; sc < 4; ++sc) {
+        std::vector<std::array<LPSCamBodySlot, mbt::kMaxBodies>> ref;
+        std::vector<std::vector<uint8_t>> ref_mask;
+        std::printf("%s\"%s\":[", sc ? "," : "", scenes[sc]);
+        for (int level = 0; level <= 1; ++level) {
+            NoDetectorBackend be;
+            be.with_detector = true;
+            be.inner.people[0] = { true, 0.30f, 0.95f, 60, 200 };
+            be.inner.people[1] = { sc != 0, 0.70f, 0.90f, 200, 60 };
+            auto tracker = std::make_unique<mbt::MultiBodyTracker>(2);
+            std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u), mask(LPSCAM_MASK_BYTES, 0u);
+            int equal = 0, mask_diff = 0, wrong = 0, runs0 = 0, both = 0;
+            for (int k = 0; k < kFrames; ++k) {
+                if (k == 60) { tracker->set_quality_level(level); runs0 = be.detector_runs; }
+                auto& P = be.inner.people;
+                const float walk = k < 60 ? 0.0f : (std::min)(1.0f, static_cast<float>(k - 60) / 150.0f);
+                if (scenes[sc][0] == 's') P[0].cx = 0.30f + 0.4f * walk;
+                if (scenes[sc][0] == 'c') { P[0].cx = 0.30f + 0.4f * walk; P[1].cx = 0.70f - 0.4f * walk; }
+                if (scenes[sc][0] == 'l') P[1].visible = !(k >= 120 && k < 132);
+                be.inner.render(frame, W, H);
+                mbt::FrameView fv;
+                fv.left = frame.data(); fv.right = frame.data(); fv.width = W; fv.height = H;
+                fv.timestamp_s = 30.0 + k / 30.0;
+                fv.synthetic = true;
+                mbt::TrackerOutput out;
+                tracker->process(be, fv, out, mask.data());
+                if (level == 0) { ref.push_back(out.slots); ref_mask.push_back(mask); }
+                const auto& r = ref[static_cast<size_t>(k)];
+                equal += std::memcmp(r.data(), out.slots.data(), sizeof(LPSCamBodySlot) * r.size()) == 0 ? 1 : 0;
+                mask_diff += mask != ref_mask[static_cast<size_t>(k)] ? 1 : 0;
+                both += out.tracked_mask == (sc ? 3u : 1u) ? 1 : 0;
+                const bool apart = std::fabs(P[0].cx - P[1].cx) > 0.30f || sc == 0;
+                for (int s = 0; s < mbt::kMaxBodies && k >= 60 && apart; ++s) {
+                    const auto& b = out.slots[static_cast<size_t>(s)];
+                    if (!b.tracked) continue;
+                    const float cx = 0.5f * (b.landmarks[11].x + b.landmarks[12].x), cy = b.landmarks[11].y + 0.03f;
+                    const size_t at = static_cast<size_t>(cy * LPSCAM_MASK_HEIGHT) * LPSCAM_MASK_WIDTH +
+                                      static_cast<size_t>(cx * LPSCAM_MASK_WIDTH);
+                    wrong += mask[at] != static_cast<uint8_t>(s + 1) ? 1 : 0;
+                }
+            }
+            std::printf("%s{\"frames\":%d,\"equal\":%d,\"mask_diff\":%d,\"wrong_chest\":%d,\"all_tracked\":%d,"
+                        "\"detector_runs\":%d}", level ? "," : "", kFrames, equal, mask_diff, wrong, both,
+                        be.detector_runs - runs0);
+        }
+        std::printf("]");
+    }
+    std::printf("}\n");
+    return 0;
+}
+
+/*
  * The tracker keeps the raw visibility for its own consumers (mask ownership, duplicate release, re-entry) and
  * publishes the held one: one person, left wrist raw 0.2 on frames 40-45 (a 200 ms dip at 30 FPS).
  * Prints per dip frame the published and the tracker-internal (t.slot / last_live) left-wrist visibility.
@@ -1619,6 +1684,7 @@ static int run_ssd_anchors() {
 #include "parity/pipeline_checks.hpp"
 #include "parity/sensor_clock_feed.hpp"
 #include "parity/body_pacer_feed.hpp"
+#include "parity/quality_governor_feed.hpp"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -1677,6 +1743,8 @@ int main(int argc, char** argv) {
     if (mode == "--feed-pipeline") return feed_pipeline();
     if (mode == "--feed-sensor-clock") return feed_sensor_clock();
     if (mode == "--feed-body-pacer") return feed_body_pacer();
+    if (mode == "--feed-quality-governor") return feed_quality_governor();
+    if (mode == "--test-quality-levels") return feed::quality_levels();
     if (mode == "--test-pipeline-live") return pipeline_checks::run();
     return 2;
 }

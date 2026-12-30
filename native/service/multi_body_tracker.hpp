@@ -69,6 +69,8 @@ inline constexpr int kMaxBodies = static_cast<int>(LPSCAM_MAX_BODIES);
 inline constexpr int kPhaseLimit = 2;
 
 inline constexpr double kDetectorIntervalS  = 0.30;   // SOLO_2P_PROBE_INTERVAL_S
+inline constexpr double kDetectorSlowS      = 0.60;   // quality level 1: search for a new body, in a calm scene
+inline constexpr double kLostSearchSlowS    = 0.10;   // quality level 1: search for a lost one (level 0: every frame)
 inline constexpr int    kConfirmHits        = 2;      // SOLO_2P_PROBE_CONFIRM
 inline constexpr int    kMaxDetections      = 6;
 inline constexpr float  kPendingMatchIou    = 0.30f;
@@ -752,6 +754,7 @@ struct TrackerStats {
     uint32_t det_runs = 0;
     double   det_ms = 0.0;
     double   skalitz_ms = 0.0;   // SkalitzPipelineCpp::process (stereo + filters), wall time
+    double   mask_ms = 0.0;      // silhouettes: build + refine + ownership + composition (refine is in skalitz_ms too)
     uint32_t body_frames = 0;    // sum over frames of the tracked bodies
     uint32_t implausible = 0;    // poses rejected by the plausibility gate
     uint32_t duplicate_poses = 0;  // second poses on one person (pose NMS)
@@ -839,6 +842,14 @@ public:
         for (auto& t : tracks_) t.pipeline->set_features(on);
     }
 
+    /*
+     * Work to shed when the PC cannot keep up (quality_governor.hpp): 0 = none, 1 = the person detector runs less often
+     * (half as often while nobody was lost lately and no newcomer waits for confirmation). Landmarks, filters, stereo
+     * and silhouettes are the same at every level.
+     */
+    void set_quality_level(int level) { quality_ = level; }
+    int  quality_level() const { return quality_; }
+
     int phase_limit() const { return phase_limit_; }
     const Track& track(int s) const { return tracks_[static_cast<size_t>(s)]; }
     const ReentryMemory& memory(int s) const { return memory_[static_cast<size_t>(s)]; }
@@ -861,6 +872,7 @@ public:
         sched_.reset();
         id_counter_ = 0u;
         last_det_s_ = -1e9;
+        last_loss_s_ = -1e9;
         loss_flag_ = false;
         has_v_off_ = false;
         v_off_ = 0.0;
@@ -901,7 +913,9 @@ public:
                 mp[static_cast<size_t>(i)] = t.mask.data();
             }
         }
+        const auto t0 = Clock::now();
         if (out_mask) compose_masks(sp, mp, out_mask);
+        stats_.mask_ms += ms_since(t0);
         ++stats_.frames;
         for (int i = 0; i < kMaxBodies; ++i) stats_.body_frames += (out.tracked_mask >> i) & 1u;
         return true;
@@ -941,6 +955,7 @@ private:
         t.pipeline->process(f.left, f.right, f.width, f.height, f.timestamp_s, t.slot, t.mask.data(), f.synthetic,
                             static_cast<uint8_t>(s + 1));
         stats_.skalitz_ms += ms_since(t0);
+        stats_.mask_ms += t.pipeline->mask_ms();
         v_off_ = t.pipeline->stereo_vertical_offset_px();
         has_v_off_ = true;
         if (t.slot.tracked) {
@@ -1086,7 +1101,9 @@ private:
         for (int o = 0; o < kMaxBodies; ++o) {
             if (o != s && std::isfinite(shoulders_x[static_cast<size_t>(o)])) others[static_cast<size_t>(n++)] = shoulders_x[static_cast<size_t>(o)];
         }
+        const auto t0 = Clock::now();
         t.silhouette.build(c.prob.data(), shoulder_mid_x(c.slot), others.data(), n, crowded, t.mask.data());
+        stats_.mask_ms += ms_since(t0);
     }
 
     /*
@@ -1251,8 +1268,12 @@ private:
         // While nobody is tracked the full-frame search (step 3b) finds the first body; the detector only adds
         // the others, so it keeps its 0.30 s cadence. A lost track among 2+ needs it to re-anchor (step 2).
         const bool can_take = n_tracks < phase_limit_;
-        const bool det_due = (can_take && (now - last_det_s_ >= kDetectorIntervalS || loss_flag_)) ||
-                             (any_lost && n_tracks >= 2);
+        const bool slow = quality_ >= 1;
+        const double since_det = now - last_det_s_;
+        const bool calm = pending_.empty() && now - last_loss_s_ > kWarmReacquireS;
+        const bool det_due = (can_take && (since_det >= (slow && calm ? kDetectorSlowS : kDetectorIntervalS) || loss_flag_)) ||
+                             (any_lost && n_tracks >= 2 && (!slow || since_det >= kLostSearchSlowS));
+        if (any_lost) last_loss_s_ = now;
         if (det_due) {
             float dms = 0.0f;
             n_dets = be.detect(f, dets.data(), kMaxDetections, dms);
@@ -1389,10 +1410,12 @@ private:
         //    tracks at the limit. Re-seeding live tracks from it is future work (crop_scheduler crossover).
         n_tracks = occupied_count();
         if (n_tracks >= 2) {
+            const auto t0 = Clock::now();
             for (int s = 0; s < kMaxBodies; ++s) {
                 Track& t = tracks_[static_cast<size_t>(s)];
                 if (t.occupied && t.slot.tracked) owner_.apply(t.slot, t.mask.data());
             }
+            stats_.mask_ms += ms_since(t0);
         }
         return true;
     }
@@ -1611,6 +1634,8 @@ private:
     TrackerStats                          stats_{};
 
     int      phase_limit_ = kPhaseLimit;
+    double   last_loss_s_ = -1e9;   // last frame with a track out of view
+    int      quality_ = 0;          // set_quality_level, kept across reset()
     uint32_t id_counter_ = 0u;
     double   last_det_s_ = -1e9;
     double   last_frame_s_ = -1e9;

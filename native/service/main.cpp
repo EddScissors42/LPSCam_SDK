@@ -40,6 +40,7 @@
 #include "onnx_backend.hpp"
 #include "pose_detector.hpp"
 #include "multi_body_tracker.hpp"
+#include "quality_governor.hpp"
 
 using namespace lpscam;
 
@@ -54,6 +55,8 @@ bool                  g_force_real_onnx = false;
 uint32_t              g_synthetic_bodies = 0;       // --test-synthetic-bodies=N (1..4): synthetic multi-body path
 double                g_synthetic_drop_after_s = 0; // --test-synthetic-drop-after=S: the last synthetic body leaves
 uint32_t              g_synthetic_phase_limit = 0;  // --test-synthetic-phase-limit=K (1..4): tracker limit (default N)
+double                g_synthetic_load_ms = 0.0;    // --test-synthetic-load=MS[:SECONDS]: extra cost of a frame (quality control)
+double                g_synthetic_load_s = 0.0;     //   for the first SECONDS only (0 = always)
 bool                  g_log_body_timing = false;    // --log-body-timing: per-second body loop summary
 bool                  g_managed_mode = false;
 bool                  g_shm_uses_global = false;
@@ -780,16 +783,17 @@ private:
 /* --log-body-timing: one line per second with the body loop's cost split. */
 class BodyTimingLog {
 public:
-    void tick(mbt::MultiBodyTracker& tr) {
+    void tick(mbt::MultiBodyTracker& tr, double work_ms) {
         if (!g_log_body_timing) return;
+        work_ms_ += work_ms;
         const uint64_t now = monotonic_us();
-        if (t0_us_ == 0u) { t0_us_ = now; tr.clear_stats(); return; }
+        if (t0_us_ == 0u) { t0_us_ = now; work_ms_ = 0.0; tr.clear_stats(); return; }
         if (now - t0_us_ < 1000000u) return;
         const mbt::TrackerStats& st = tr.stats();
         const double secs = static_cast<double>(now - t0_us_) * 1e-6;
         const double frames = st.frames > 0u ? static_cast<double>(st.frames) : 1.0;
         service_log("[LPSCamBody] timing: %.1f fps bodies=%.2f roi=%.2f ms x%.2f/frame det=%.2f ms x%u "
-                    "skalitz=%.2f ms/frame (stereo+filters) mode=%s",
+                    "skalitz=%.2f ms/frame (stereo+filters) mask=%.2f ms/frame work=%.2f ms/frame mode=%s",
                     static_cast<double>(st.frames) / secs,
                     static_cast<double>(st.body_frames) / frames,
                     st.roi_runs ? st.roi_ms / st.roi_runs : 0.0,
@@ -797,13 +801,17 @@ public:
                     st.det_runs ? st.det_ms / st.det_runs : 0.0,
                     st.det_runs,
                     st.skalitz_ms / frames,
+                    st.mask_ms / frames,
+                    work_ms_ / frames,
                     tr.fallback_mode() ? "single-body" : "multi-body");
         tr.clear_stats();
+        work_ms_ = 0.0;
         t0_us_ = now;
     }
 
 private:
     uint64_t t0_us_ = 0u;
+    double   work_ms_ = 0.0;
 };
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -923,6 +931,32 @@ static skalitz::PipelineFeaturesCpp load_skalitz_features() {
 
 static double monotonic_s() { return static_cast<double>(monotonic_us()) * 1e-6; }
 
+// Sheds secondary work while a frame costs more than the PC can give (quality_governor.hpp). LPSCAM_QUALITY_GOVERNOR=0
+// keeps everything on.
+class QualityControl {
+public:
+    QualityControl() {
+        wchar_t buf[8] = {};
+        const DWORD n = GetEnvironmentVariableW(L"LPSCAM_QUALITY_GOVERNOR", buf, 8);
+        on_ = !(n == 1u && buf[0] == L'0');
+        service_log("[LPSCamBody] automatic quality: %s", on_ ? "on" : "off (LPSCAM_QUALITY_GOVERNOR=0)");
+    }
+
+    void frame(mbt::MultiBodyTracker& tracker, double work_ms) {
+        if (!on_) return;
+        const int before = governor_.level();
+        if (!governor_.frame(monotonic_s(), work_ms)) return;
+        static const char* const what[] = { "everything on", "person search slowed down" };
+        tracker.set_quality_level(governor_.level());
+        service_log("[LPSCamBody] quality level %d -> %d (%s): %.1f ms per frame, budget %.1f ms", before,
+                    governor_.level(), what[governor_.level()], governor_.average_ms(), QualityGovernor::kBudgetMs);
+    }
+
+private:
+    bool            on_ = true;
+    QualityGovernor governor_;
+};
+
 static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping, lpscam::BodyPacer& pacer) {
     std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
     SyntheticBodyBackend be(g_synthetic_bodies);
@@ -944,7 +978,9 @@ static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping, l
     uint64_t ts_us = 0;
     const uint64_t start_us = monotonic_us();
     BodyTimingLog timing;
+    QualityControl quality;
     while (!g_body_stop.load() && !g_shutdown.load()) {
+        const uint64_t work_t0 = monotonic_us();
         if (!copy_latest_stereo_yuy2_from_shm(last_vseq, left_yuy2, right_yuy2, w, h, ts_us)) {
             Sleep(4);
             continue;
@@ -967,7 +1003,12 @@ static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping, l
             publish_bodies_to_shm(out.slots.data(), mask_buf.data(), last_vseq, ts_us, LPSCAM_PROVIDER_SYNTHETIC,
                                   out.inference_ms, true, true);
         }
-        timing.tick(*tracker);
+        if (g_synthetic_load_ms > 0.0 && (g_synthetic_load_s <= 0.0 || elapsed_s < g_synthetic_load_s)) {
+            Sleep(static_cast<DWORD>(g_synthetic_load_ms));
+        }
+        const double work_ms = static_cast<double>(monotonic_us() - work_t0) * 1e-3;
+        quality.frame(*tracker, work_ms);
+        timing.tick(*tracker, work_ms);
     }
     reset_body_shm_idle();
     g_body_init_state.store(0);
@@ -1051,8 +1092,10 @@ static void run_body_tracking_loop() {
     uint32_t w = 0, h = 0;
     uint64_t ts_us = 0;
     BodyTimingLog timing;
+    QualityControl quality;
 
     while (!g_body_stop.load() && !g_shutdown.load()) {
+        const uint64_t work_t0 = monotonic_us();
         if (!copy_latest_stereo_yuy2_from_shm(last_vseq, left_yuy2, right_yuy2, w, h, ts_us)) {
             Sleep(4);
             continue;
@@ -1072,7 +1115,9 @@ static void run_body_tracking_loop() {
             publish_bodies_to_shm(out.slots.data(), mask_buf.data(), last_vseq, ts_us, backend.provider_id(),
                                   out.inference_ms, false, true);
         }
-        timing.tick(*tracker);
+        const double work_ms = static_cast<double>(monotonic_us() - work_t0) * 1e-3;
+        quality.frame(*tracker, work_ms);
+        timing.tick(*tracker, work_ms);
     }
 
     reset_body_shm_idle();
@@ -2058,6 +2103,12 @@ int wmain(int argc, wchar_t** argv) {
         } else if (arg.rfind(L"--test-synthetic-phase-limit=", 0) == 0) {
             const long k = std::wcstol(arg.c_str() + 29, nullptr, 10);
             g_synthetic_phase_limit = static_cast<uint32_t>(std::clamp(k, 1L, static_cast<long>(LPSCAM_MAX_BODIES)));
+        } else if (arg.rfind(L"--test-synthetic-load=", 0) == 0) {
+            wchar_t* end = nullptr;
+            const double ms = std::wcstod(arg.c_str() + 22, &end);
+            const double secs = end && *end == L':' ? std::wcstod(end + 1, nullptr) : 0.0;
+            g_synthetic_load_ms = std::isfinite(ms) ? std::clamp(ms, 0.0, 1000.0) : 0.0;
+            g_synthetic_load_s = std::isfinite(secs) && secs > 0.0 ? secs : 0.0;
         } else if (arg == L"--log-body-timing") {
             g_log_body_timing = true;
         } else if (arg == L"--managed") {

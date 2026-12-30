@@ -295,6 +295,20 @@ class TestSyntheticMultiBodyService(unittest.TestCase):
         self.assertGreaterEqual(same, 20)
         self.assertIn("LPSCAM_BODY_HZ=0", svc.stderr)
 
+    def test_quality_drops_under_load_and_comes_back(self):
+        with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=2", "--test-synthetic-load=45:4"]) as svc:
+            got = svc.frames(8.5)
+        log = [ln.split("quality level ")[1] for ln in svc.stderr.splitlines() if "quality level" in ln]
+        self.assertEqual([ln[:6] for ln in log], ["0 -> 1", "1 -> 0"], svc.stderr[-1500:])
+        self.assertTrue(all(bf["tracked_mask"] == 0b11 for bf, _ in got[-60:]))
+
+    def test_quality_control_can_be_switched_off(self):
+        with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=2", "--test-synthetic-load=45"],
+                               {"LPSCAM_QUALITY_GOVERNOR": "0"}) as svc:
+            svc.frames(3.5)
+        self.assertNotIn("quality level", svc.stderr)
+        self.assertIn("automatic quality: off", svc.stderr)
+
     def test_energy_shaping_default_profile_logged(self):
         """Every service pipeline gets the open-range profile (x0.5 slow -> x1.0 fast) unless env overrides it."""
         with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=2"]) as svc:
@@ -605,6 +619,21 @@ class TestMultiBodyParity(unittest.TestCase):
         self.assertEqual(res["phase_limit"], 2)
         self.assertGreater(res["detector_runs"], 0)
         self._check_solo(res)
+
+    def test_quality_level_never_touches_skeleton_or_silhouette(self):
+        """parity_cli --test-quality-levels: the same scenes at level 0 and 1 (see quality_levels in parity_cli.cpp)."""
+        res = _run_feed(self.cli, "--test-quality-levels", [0])
+        self.assertEqual(set(res), {"solo", "duo", "cross", "lost"})
+        for scene, (zero, one) in res.items():
+            with self.subTest(scene=scene):
+                self.assertGreater(zero["all_tracked"], 170)
+                self.assertEqual(one["equal"], one["frames"], "the bodies are those of level 0, byte for byte")
+                self.assertEqual((one["mask_diff"], one["wrong_chest"]), (0, 0))
+                self.assertLessEqual(one["detector_runs"], zero["detector_runs"])
+        solo, lost = res["solo"], res["lost"]
+        self.assertAlmostEqual(solo[1]["detector_runs"], solo[0]["detector_runs"] / 2, delta=2)
+        self.assertLess(lost[1]["detector_runs"], lost[0]["detector_runs"] / 2)
+        self.assertGreater(lost[1]["detector_runs"], 0, "a lost body is still searched for")
 
     def test_tracker_consumers_see_raw_confidence(self):
         """
