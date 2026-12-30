@@ -217,7 +217,7 @@ public:
                 slot.energy_raw  = static_cast<float>(snap.mean_rad_s);
                 slot.energy_norm = static_cast<float>(std::clamp(snap.energy_factor, 0.0, 1.0));
                 mask_refiner_.refine(slot, mask_320x240, mask_pid);
-                conf_hold_.apply(slot, dt);
+                conf_hold_.apply(slot, dt, nullptr, /*coasting=*/true);
             } else {
                 // Python reset_transient: what was learned about this dancer (body, scale, pitch, arm depth bias,
                 // colours, room depth) survives, only the motion state goes.

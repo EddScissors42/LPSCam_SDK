@@ -15,13 +15,15 @@
  *              kFrameMargin outside the image, or a network confidence below kLostConf, judged on the
  *              `observed` value the backend gave before any filter floor) publishes the raw value at once, so a
  *              real loss still drops immediately.
- * The published value is never below the raw value and never above 1. Only the published confidence is changed;
- * every filter stage of the pipeline runs on the raw value. reset() on slot release / pipeline reset.
+ *   - coasting: no detection in this frame. Time passes, but the coasting's confidence floor (person_lock.hpp,
+ *              0.38) never raises a joint: one nobody was seeing must not turn Tracked because the body was lost.
+ * With a detection, the published value is never below the raw value; it is never above 1. Only the published
+ * confidence is changed; every filter stage of the pipeline runs on the raw value. reset() on slot release / pipeline reset.
  * raw(j) keeps the value each apply() replaced, so a consumer outside the pipeline (the service's
  * MultiBodyTracker: mask ownership, duplicate release, re-entry) can go on working on the raw value too.
  *
- * The Python reference (LegacyPSCam_Sensor/skalitz) has no general counterpart: it publishes the raw value and only
- * holds live crossed arms at >= 0.42 (arm_guards.py) for the same game-side reason.
+ * The Python reference is LegacyPSCam_Sensor/skalitz/kinematics/confidence_hold.py (same rules and constants, on the
+ * 25 Kinect joints).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -58,9 +60,10 @@ public:
     /*
      * Applies the hold to slot.landmarks[*].visibility in place (raw in, published out). `observed` is the network
      * confidence of this frame before the pipeline's floors (the hidden-arm floor would otherwise make a joint the
-     * network no longer sees look "estimated"); null = judge loss on the slot's own value.
+     * network no longer sees look "estimated"); null = judge loss on the slot's own value. `coasting`: see above.
      */
-    void apply(LPSCamBodySlot& slot, double dt_sec, const std::array<float, kJoints>* observed = nullptr) {
+    void apply(LPSCamBodySlot& slot, double dt_sec, const std::array<float, kJoints>* observed = nullptr,
+               bool coasting = false) {
         const double dt = std::isfinite(dt_sec) ? std::clamp(dt_sec, 0.0, 0.25) : (1.0 / 60.0);
         const double keep = std::exp(-dt / kReleaseTauS);
         for (int j = 0; j < kJoints; ++j) {
@@ -71,6 +74,7 @@ public:
             const bool finite = std::isfinite(raw) && std::isfinite(l.x) && std::isfinite(l.y);
             if (!std::isfinite(raw)) raw = 0.0f;
             raw = std::clamp(raw, 0.0f, 1.0f);
+            if (coasting) raw = (std::min)(raw, held_[k]);
             const bool in_frame = finite && l.x >= -kFrameMargin && l.x <= 1.0f + kFrameMargin &&
                                   l.y >= -kFrameMargin && l.y <= 1.0f + kFrameMargin;
             const float seen = observed ? (*observed)[k] : raw;

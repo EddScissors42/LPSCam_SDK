@@ -768,7 +768,8 @@ class TestSkalitzCppParity(unittest.TestCase):
         self.assertLess(cpp["hidden_hand_offset_err"], 1e-3)
 
     # ------------------------------------------------------------------------------- published confidence hold
-    # No Python counterpart (the reference publishes the raw value), so these are invariant tests. The game maps
+    # Invariant tests of the C++ side; the Python side (skalitz/kinematics/confidence_hold.py, same rules) has its own
+    # in LegacyPSCam_Sensor/tests/test_confidence_hold.py. The game maps
     # confidence to a Kinect TrackingState (Tracked at >= 0.3 natively and in PSCamera10.dll's
     # LPSCam_ReadKinectBodies) and zeroes a joint's energy when it drops out of Tracked, so a short dip must stay
     # well above that (these tests keep it above 0.5).
@@ -845,6 +846,9 @@ class TestSkalitzCppParity(unittest.TestCase):
         coast_end = tr.index(0, 220)
         # Coasting lasts 450 ms (Python on the PS4 Camera): 0.25 s of hold, then 0.2 s of decay
         self.assertLess(sh[coast_end - 1], 0.55)
+        # The coasting's 0.38 floor must not turn a barely seen ankle into Tracked (>= 0.30)
+        self.assertGreaterEqual(cpp["ankle"][140], 0.949)
+        self.assertTrue(all(v < 0.30 for v in cpp["ankle"][200:coast_end]), cpp["ankle"][195:coast_end])
 
     # ------------------------------------------------------------------------------------------------ F7: identity
 

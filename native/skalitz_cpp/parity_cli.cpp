@@ -1557,7 +1557,7 @@ static int run_confidence_hold_pipeline() {
     std::vector<uint8_t> mask(LPSCAM_MASK_BYTES, 0u);
     const double dt = 1.0 / 60.0;
     double t_s = 5.0;
-    std::vector<double> wrist, shoulder;
+    std::vector<double> wrist, shoulder, ankle;
     std::vector<int> tracked;
     for (int f = 0; f < 280; ++f) {
         LPSCamBodySlot slot{};
@@ -1574,6 +1574,7 @@ static int run_confidence_hold_pipeline() {
         else if (f >= 90 && f < 100) wv = 0.02f;
         else if (f >= 130 && f < 190) wv = 0.25f;
         slot.landmarks[lm::LEFT_WRIST].visibility = wv;
+        if (f >= 150) slot.landmarks[lm::LEFT_ANKLE].visibility = 0.2f;   // barely seen until the body is lost
         slot.tracked = (f < 220) ? 1u : 0u;
         slot.presence_score = 0.95f;
         slot.depth_m = 2.2f;
@@ -1581,9 +1582,12 @@ static int run_confidence_hold_pipeline() {
         t_s += dt;
         wrist.push_back(slot.tracked ? slot.landmarks[lm::LEFT_WRIST].visibility : 0.0);
         shoulder.push_back(slot.tracked ? slot.landmarks[lm::LEFT_SHOULDER].visibility : 0.0);
+        ankle.push_back(slot.tracked ? slot.landmarks[lm::LEFT_ANKLE].visibility : 0.0);
         tracked.push_back(static_cast<int>(slot.tracked));
     }
-    std::printf("{\"wrist\":");
+    std::printf("{\"ankle\":");
+    feed::print_doubles(ankle.data(), static_cast<int>(ankle.size()));
+    std::printf(",\"wrist\":");
     feed::print_doubles(wrist.data(), static_cast<int>(wrist.size()));
     std::printf(",\"shoulder\":");
     feed::print_doubles(shoulder.data(), static_cast<int>(shoulder.size()));
