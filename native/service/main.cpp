@@ -596,6 +596,21 @@ static void fill_synthetic_body(uint32_t tick, LPSCamBodySlot& slot, uint8_t* ma
     }
 }
 
+/*
+ * Waits until a video frame past `last_video_seq` may be there (or 20 ms, so the stop flags are seen). Sleep(4) took
+ * up to a whole 15.6 ms timer tick: at 60 fps the body then came a frame late whenever the tracker was faster than
+ * the camera. Same tick protocol as PSCamera10.dll (lpscam_ipc.h).
+ */
+static void wait_for_new_video(uint64_t last_video_seq) {
+    const uint64_t seen = g_hdr ? __atomic_load_n(&g_hdr->seq, __ATOMIC_ACQUIRE) : 0u;
+    if (seen != 0u && (seen & 1u) == 0u && seen != last_video_seq) {
+        Sleep(1);   // already there but not usable (torn copy, no picture size yet): try again soon, never spin
+        return;
+    }
+    const unsigned want = (seen & 1u) != 0u ? LPSCAM_TICK_INDEX(seen + 1u) : 1u - LPSCAM_TICK_INDEX(last_video_seq);
+    if (!g_ev_video_tick[want] || WaitForSingleObject(g_ev_video_tick[want], 20) == WAIT_FAILED) Sleep(4);
+}
+
 static bool copy_latest_stereo_yuy2_from_shm(
     uint64_t& last_video_seq,
     std::vector<uint8_t>& left_dst,
@@ -982,7 +997,7 @@ static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping, l
     while (!g_body_stop.load() && !g_shutdown.load()) {
         const uint64_t work_t0 = monotonic_us();
         if (!copy_latest_stereo_yuy2_from_shm(last_vseq, left_yuy2, right_yuy2, w, h, ts_us)) {
-            Sleep(4);
+            wait_for_new_video(last_vseq);
             continue;
         }
         const double elapsed_s = static_cast<double>(monotonic_us() - start_us) * 1e-6;
@@ -1056,7 +1071,7 @@ static void run_body_tracking_loop() {
                     publish_bodies_to_shm(slots, mask_buf.data(), cur_vseq, ts_us, LPSCAM_PROVIDER_SYNTHETIC, 1.5f, true, true);
                 }
             } else {
-                Sleep(8);
+                wait_for_new_video(last_vseq);
             }
         }
         reset_body_shm_idle();
@@ -1097,7 +1112,7 @@ static void run_body_tracking_loop() {
     while (!g_body_stop.load() && !g_shutdown.load()) {
         const uint64_t work_t0 = monotonic_us();
         if (!copy_latest_stereo_yuy2_from_shm(last_vseq, left_yuy2, right_yuy2, w, h, ts_us)) {
-            Sleep(4);
+            wait_for_new_video(last_vseq);
             continue;
         }
         mbt::FrameView fv;
@@ -1427,7 +1442,6 @@ static void run_real_ov580_capture_loop() {
         }
 
         const uint32_t frame_cap = sess.geom.frame_bytes();
-        const uint32_t min_valid = sess.geom.eye_h * sess.geom.row_bytes();
         std::vector<uint8_t> frame_buf(frame_cap + 65536u, 0);
         size_t frame_pos = 0;
         int last_fid = -1;
@@ -1486,7 +1500,9 @@ static void run_real_ov580_capture_loop() {
                         int fid = pkt[1] & 0x01;
                         uint32_t pts = read_u32_le(pkt + 2);
                         if (last_fid != -1 && fid != last_fid) {
-                            if (frame_pos >= min_valid) {
+                            // Whole frames only, like frame_streamer.py: a lost packet shifts every row after it,
+                            // and the 8 spare rows are more than one packet, so a shorter frame may be a torn one.
+                            if (frame_pos >= frame_cap) {
                                 publish_ov580_frame_to_shm(frame_buf.data(), sess.geom, cur_pts,
                                                            sensor_clock.stamp(cur_pts, monotonic_us()));
                             }

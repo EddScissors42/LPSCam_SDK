@@ -245,6 +245,23 @@ class TestSyntheticMultiBodyService(unittest.TestCase):
         self.assertTrue(timing)
         self.assertTrue(any(" x0 " in ln for ln in timing), "detector kept running at the phase limit")
 
+    def test_body_follows_its_video_frame_at_once(self):
+        """The tracker wakes on the frame event. With Sleep(4) the median was a 15.6 ms timer tick, not ~2 ms."""
+        best = float("inf")
+        with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=1"], extra_env={"LPSCAM_BODY_HZ": "0"}) as svc:
+            svc.frames(3.0, until=lambda bf: bf["tracked_mask"] == 1)
+            for _ in range(4):   # the best second: a busy PC delays everything
+                delays, end = [], time.monotonic() + 1.0
+                while time.monotonic() < end:
+                    bf = svc.cam.read_body_frame(only_new=False)
+                    if bf is not None:
+                        delays.append(time.perf_counter_ns() / 1e6 - bf["timestamp_us"] / 1e3)
+                self.assertGreater(len(delays), 10)
+                best = min(best, sorted(delays)[len(delays) // 2])
+                if best < 9.0:
+                    break
+        self.assertLess(best, 9.0)
+
     def test_legacy_synthetic_unchanged(self):
         """`--test-synthetic` keeps the pre-tracker output: slot 0, body_id 1, mask {0,1}, 1.5 ms."""
         with _SyntheticService(self.native_dir, ["--test-synthetic"]) as svc:

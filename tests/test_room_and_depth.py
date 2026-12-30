@@ -169,6 +169,10 @@ class TestWindow(unittest.TestCase):
 
         self.win = LPSCamSDKWindow(auto_poll=False, backend_factory=factory, diagnostics_probe=lambda: {})
         self.addCleanup(self.win.close)
+        # Opening Settings asks for the state of the real camera: an unplugged one would stop the fake stream
+        probe = mock.patch.object(self.win, "_probe_status_async")
+        probe.start()
+        self.addCleanup(probe.stop)
         self.win._on_status_ready({"state": "READY"}, {"installed": True})
         self.assertTrue(_pump_events_until(lambda: self.win._backend is not None))
 
