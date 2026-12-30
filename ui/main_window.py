@@ -130,6 +130,7 @@ class LPSCamSDKWindow(QMainWindow):
         self._body_cmd_queue: "queue.Queue[Optional[Callable[[], None]]]" = queue.Queue()
         self._last_body_frame: Optional[dict] = None
         self._last_body_mask = None
+        self._last_kinect_frame: Optional[dict] = None
         self._body_canvas_dirty = False
         self._next_luma_t = 0.0
         self._depth_worker: Optional[StereoDepthWorker] = None
@@ -811,9 +812,23 @@ class LPSCamSDKWindow(QMainWindow):
     def _on_body_display_option_changed(self) -> None:
         if self._active_page == "body" and self._body_tracking_active:
             self._body_canvas_dirty = True
-            self._render_body_view()
+            if not self.body_page.is_3d():  # a drag sends more events than frames: the timer draws the 3D view
+                self._render_body_view()
+
+    def _render_body_3d(self) -> None:
+        kf = self._last_kinect_frame
+        if not getattr(self._backend, "supports_kinect_bodies", False):
+            badge = "3D · needs PSCamera10.dll with API v3 (update LPSCam SDK)"
+        elif not (kf or {}).get("bodies"):
+            badge = "3D · step in front of the camera"
+        else:
+            badge = f"3D · {self._body_fps_display:.1f} FPS · drag to turn"
+        self.body_page.canvas.set_frame_bgr(self.body_page.render_3d(kf), badge_text=badge)
 
     def _render_body_view(self) -> None:
+        if self.body_page.is_3d():
+            self._render_body_3d()
+            return
         rendered = render_body_canvas(
             self._last_body_frame,
             self._last_body_mask,
@@ -837,6 +852,7 @@ class LPSCamSDKWindow(QMainWindow):
         self._is_starting_body = False
         self._last_body_frame = None
         self._last_body_mask = None
+        self._last_kinect_frame = None
         self._body_canvas_dirty = False
         was_active = self._body_tracking_active
         self._body_tracking_active = False
@@ -956,6 +972,8 @@ class LPSCamSDKWindow(QMainWindow):
                     self._body_fps_frames = 0
                     self._body_fps_t0 = now
                 updated = True
+            if self._poll_kinect_frame(backend, bf):
+                updated = True
             mk = backend.read_silhouette_mask(only_new=True)  # type: ignore[attr-defined]
             if mk is not None:
                 self._last_body_mask = mk
@@ -996,6 +1014,24 @@ class LPSCamSDKWindow(QMainWindow):
         eye_lbl = disp.current_eye().upper()
         badge = f"{eye_lbl} · {rendered.shape[1]}×{rendered.shape[0]} · {self._fps_display:.1f} FPS"
         disp.canvas.set_frame_bgr(rendered, badge_text=badge)
+
+    def _poll_kinect_frame(self, backend: object, body_frame: Optional[dict]) -> bool:
+        """Feeds the 3D view and the inspector, only while one of them is on. True with a new frame."""
+        page = self.body_page
+        if not page.needs_kinect_frames():
+            self._last_kinect_frame = None
+            return False
+        kf = None
+        if getattr(backend, "supports_kinect_bodies", False):
+            kf = backend.read_kinect_frame(only_new=True)  # type: ignore[attr-defined]
+        if kf is not None:
+            self._last_kinect_frame = kf
+        if page.inspector_enabled():
+            now = time.monotonic()
+            if body_frame is not None:
+                page.inspector.add_body_frame(body_frame, now)
+            page.inspector.set_kinect_frame(self._last_kinect_frame, now)
+        return kf is not None
 
     def _poll_room(self, backend: object) -> None:
         """Room Setup: every new body frame, plus one picture per second for the light reading."""

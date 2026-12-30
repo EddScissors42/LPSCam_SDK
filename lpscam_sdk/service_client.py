@@ -172,6 +172,63 @@ class _LPSCamMaskMeta(ctypes.Structure):
     ]
 
 
+LPSCAM_KINECT_JOINT_COUNT = 25
+LPSCAM_KINECT_BODY_COUNT = 6
+
+
+class _LPSCamKinectJoint(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("x", ctypes.c_float),
+        ("y", ctypes.c_float),
+        ("z", ctypes.c_float),
+        ("tracking_state", ctypes.c_uint32),
+        ("confidence", ctypes.c_float),
+        ("u", ctypes.c_float),
+        ("v", ctypes.c_float),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class _LPSCamKinectBody(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("is_tracked", ctypes.c_uint32),
+        ("slot", ctypes.c_uint32),
+        ("tracking_id", ctypes.c_uint64),
+        ("hand_left_state", ctypes.c_uint32),
+        ("hand_left_confidence", ctypes.c_uint32),
+        ("hand_right_state", ctypes.c_uint32),
+        ("hand_right_confidence", ctypes.c_uint32),
+        ("depth_source", ctypes.c_uint32),
+        ("presence_score", ctypes.c_float),
+        ("energy_raw", ctypes.c_float),
+        ("energy_norm", ctypes.c_float),
+        ("reserved", ctypes.c_uint32 * 4),
+        ("joints", _LPSCamKinectJoint * LPSCAM_KINECT_JOINT_COUNT),
+        ("orientations", (ctypes.c_float * 4) * LPSCAM_KINECT_JOINT_COUNT),
+    ]
+
+
+class _LPSCamKinectFrame(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("seq", ctypes.c_uint64),
+        ("timestamp_us", ctypes.c_uint64),
+        ("source_video_seq", ctypes.c_uint64),
+        ("tracked_mask", ctypes.c_uint32),
+        ("body_count", ctypes.c_uint32),
+        ("provider_id", ctypes.c_uint32),
+        ("inference_ms", ctypes.c_float),
+        ("floor_clip_plane", ctypes.c_float * 4),
+        ("body_frame_flags", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+        ("bodies", _LPSCamKinectBody * LPSCAM_KINECT_BODY_COUNT),
+    ]
+
+
 # The LPSCam SDK client DLL (sits alongside Kinect10.dll / Kinect20.dll; the C API keeps the LPSCam_ prefix)
 DLL_NAME = "PSCamera10.dll"
 
@@ -284,6 +341,15 @@ def _load_lpscam_dll() -> Optional[ctypes.CDLL]:
             ctypes.c_uint32,
         ]
         dll.LPSCam_ReadSilhouetteMask.restype = ctypes.c_int32
+
+    # API v3 (optional on older DLLs)
+    if hasattr(dll, "LPSCam_ReadKinectBodies"):
+        dll.LPSCam_ReadKinectBodies.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_LPSCamKinectFrame),
+            ctypes.c_uint32,
+        ]
+        dll.LPSCam_ReadKinectBodies.restype = ctypes.c_int32
 
     _DLL_CACHE = dll
     _DLL_PATH_CACHE = key
@@ -611,6 +677,62 @@ class LPSCamServiceBackend:
             self._last_body = out
             return out
 
+    @property
+    def supports_kinect_bodies(self) -> bool:
+        """True when `PSCamera10.dll` has `LPSCam_ReadKinectBodies` (API v3)."""
+        return self._dll is not None and hasattr(self._dll, "LPSCam_ReadKinectBodies")
+
+    def read_kinect_frame(self, only_new: bool = False) -> Optional[dict]:
+        """
+        Bodies in Kinect v2 format, exactly as a game reads them (`LPSCam_ReadKinectBodies`, API v3).
+
+        Every tracked body has `joints` (25 x 3, camera space metres), `tracking_state` (0 NotTracked, 1 Inferred,
+        2 Tracked), `confidence`, `uv` (right eye picture) and `orientations` (25 x 4 quaternions x, y, z, w). It has
+        a read cursor of its own: reading it does not consume `read_body_frame`. None without a new frame or API v3.
+        """
+        with self._call_slot() as (dll, handle):
+            if dll is None or not handle or not hasattr(dll, "LPSCam_ReadKinectBodies"):
+                return None
+            raw = _LPSCamKinectFrame()
+            raw.struct_size = ctypes.sizeof(_LPSCamKinectFrame)
+            rc = int(dll.LPSCam_ReadKinectBodies(ctypes.c_void_p(handle), ctypes.byref(raw), 0 if only_new else 50))
+            if rc != LPSCAM_OK:
+                return None
+            bodies: list[dict] = []
+            for body in raw.bodies:
+                if not body.is_tracked:
+                    continue
+                table = np.frombuffer(body.joints, dtype=np.float32).reshape(LPSCAM_KINECT_JOINT_COUNT, 8)
+                state = np.frombuffer(body.joints, dtype=np.uint32).reshape(LPSCAM_KINECT_JOINT_COUNT, 8)[:, 3]
+                bodies.append(
+                    {
+                        "slot": int(body.slot),
+                        "tracking_id": int(body.tracking_id),
+                        "depth_source": _DEPTH_SOURCE_NAMES.get(int(body.depth_source), "None"),
+                        "presence_score": float(body.presence_score),
+                        "energy_raw": float(body.energy_raw),
+                        "energy_norm": float(body.energy_norm),
+                        "joints": table[:, 0:3].copy(),
+                        "tracking_state": state.astype(np.int32),
+                        "confidence": table[:, 4].copy(),
+                        "uv": table[:, 5:7].copy(),
+                        "orientations": np.frombuffer(body.orientations, dtype=np.float32)
+                        .reshape(LPSCAM_KINECT_JOINT_COUNT, 4)
+                        .copy(),
+                    }
+                )
+            return {
+                "seq": int(raw.seq),
+                "timestamp_us": int(raw.timestamp_us),
+                "source_video_seq": int(raw.source_video_seq),
+                "flags": int(raw.flags),
+                "tracked_mask": int(raw.tracked_mask),
+                "provider": _PROVIDER_NAMES.get(int(raw.provider_id), "None"),
+                "inference_ms": float(raw.inference_ms),
+                "floor_clip_plane": tuple(float(v) for v in raw.floor_clip_plane),
+                "bodies": bodies,
+            }
+
     def read_silhouette_mask(self, only_new: bool = False) -> Optional[np.ndarray]:
         with self._call_slot() as (dll, handle):
             if dll is None or not handle or not hasattr(dll, "LPSCam_ReadSilhouetteMask"):
@@ -708,6 +830,15 @@ class AutoPS4CameraBackend:
     def read_body_frame(self, only_new: bool = False) -> Optional[dict]:
         if isinstance(self._active, LPSCamServiceBackend):
             return self._active.read_body_frame(only_new=only_new)
+        return None
+
+    @property
+    def supports_kinect_bodies(self) -> bool:
+        return bool(getattr(self._active, "supports_kinect_bodies", False))
+
+    def read_kinect_frame(self, only_new: bool = False) -> Optional[dict]:
+        if isinstance(self._active, LPSCamServiceBackend):
+            return self._active.read_kinect_frame(only_new=only_new)
         return None
 
     def read_silhouette_mask(self, only_new: bool = False) -> Optional[np.ndarray]:

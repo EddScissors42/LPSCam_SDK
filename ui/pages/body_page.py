@@ -12,7 +12,7 @@ from typing import Callable, Optional
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QPointF, Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -22,32 +22,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ui.body_inspector import BodyInspector
+from ui.kinect_look import BONE_INFERRED_BGR, BONE_TRACKED_BGR, JOINT_TRACKED_BGR, KINECT_BONES
+from ui.orbit_view import SkeletonScene
 from ui.theme import PALETTE
 from ui.widgets import (
     CameraPreviewCanvas,
     CardSectionHeader,
+    SegmentedControl,
     SettingRow,
     StatusPill,
     ToggleSwitch,
-)
-
-# Kinect v2 bone pairs (parent, child) in JointType order
-KINECT_BONES: tuple[tuple[int, int], ...] = (
-    (0, 1), (1, 20), (20, 2), (2, 3),                       # spine, neck, head
-    (20, 4), (4, 5), (5, 6), (6, 7), (7, 21), (6, 22),      # left arm, hand tip, thumb
-    (20, 8), (8, 9), (9, 10), (10, 11), (11, 23), (10, 24),  # right arm, hand tip, thumb
-    (0, 12), (12, 13), (13, 14), (14, 15),                  # left leg
-    (0, 16), (16, 17), (17, 18), (18, 19),                  # right leg
 )
 
 # TrackingState limits of PSCamera10.dll (LPSCAM_KINECT_*_MIN_CONF in lpscam.h)
 TRACKED_MIN_CONF = 0.30
 INFERRED_MIN_CONF = 0.10
 
-# Kinect Studio look (BGR)
-BONE_TRACKED_BGR = (96, 165, 20)     # green: both ends seen
-BONE_INFERRED_BGR = (20, 150, 245)   # orange: at least one end guessed
-JOINT_TRACKED_BGR = (255, 255, 255)
 PLAYER_GREY_BGR = (182, 182, 182)
 PLAYER_EDGE_BGR = (24, 24, 24)
 
@@ -342,6 +333,56 @@ def render_body_overlay(
     )
 
 
+class OrbitCanvas(CameraPreviewCanvas):
+    """Canvas that reports mouse drags, wheel steps and double clicks while the 3D view is shown."""
+
+    orbited = Signal(float, float)
+    zoomed = Signal(float)
+    view_reset = Signal()
+
+    def __init__(self, font_heading: str = "", font_body: str = "", parent=None):
+        super().__init__(font_heading, font_body, parent)
+        self._interactive = False
+        self._drag_from: Optional[QPointF] = None
+
+    def set_interactive(self, on: bool) -> None:
+        self._interactive = bool(on)
+        self._drag_from = None
+        if on:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.unsetCursor()
+
+    def mousePressEvent(self, event) -> None:
+        if self._interactive and event.button() == Qt.MouseButton.LeftButton:
+            self._drag_from = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_from is not None:
+            delta = event.position() - self._drag_from
+            self._drag_from = event.position()
+            self.orbited.emit(float(delta.x()), float(delta.y()))
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag_from is not None:
+            self._drag_from = None
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if self._interactive:
+            self.view_reset.emit()
+
+    def wheelEvent(self, event) -> None:
+        if self._interactive:
+            self.zoomed.emit(event.angleDelta().y() / 120.0)
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
+
 class BodyPage(QWidget):
     """Page 1: Dedicated On-Demand ONNX Runtime Body Tracking (Silhouette & Skeleton Only)."""
 
@@ -382,7 +423,7 @@ class BodyPage(QWidget):
         title_col.setSpacing(1)
         self.lbl_title = QLabel("Body Tracking", self)
         self.lbl_sub = QLabel(
-            "Skalitz C++20 Engine — stereo depth, silhouette & 33-joint skeleton (runs only while this tab is open).",
+            "The skeleton a game gets.",
             self,
         )
         title_col.addWidget(self.lbl_title)
@@ -398,19 +439,53 @@ class BodyPage(QWidget):
         self.btn_retry.setVisible(False)
         hdr.addWidget(self.btn_retry, alignment=Qt.AlignmentFlag.AlignVCenter)
 
+        self.seg_view = SegmentedControl(
+            ["2D", "3D"],
+            tooltips=["Silhouette and skeleton from the front",
+                      "Drag to turn, wheel to zoom, double click to reset. Shows depth errors the front view hides."],
+            font_heading=self.font_heading,
+            parent=self,
+        )
+        self.seg_view.indexChanged.connect(self._on_view_changed)
+        hdr.addWidget(self.seg_view, alignment=Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_inspector_tag = QLabel("Inspector", self)
+        self.chk_inspector = ToggleSwitch("", self)
+        self.chk_inspector.setToolTip("Live charts and the 25 joints of one player")
+        self.chk_inspector.toggled.connect(self._on_inspector_toggled)
+        hdr.addWidget(self.lbl_inspector_tag, alignment=Qt.AlignmentFlag.AlignVCenter)
+        hdr.addWidget(self.chk_inspector, alignment=Qt.AlignmentFlag.AlignVCenter)
+
         self.pill_provider = StatusPill("Idle", "neutral", self.font_heading, self)
         self._theme_widgets.append(self.pill_provider)
         hdr.addWidget(self.pill_provider, alignment=Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(hdr)
 
         # Live Silhouette & Skeleton Studio Canvas (No RGB video)
-        self.canvas = CameraPreviewCanvas(self.font_heading, self.font_body, self)
+        self.canvas = OrbitCanvas(self.font_heading, self.font_body, self)
         self.canvas.clear_frame(
             "Body Tracking Ready",
             "Connect your PlayStation 4 Camera — silhouette & skeleton tracking starts automatically.",
         )
         self._theme_widgets.append(self.canvas)
         layout.addWidget(self.canvas, stretch=1)
+
+        # 3D buttons over the canvas, top right (the badge is top left)
+        self.view_bar = QFrame(self.canvas)
+        self.view_bar.setObjectName("viewBar")
+        bar = QHBoxLayout(self.view_bar)
+        bar.setContentsMargins(6, 4, 6, 4)
+        bar.setSpacing(4)
+        self.btn_views: dict[str, QPushButton] = {}
+        for key, text in (("front", "Front"), ("side", "Side"), ("top", "Top"), ("axes", "Axes")):
+            btn = QPushButton(text, self.view_bar)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            bar.addWidget(btn)
+            self.btn_views[key] = btn
+        self.btn_views["axes"].setCheckable(True)
+        self.btn_views["axes"].setToolTip("Bone orientation at shoulders, wrists and hands: X red, Y green (along the bone), Z blue")
+        self.view_bar.setVisible(False)
+        self.canvas.installEventFilter(self)
 
         # Body Tracking Controls & Telemetry Card
         self.controls_card = QFrame(self)
@@ -431,7 +506,7 @@ class BodyPage(QWidget):
 
         row_overlays = SettingRow(
             "Display Layers",
-            "Pure silhouette & skeleton rendering (no RGB camera image)",
+            "No camera image",
             font_heading=self.font_heading,
             font_body=self.font_body,
             show_divider=True,
@@ -471,7 +546,7 @@ class BodyPage(QWidget):
             self.chk_mirror.toggled.connect(lambda _v: self._on_display_option_changed())
 
         self._theme_widgets.extend(
-            [row_overlays, self.chk_skeleton, self.chk_silhouette, self.chk_depth_radar, self.chk_mirror]
+            [self.seg_view, self.chk_inspector, row_overlays, self.chk_skeleton, self.chk_silhouette, self.chk_depth_radar, self.chk_mirror]
         )
         ctrl_lay.addWidget(row_overlays)
 
@@ -493,6 +568,68 @@ class BodyPage(QWidget):
         ctrl_lay.addWidget(row_metrics)
 
         layout.addWidget(self.controls_card)
+
+        self.inspector = BodyInspector(self.font_heading, self.font_body, self)
+        self.inspector.setVisible(False)
+        layout.addWidget(self.inspector)
+
+        self.scene = SkeletonScene()
+        for key in ("front", "side", "top"):
+            self.btn_views[key].clicked.connect(lambda _c=False, k=key: self._change_view(lambda: self.scene.view.set_preset(k)))
+        self.btn_views["axes"].toggled.connect(lambda _on: self._notify_display())
+        self.canvas.orbited.connect(lambda dx, dy: self._change_view(lambda: self.scene.view.orbit(dx, dy)))
+        self.canvas.zoomed.connect(lambda steps: self._change_view(lambda: self.scene.view.zoom(steps)))
+        self.canvas.view_reset.connect(lambda: self._change_view(self.scene.reset))
+
+    # ------------------------------------------------------ 3D view & inspector
+    def is_3d(self) -> bool:
+        return self.seg_view.currentIndex() == 1
+
+    def inspector_enabled(self) -> bool:
+        return self.chk_inspector.isChecked()
+
+    def needs_kinect_frames(self) -> bool:
+        return self.is_3d() or self.inspector_enabled()
+
+    def render_3d(self, kinect_frame: Optional[dict]) -> np.ndarray:
+        aspect = self.canvas.width() / max(1, self.canvas.height())  # fill the canvas: no side bars
+        return self.scene.render(
+            (kinect_frame or {}).get("bodies") or (),
+            width=int(min(1500, max(600, 600 * aspect))),
+            axes=self.btn_views["axes"].isChecked(),
+            mirror=self.is_mirror_enabled(),
+        )
+
+    def _notify_display(self) -> None:
+        if self._on_display_option_changed is not None:
+            self._on_display_option_changed()
+
+    def _change_view(self, change: Callable[[], None]) -> None:
+        change()
+        self._notify_display()
+
+    def _on_view_changed(self, _index: int) -> None:
+        self.canvas.set_interactive(self.is_3d())
+        for w in (self.chk_skeleton, self.chk_silhouette, self.chk_depth_radar):
+            w.setEnabled(not self.is_3d())  # these layers belong to the 2D view
+        self.view_bar.setVisible(self.is_3d())
+        self._place_view_bar()
+        self._notify_display()
+
+    def _on_inspector_toggled(self, on: bool) -> None:
+        self.controls_card.setVisible(not on)
+        self.inspector.setVisible(on)
+        self.inspector.reset()
+        self._notify_display()
+
+    def _place_view_bar(self) -> None:
+        self.view_bar.adjustSize()
+        self.view_bar.move(self.canvas.width() - self.view_bar.width() - 10, 9)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.canvas and event.type() == QEvent.Type.Resize:
+            self._place_view_bar()
+        return super().eventFilter(watched, event)
 
     def show_skeleton_enabled(self) -> bool:
         return bool(self.chk_skeleton.isChecked())
@@ -517,6 +654,7 @@ class BodyPage(QWidget):
     def set_active_state(self, active: bool, error_text: str = "") -> None:
         self._starting = False
         self._active = bool(active)
+        self.inspector.reset()
         self._error_text = str(error_text or "")
         if self._active:
             self.btn_retry.setVisible(False)
@@ -588,6 +726,13 @@ class BodyPage(QWidget):
         self.lbl_sil_tag.setStyleSheet(tag_css)
         self.lbl_radar_tag.setStyleSheet(tag_css)
         self.lbl_mirror_tag.setStyleSheet(tag_css)
+        self.lbl_inspector_tag.setStyleSheet(tag_css)
+        self.view_bar.setStyleSheet(
+            "QFrame#viewBar { background-color: rgba(13, 16, 23, 195); border: 1px solid rgba(255, 255, 255, 45); border-radius: 12px; }"
+            f"QPushButton {{ color: #F2F4F8; background: transparent; border: none; border-radius: 7px; padding: 2px 8px; "
+            f"font-family: '{self.font_heading}'; font-size: 11px; font-weight: 600; }}"
+            "QPushButton:hover { background-color: rgba(255, 255, 255, 40); }"
+            f"QPushButton:checked {{ background-color: {PALETTE['ps_blue']}; }}")
         for w in self._theme_widgets:
             w.refresh_theme()
 

@@ -432,6 +432,8 @@ class ToggleSwitch(QCheckBox):
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
+        if not self.isEnabled():
+            painter.setOpacity(0.35)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         w, h = float(self._track_w), float(self._track_h)
         radius = h / 2.0
