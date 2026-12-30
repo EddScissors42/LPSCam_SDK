@@ -198,6 +198,20 @@ def generate_diagnostics_icons_pil(target_box=(38, 26), scale: int = 4, dark_mod
     return _nav_icon_pair(_draw, target_box, scale, dark_mode)
 
 
+def generate_room_icons_pil(target_box=(38, 26), scale: int = 4, dark_mode: bool = False):
+    """Returns `(pil_active, pil_inactive)`: the camera's view cone from above with a player in it."""
+
+    def _draw(d, w, h, fg):
+        lw = max(2, int(1.9 * scale))
+        d.rounded_rectangle([w * 0.40, h * 0.06, w * 0.60, h * 0.20], radius=scale, fill=fg)
+        d.line([(w * 0.42, h * 0.27), (w * 0.17, h * 0.92)], fill=fg, width=lw)
+        d.line([(w * 0.58, h * 0.27), (w * 0.83, h * 0.92)], fill=fg, width=lw)
+        r = 3.6 * scale
+        d.ellipse([w / 2 - r, h * 0.68 - r, w / 2 + r, h * 0.68 + r], fill=fg)
+
+    return _nav_icon_pair(_draw, target_box, scale, dark_mode)
+
+
 def generate_more_icon_pil(size=(18, 18), scale: int = 4, dark_mode: bool = False):
     """Returns `(pil_normal, pil_hover)` horizontal three-dots ("more") icons for the settings button."""
     w, h = size[0] * scale, size[1] * scale
@@ -347,6 +361,7 @@ __all__ = [
     "generate_more_icon_pil",
     "generate_pscam_icons_pil",
     "generate_reload_icon_pil",
+    "generate_room_icons_pil",
     "generate_settings_tab_icons_pil",
     "generate_status_icons_pil",
     "get_dropdown_arrow_url",

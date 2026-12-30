@@ -24,6 +24,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--version", action="store_true", help="Print version and exit")
     p.add_argument("--preview", action="store_true", help="Open directly on Camera Preview (default)")
     p.add_argument("--body", action="store_true", help="Open directly on ONNX Body Tracking")
+    p.add_argument("--room", action="store_true", help="Open directly on Room Setup")
     p.add_argument("--diagnostics", action="store_true", help="Open directly on Diagnostics")
     p.add_argument("--diagnose", action="store_true",
                    help="Run the full check without a window, print the report and save it to the logs folder")
@@ -103,6 +104,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.body and not args.preview:
         initial_page = "body"
+    elif args.room and not args.preview:
+        initial_page = "room"
     elif args.diagnostics and not args.preview:
         initial_page = "diagnostics"
     else:

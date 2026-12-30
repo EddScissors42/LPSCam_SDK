@@ -1,6 +1,6 @@
 """
 Offscreen Qt 6 smoke & behavioral tests for LPSCam Preview UI:
-- "Components" sidebar with one tab per page: Camera Preview (default), Body Tracking, Diagnostics
+- "Components" sidebar with one tab per page: Camera Preview (default), Body Tracking, Room Setup, Diagnostics
 - Brand subtitle "for PlayStation©Camera" and no Dark Mode toggle in sidebar
 - Instant auto-starting PreviewPage (0% AI/ONNX) and dedicated on-demand BodyPage
 - "..." settings button on the version row sliding the whole window to a full-window Settings page
@@ -171,8 +171,8 @@ class TestLPSCamSDKUI(unittest.TestCase):
             win = self._build_window(td, backend_factory=lambda **kw: _FakePS4Backend(**kw))
             try:
                 # One page and one sidebar card per component; no Camera Driver page
-                self.assertEqual(win.stacked_view.count(), 3)
-                self.assertEqual(list(win._nav_cards), ["preview", "body", "diagnostics"])
+                self.assertEqual(win.stacked_view.count(), 4)
+                self.assertEqual(list(win._nav_cards), ["preview", "body", "room", "diagnostics"])
                 self.assertEqual(win.stacked_view.currentIndex(), 0)
                 self.assertEqual(win._active_page, "preview")
                 self.assertEqual(win.lbl_nav_hdr.text(), "Components")

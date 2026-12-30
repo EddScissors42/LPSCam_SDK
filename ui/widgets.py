@@ -339,6 +339,9 @@ class SegmentedControl(QFrame):
 
         self.setCurrentIndex(0, emit=False)
         self.refresh_theme()
+        for btn in self._buttons:
+            btn.ensurePolished()
+            btn.setMinimumWidth(btn.sizeHint().width())  # a narrow row must not cut the labels
 
     def _on_button_clicked(self, index: int) -> None:
         if index == self._current_index:
@@ -681,7 +684,7 @@ class CameraPreviewCanvas(QFrame):
         self._placeholder_sub = "Connect your camera to a USB 3.0 port — the live preview starts automatically."
         self._overlay_badge = ""
         self.setObjectName("cameraPreviewCanvas")
-        self.setMinimumHeight(290)
+        self.setMinimumHeight(220)  # fits above the controls card in the smallest window (880x560)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.refresh_theme()
 

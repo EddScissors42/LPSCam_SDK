@@ -41,8 +41,10 @@ PREVIEW_PRESETS: list[tuple[str, int, int, int]] = [
 EYE_OPTIONS: list[tuple[str, str]] = [
     ("Right", EYE_RIGHT),
     ("Left", EYE_LEFT),
-    ("Both Eyes", EYE_BOTH_SBS),
+    ("Both", EYE_BOTH_SBS),
+    ("Depth", EYE_RIGHT),  # distance map computed from both lenses, drawn over the right one
 ]
+DEPTH_INDEX = len(EYE_OPTIONS) - 1
 
 ORIENT_OPTIONS: list[int] = [0, 90, 180, 270]
 
@@ -158,7 +160,7 @@ class PreviewPage(QWidget):
 
         row_stream = SettingRow(
             "Quality & Camera View",
-            "Choose video resolution and which lens to view",
+            "Video resolution and which lens to view",
             font_heading=self.font_heading,
             font_body=self.font_body,
             show_divider=True,
@@ -167,13 +169,19 @@ class PreviewPage(QWidget):
         self.cb_preset = QComboBox(row_stream)
         for label, _w, _h, _fps in PREVIEW_PRESETS:
             self.cb_preset.addItem(label)
-        self.cb_preset.setMinimumWidth(182)
+        self.cb_preset.setMinimumWidth(186)
         self.cb_preset.currentIndexChanged.connect(self._handle_preset_index_changed)
         row_stream.control_layout.addWidget(self.cb_preset)
 
         self.seg_eye = SegmentedControl(
             [lbl for lbl, _ in EYE_OPTIONS],
-            tooltips=["Right camera lens", "Left camera lens", "Both lenses side by side"],
+            tooltips=[
+                "Right camera lens",
+                "Left camera lens",
+                "Both lenses side by side",
+                "Distance map from both lenses, to check that they are clean and aligned.\n"
+                "Plain walls stay dark and mirrors look farther away: that is normal.",
+            ],
             font_heading=self.font_heading,
             parent=row_stream,
         )
@@ -225,6 +233,9 @@ class PreviewPage(QWidget):
     def current_eye(self) -> str:
         idx = max(0, min(self.seg_eye.currentIndex(), len(EYE_OPTIONS) - 1))
         return EYE_OPTIONS[idx][1]
+
+    def is_depth_view(self) -> bool:
+        return self.seg_eye.currentIndex() == DEPTH_INDEX
 
     def current_orientation_deg(self) -> int:
         idx = max(0, min(self.seg_orient.currentIndex(), len(ORIENT_OPTIONS) - 1))
@@ -321,4 +332,4 @@ class PreviewPage(QWidget):
             w.refresh_theme()
 
 
-__all__ = ["EYE_OPTIONS", "ORIENT_OPTIONS", "PREVIEW_PRESETS", "PreviewPage", "transform_preview_frame"]
+__all__ = ["DEPTH_INDEX", "EYE_OPTIONS", "ORIENT_OPTIONS", "PREVIEW_PRESETS", "PreviewPage", "transform_preview_frame"]

@@ -272,6 +272,11 @@ class StreamResult:
     luma: Optional[float] = None
 
 
+def frame_luma(frame_bgr: np.ndarray) -> float:
+    """Average brightness (0..255) of a BGR frame, on every 8th pixel."""
+    return float(np.dot(frame_bgr[::8, ::8].reshape(-1, 3).mean(axis=0), (0.114, 0.587, 0.299)))
+
+
 def summarize_video(samples: Sequence[tuple[int, int, float]], target_fps: float = STREAM_TARGET_FPS) -> Optional[dict]:
     """
     Stream quality from (seq, uvc_pts, arrival_s) samples (pure).
@@ -397,8 +402,7 @@ def _read_stream(res: StreamResult, backend, cancel, report, warmup_s: float, me
             if elapsed >= warmup_s and seq != last_seq:
                 video.append((seq, int(meta.get("uvc_pts", 0)), now))
                 if now >= next_luma:
-                    # 8x8 subsampled BGR to luma: cheap, and enough for an average
-                    lumas.append(float(np.dot(frame[::8, ::8].reshape(-1, 3).mean(axis=0), (0.114, 0.587, 0.299))))
+                    lumas.append(frame_luma(frame))
                     next_luma = now + 1.0
             last_seq = seq
             if now >= next_report:
@@ -539,6 +543,7 @@ __all__ = [
     "build_report",
     "collect_facts",
     "find_service_exe",
+    "frame_luma",
     "overall_status",
     "problems_first",
     "query_windows_service_state",

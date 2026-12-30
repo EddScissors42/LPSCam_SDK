@@ -1,9 +1,10 @@
 """
 Main PlayStation-Themed Qt 6 Window for LPSCam Preview (LPSCam SDK).
 Features:
-- Tab 0: Camera Preview (instant 60 FPS video, 0% AI/ONNX)
+- Tab 0: Camera Preview (instant 60 FPS video or a depth map of both lenses, 0% AI/ONNX)
 - Tab 1: Body Tracking (on-demand ONNX Runtime skeleton & silhouette via LPSCamService)
-- Tab 2: Diagnostics (one-click check; releases the camera and only opens it for its own test)
+- Tab 2: Room Setup (top-down map and placement advice, same on-demand body tracking)
+- Tab 3: Diagnostics (one-click check; releases the camera and only opens it for its own test)
 - Full-window Settings page ("..." next to the version label slides the whole window to it, sidebar
   included; "<" or Esc slides back): General (read-only PlayStation 4 Camera driver status) and About.
   Driver install / repair / removal happen only in LPSCam SDK Setup (the installer).
@@ -36,19 +37,22 @@ from lpscam_sdk import (
     PS4UsbDevice,
     create_camera_backend,
 )
+from lpscam_sdk.diagnostics import frame_luma
 from ui.icons import (
     generate_body_icons_pil,
     generate_diagnostics_icons_pil,
     generate_more_icon_pil,
     generate_pscam_icons_pil,
     generate_reload_icon_pil,
+    generate_room_icons_pil,
     generate_settings_tab_icons_pil,
     generate_status_icons_pil,
     get_dropdown_arrow_url,
 )
-from ui.pages import BodyPage, DiagnosticsPage, PreviewPage, SettingsPage
+from ui.pages import BodyPage, DiagnosticsPage, PreviewPage, RoomPage, SettingsPage
 from ui.pages.body_page import render_body_canvas
 from ui.pages.preview_page import transform_preview_frame
+from ui.stereo_view import StereoDepthWorker, colorize_depth, draw_depth_legend, lens_verdict
 from ui.styles import build_main_stylesheet
 from ui.theme import (
     FONT_BODY,
@@ -66,9 +70,11 @@ from version import VERSION_STRING, WINDOW_TITLE
 _PAGE_INDEX = {
     "preview": 0,
     "body": 1,
-    "diagnostics": 2,
+    "room": 2,
+    "diagnostics": 3,
 }
-_CAMERA_PAGES = frozenset({"preview", "body"})  # pages that keep the shared camera stream running
+_BODY_PAGES = frozenset({"body", "room"})  # pages that run body tracking
+_CAMERA_PAGES = _BODY_PAGES | {"preview"}  # pages that keep the shared camera stream running
 
 
 class LPSCamSDKWindow(QMainWindow):
@@ -125,6 +131,8 @@ class LPSCamSDKWindow(QMainWindow):
         self._last_body_frame: Optional[dict] = None
         self._last_body_mask = None
         self._body_canvas_dirty = False
+        self._next_luma_t = 0.0
+        self._depth_worker: Optional[StereoDepthWorker] = None
         self._fps_frames = 0
         self._fps_t0 = time.monotonic()
         self._fps_display = 0.0
@@ -162,6 +170,7 @@ class LPSCamSDKWindow(QMainWindow):
     def _load_pixmaps(self) -> None:
         p_cam_a, p_cam_i = generate_pscam_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
         p_body_a, p_body_i = generate_body_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
+        p_room_a, p_room_i = generate_room_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
         p_diag_a, p_diag_i = generate_diagnostics_icons_pil(target_box=(38, 26), scale=4, dark_mode=False)
         p_err, p_ok, p_warn = generate_status_icons_pil(size=(38, 38), scale=4, dark_mode=False)
         p_rel_a, p_rel_d = generate_reload_icon_pil(size=(15, 15), scale=4, dark_mode=False)
@@ -172,6 +181,8 @@ class LPSCamSDKWindow(QMainWindow):
         self.pix_cam_inact = pil_to_qpixmap(p_cam_i, dpr=4.0)
         self.pix_body_act = pil_to_qpixmap(p_body_a, dpr=4.0)
         self.pix_body_inact = pil_to_qpixmap(p_body_i, dpr=4.0)
+        self.pix_room_act = pil_to_qpixmap(p_room_a, dpr=4.0)
+        self.pix_room_inact = pil_to_qpixmap(p_room_i, dpr=4.0)
         self.pix_diag_act = pil_to_qpixmap(p_diag_a, dpr=4.0)
         self.pix_diag_inact = pil_to_qpixmap(p_diag_i, dpr=4.0)
         self.pix_status_err = pil_to_qpixmap(p_err, dpr=4.0)
@@ -261,6 +272,14 @@ class LPSCamSDKWindow(QMainWindow):
             on_display_option_changed=self._on_body_display_option_changed,
         )
 
+        self.room_page = RoomPage(
+            self.stacked_view,
+            font_title=self.font_title,
+            font_heading=self.font_heading,
+            font_body=self.font_body,
+            on_retry=self._on_retry_body,
+        )
+
         self.diagnostics_page = DiagnosticsPage(
             self.stacked_view,
             font_title=self.font_title,
@@ -273,6 +292,7 @@ class LPSCamSDKWindow(QMainWindow):
         self._pages: dict[str, QWidget] = {
             "preview": self.preview_page,
             "body": self.body_page,
+            "room": self.room_page,
             "diagnostics": self.diagnostics_page,
         }
         for page_id in sorted(_PAGE_INDEX, key=_PAGE_INDEX.__getitem__):
@@ -335,6 +355,7 @@ class LPSCamSDKWindow(QMainWindow):
         for page_id, title, subtitle, pix_act, pix_inact in (
             ("preview", "Camera Preview", "Instant Live Video", self.pix_cam_act, self.pix_cam_inact),
             ("body", "Body Tracking", "Skeleton & Silhouette", self.pix_body_act, self.pix_body_inact),
+            ("room", "Room Setup", "Where to Stand", self.pix_room_act, self.pix_room_inact),
             ("diagnostics", "Diagnostics", "One-Click Check", self.pix_diag_act, self.pix_diag_inact),
         ):
             card = DeviceNavCard(title, subtitle, self.font_heading, self.font_body, self.sidebar_frame)
@@ -345,6 +366,7 @@ class LPSCamSDKWindow(QMainWindow):
             self._nav_cards[page_id] = card
         self.card_preview = self._nav_cards["preview"]
         self.card_body = self._nav_cards["body"]
+        self.card_room = self._nav_cards["room"]
         self.card_diagnostics = self._nav_cards["diagnostics"]
 
         lay.addStretch()
@@ -426,6 +448,7 @@ class LPSCamSDKWindow(QMainWindow):
         if not self._settings_open:
             self._settings_open = True
             self.timer_preview.stop()
+            self._stop_depth_view()
             self.root_stack.slide_to_index(1)
         self.settings_page.setFocus(Qt.FocusReason.OtherFocusReason)
         self._probe_status_async(use_cache=False)
@@ -446,6 +469,7 @@ class LPSCamSDKWindow(QMainWindow):
             self._body_fps_t0 = now
             self._body_canvas_dirty = True
             self.timer_preview.start(16)
+        self._sync_depth_view()
 
     # =========================================================================
     # NAVIGATION
@@ -463,8 +487,14 @@ class LPSCamSDKWindow(QMainWindow):
         else:
             self.stacked_view.setCurrentIndex(idx)
 
-        if prev_page == "body" and target != "body":
-            self._disable_body_tracking()
+        if target not in _BODY_PAGES:
+            if prev_page in _BODY_PAGES:
+                self._disable_body_tracking()
+        elif prev_page != target and self._body_tracking_active:
+            self._body_view.set_active_state(True)  # Body Tracking <-> Room Setup: the session goes on
+            self._body_canvas_dirty = True
+        if target != "preview":
+            self._stop_depth_view()
         if prev_page == "diagnostics" and target != "diagnostics":
             self.diagnostics_page.cancel()  # a running test gives the camera back through camera_released
 
@@ -480,9 +510,10 @@ class LPSCamSDKWindow(QMainWindow):
                     self._backend.set_eye(self.preview_page.current_eye())  # type: ignore[attr-defined]
                 except Exception:
                     pass
+                self._sync_depth_view()
             else:
                 self._maybe_auto_start_stream()
-        elif target == "body":
+        else:  # Body Tracking or Room Setup
             self._preview_failed_once = False
             self._body_failed_once = False
             if self._backend is not None:
@@ -493,6 +524,11 @@ class LPSCamSDKWindow(QMainWindow):
                 self._maybe_enable_body_tracking()
             else:
                 self._maybe_auto_start_stream()
+
+    @property
+    def _body_view(self):
+        """The page that shows body tracking now (BodyPage or RoomPage: same state calls)."""
+        return self.room_page if self._active_page == "room" else self.body_page
 
     # =========================================================================
     # HARDWARE & DRIVER PROBE
@@ -544,7 +580,7 @@ class LPSCamSDKWindow(QMainWindow):
         if self._is_closing or self._active_page not in _CAMERA_PAGES or self.diagnostics_page.is_camera_busy():
             return
         if self._backend is not None:
-            if self._active_page == "body":
+            if self._active_page in _BODY_PAGES:
                 self._maybe_enable_body_tracking()
             return
         if self._is_starting_preview or self._preview_failed_once:
@@ -573,10 +609,10 @@ class LPSCamSDKWindow(QMainWindow):
         gen = self._preview_generation
 
         w, h, fps = self.preview_page.current_preset()
-        eye = "right" if self._active_page == "body" else self.preview_page.current_eye()
+        eye = "right" if self._active_page in _BODY_PAGES else self.preview_page.current_eye()
         self.preview_page.set_starting_state(f"Starting PlayStation 4 Camera ({w}×{h} @ {fps} FPS)...")
-        if self._active_page == "body":
-            self.body_page.set_starting_state("Connecting to PlayStation 4 Camera...")
+        if self._active_page in _BODY_PAGES:
+            self._body_view.set_starting_state("Connecting to PlayStation 4 Camera...")
 
         def _worker():
             backend = self._backend_factory(
@@ -649,8 +685,8 @@ class LPSCamSDKWindow(QMainWindow):
         if not ok or self._backend is None:
             self._preview_failed_once = True
             self.preview_page.set_streaming_state(False, status_text="Unavailable", error_text=err)
-            if self._active_page == "body":
-                self.body_page.set_active_state(False, error_text=err)
+            if self._active_page in _BODY_PAGES:
+                self._body_view.set_active_state(False, error_text=err)
             return
 
         self._fps_frames = 0
@@ -664,13 +700,14 @@ class LPSCamSDKWindow(QMainWindow):
         if not self._settings_open:
             self.timer_preview.start(16)  # otherwise _close_settings_page starts it
 
-        if self._active_page == "body":
+        if self._active_page in _BODY_PAGES:
             self._maybe_enable_body_tracking()
+        self._sync_depth_view()
 
     def _maybe_enable_body_tracking(self) -> None:
         if (
             self._is_closing
-            or self._active_page != "body"
+            or self._active_page not in _BODY_PAGES
             or self._backend is None
             or self._body_tracking_active
             or self._is_starting_body
@@ -679,7 +716,7 @@ class LPSCamSDKWindow(QMainWindow):
             return
         if not hasattr(self._backend, "enable_body_tracking"):
             self._body_failed_once = True
-            self.body_page.set_active_state(
+            self._body_view.set_active_state(
                 False,
                 error_text="Body Tracking requires LPSCamService (run LPSCam SDK Setup to install it, or start LPSCamService.exe).",
             )
@@ -688,7 +725,7 @@ class LPSCamSDKWindow(QMainWindow):
         self._is_starting_body = True
         gen = self._preview_generation
         backend = self._backend
-        self.body_page.set_starting_state("Initializing ONNX Runtime (DirectML / CPU)...")
+        self._body_view.set_starting_state("Initializing ONNX Runtime (DirectML / CPU)...")
 
         def _job():
             ok = False
@@ -751,14 +788,14 @@ class LPSCamSDKWindow(QMainWindow):
             # refcount), and a newer enable may be in flight, so leave _is_starting_body alone.
             return
         self._is_starting_body = False
-        if self._is_closing or self._active_page != "body":
+        if self._is_closing or self._active_page not in _BODY_PAGES:
             if ok and not self._is_closing and backend is not None and backend is self._backend:
                 self._request_body_tracking_off(backend)
             return
         if not ok:
             self._body_failed_once = True
             self._body_tracking_active = False
-            self.body_page.set_active_state(False, error_text=err)
+            self._body_view.set_active_state(False, error_text=err)
             return
         self._body_tracking_active = True
         self._last_body_frame = None
@@ -767,8 +804,9 @@ class LPSCamSDKWindow(QMainWindow):
         self._body_fps_t0 = time.monotonic()
         self._body_fps_display = 0.0
         self._body_canvas_dirty = True
-        self.body_page.set_active_state(True)
-        self._render_body_view()
+        self._body_view.set_active_state(True)
+        if self._active_page == "body":
+            self._render_body_view()
 
     def _on_body_display_option_changed(self) -> None:
         if self._active_page == "body" and self._body_tracking_active:
@@ -813,10 +851,12 @@ class LPSCamSDKWindow(QMainWindow):
             self._request_body_tracking_off(backend)
         if not closing:
             self.body_page.set_active_state(False)
+            self.room_page.set_active_state(False)
 
     def stop_preview(self, *, closing: bool = False) -> None:
         self._preview_generation += 1
         self.timer_preview.stop()
+        self._stop_depth_view()
         self._is_starting_preview = False
         # backend.stop() (LPSCam_Close) already releases the service-side body refcount, so no extra
         # ENABLE_BODY(0) pipe call is queued here.
@@ -843,6 +883,41 @@ class LPSCamSDKWindow(QMainWindow):
                 self._backend.set_eye(eye)  # type: ignore[attr-defined]
             except Exception:
                 pass
+            self._sync_depth_view()
+
+    def _sync_depth_view(self) -> None:
+        """Runs the depth worker only while Camera Preview shows the depth map."""
+        backend = self._backend
+        wanted = (
+            backend is not None
+            and not self._is_closing
+            and not self._settings_open
+            and self._active_page == "preview"
+            and self.preview_page.is_depth_view()
+            and hasattr(backend, "read_stereo_frames")
+        )
+        if not wanted:
+            self._stop_depth_view()
+        elif self._depth_worker is None:
+            self._depth_worker = StereoDepthWorker(backend.read_stereo_frames)  # type: ignore[union-attr]
+
+    def _stop_depth_view(self) -> None:
+        worker, self._depth_worker = self._depth_worker, None
+        if worker is not None:
+            worker.stop()
+
+    def _show_depth(self, result: dict) -> None:
+        page = self.preview_page
+        coverage, offset = result["coverage"], result["v_offset_px"]
+        tone, verdict = lens_verdict(offset, result["brightness"], coverage)
+        page.pill_stream.set_tone(tone, verdict)
+        img = transform_preview_frame(
+            colorize_depth(result["depth_m"]),
+            mirror=page.is_mirror_enabled(),
+            orientation_deg=page.current_orientation_deg(),
+        )
+        draw_depth_legend(img)
+        page.canvas.set_frame_bgr(img, badge_text=f"DEPTH · {coverage * 100.0:.0f}% of the picture measured")
 
     def _on_preview_led_toggled(self, enabled: bool) -> None:
         backend = self._backend
@@ -858,6 +933,10 @@ class LPSCamSDKWindow(QMainWindow):
     def _poll_preview_frame(self) -> None:
         backend = self._backend
         if backend is None or self._is_closing:
+            return
+
+        if self._active_page == "room":
+            self._poll_room(backend)
             return
 
         # Body Tracking tab: read ONLY body landmarks + 320x240 silhouette mask (zero RGB decoding)
@@ -886,6 +965,12 @@ class LPSCamSDKWindow(QMainWindow):
                 self._render_body_view()
             return
 
+        if self._depth_worker is not None:
+            result = self._depth_worker.take()
+            if result is not None:
+                self._show_depth(result)
+            return
+
         frame = backend.read_frame(only_new=True)  # type: ignore[attr-defined]
         if frame is None:
             return
@@ -911,6 +996,21 @@ class LPSCamSDKWindow(QMainWindow):
         eye_lbl = disp.current_eye().upper()
         badge = f"{eye_lbl} · {rendered.shape[1]}×{rendered.shape[0]} · {self._fps_display:.1f} FPS"
         disp.canvas.set_frame_bgr(rendered, badge_text=badge)
+
+    def _poll_room(self, backend: object) -> None:
+        """Room Setup: every new body frame, plus one picture per second for the light reading."""
+        if not self._body_tracking_active or not hasattr(backend, "read_body_frame"):
+            return
+        bf = backend.read_body_frame(only_new=True)  # type: ignore[attr-defined]
+        if bf is not None:
+            self._last_body_frame = bf
+            self.room_page.update_bodies(bf)
+        now = time.monotonic()
+        if now >= self._next_luma_t:
+            frame = backend.read_frame(only_new=True)  # type: ignore[attr-defined]
+            if frame is not None:
+                self._next_luma_t = now + 1.0
+                self.room_page.set_luma(frame_luma(frame))
 
     def closeEvent(self, event) -> None:
         self._is_closing = True
