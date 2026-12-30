@@ -253,11 +253,29 @@ class TestVcRedistPackaging(unittest.TestCase):
             self.assertIn(f"{{sys}}\\{dll}", text)
         # The redistributable runs after the old service is stopped (it may hold the runtime loaded).
         prep = text[text.index("function PrepareToInstall"):]
-        self.assertLess(prep.index("--uninstall-service"), prep.index("InstallVCRedistIfNeeded()"))
-        # ...and a failed redist (setup aborts, nothing rolled back) re-registers the old service.
         prep = prep[: prep.index("function InitializeUninstall")]
-        self.assertLess(prep.index("InstallVCRedistIfNeeded()"), prep.index("'--install-service'"))
-        self.assertIn("(Result <> '') and ServiceRemoved", prep)
+        self.assertLess(prep.index("'--stop-service'"), prep.index("InstallVCRedistIfNeeded()"))
+        # An update stops the service, it never deletes it: the Environment value (its settings) would go too.
+        self.assertNotIn("--uninstall-service", prep)
+        # ...and whatever ends Setup before the new files are in place starts the service again.
+        deinit = text[text.index("procedure DeinitializeSetup"):]
+        self.assertIn("'start LPSCamMonitor'", deinit[: deinit.index("\nend;")])
+
+    def test_setup_reports_what_could_not_be_installed(self):
+        """[Run] ignores exit codes: the driver and the service are installed from [Code], which checks them."""
+        text = self.iss
+        run = text[text.index("[Run]"): text.index("[Code]")]
+        self.assertNotIn("install_driver.ps1", run)
+        self.assertNotIn("LPSCamMonitor.exe", run)
+        step = text[text.index("function InstallDriverAndService"): text.index("function CheckBodyTracking")]
+        for required in ("install_driver.ps1", "ResultCode = 2", "'--install-service'", "ServiceStopped := False"):
+            self.assertIn(required, step)
+        ps1 = (ROOT_DIR / "packaging" / "installer" / "install_driver.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("if (-not $script:FirmwareReady) { exit 2 }", ps1)
+        self.assertEqual(ps1.count("-DeleteKey"), 2)    # the signing key never stays on the PC
+
+    def test_inno_script_needs_the_inno_version_it_uses(self):
+        text = self.iss
         # ExecAndCaptureOutput / TExecOutput need Inno Setup 6.3+: older ISCC stops with a clear #error.
         self.assertIn("#if Ver < EncodeVer(6,3,0)", text)
         self.assertLess(text.index("#if Ver < EncodeVer(6,3,0)"), text.index("ExecAndCaptureOutput(ServiceExe"))

@@ -15,6 +15,8 @@
  */
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -22,11 +24,13 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "skalitz_pipeline.hpp"
 #include "../service/pose_detector_math.hpp"
 #include "../service/multi_body_tracker.hpp"
+#include "../service/background_detector.hpp"
 #include "../common/sensor_clock.hpp"
 #include "../common/body_pacer.hpp"
 
@@ -300,6 +304,50 @@ static int run_stereo_swapped_parity() {
         res_flipped.matched_count,
         res_flipped.torso_depth_m
     );
+    return 0;
+}
+
+/*
+ * Cloth: the same pair as YUY2 (integer SSE2 search) and as gray (scalar search) must give the same joints; with
+ * vertical stripes every 12 px many places match equally well, so no joint may get a depth.
+ */
+static int run_stereo_cloth() {
+    using namespace stereo_fixture;
+    std::vector<uint8_t> gray[2];
+    build_pair(/*camera_order=*/true, gray[0], gray[1]);
+    const auto yuy2 = [](const std::vector<uint8_t>& g) {
+        std::vector<uint8_t> y(g.size() * 2u, 128u);
+        for (size_t i = 0; i < g.size(); ++i) y[i * 2u] = g[i];
+        return y;
+    };
+    const std::vector<uint8_t> yl = yuy2(gray[0]), yr = yuy2(gray[1]);
+    StereoMatcherCpp scalar, fast;
+    double worst = 0.0;
+    bool same_joints = true;
+    int matched = 0;
+    for (int t = 0; t < 4; ++t) {
+        const double ts = 1.0 + t / 60.0;
+        const auto lm_xyc = landmarks(0.37 * t, 0.29 * t);
+        const StereoFrameResult a = scalar.triangulate_gray(gray[0].data(), gray[1].data(), W, H, lm_xyc, ts);
+        const StereoFrameResult b = fast.triangulate_yuy2(yl.data(), yr.data(), W, H, lm_xyc, ts);
+        matched += b.matched_count;
+        for (size_t j = 0; j < a.joints.size(); ++j) {
+            same_joints = same_joints && a.joints[j].valid == b.joints[j].valid;
+            if (a.joints[j].valid) worst = (std::max)(worst, std::fabs(a.joints[j].disparity_px - b.joints[j].disparity_px));
+        }
+    }
+
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const auto stripe = [](int u) { return static_cast<uint8_t>((u % 12) < 6 ? 70 : 170); };
+            gray[1][y * W + x] = stripe(static_cast<int>(x));
+            gray[0][y * W + x] = stripe(static_cast<int>(x) + kTrueDisp);
+        }
+    }
+    StereoMatcherCpp striped;
+    const StereoFrameResult s = run(striped, gray[0], gray[1], landmarks(0.0, 0.0));
+    std::printf("{\"same_joints\":%s,\"worst_px\":%.9f,\"matched\":%d,\"striped_matched\":%d}\n",
+                same_joints ? "true" : "false", worst, matched, s.matched_count);
     return 0;
 }
 
@@ -816,10 +864,30 @@ public:
     struct Person { bool visible = false; float cx = 0.5f; float score = 0.9f; uint8_t u = 128, v = 128; };
     std::array<Person, 5> people{};
     float scale = 0.6f;
+    int background_frames = 0;   // > 0: a background detector that answers this many frames later
+    int waits = 0;               // detect() calls: the body loop waited for the detector
 
     bool detector_available() const override { return true; }
+    bool detects_in_background() const override { return background_frames > 0; }
+    bool start_detection(const lpscam::mbt::FrameView& f) override {
+        if (frames_left_ > 0) return false;
+        found_n_ = find(f, found_.data(), static_cast<int>(found_.size()));
+        frames_left_ = background_frames;
+        return true;
+    }
+    int poll_detection(const lpscam::mbt::FrameView&, lpscam::PersonDetection* out, int max_out, float& ms) override {
+        if (frames_left_ == 0 || --frames_left_ > 0) return kDetectionPending;
+        ms = 0.5f;
+        const int n = (std::min)(found_n_, max_out);
+        std::copy_n(found_.begin(), n, out);
+        return n;
+    }
     int detect(const lpscam::mbt::FrameView& f, lpscam::PersonDetection* out, int max_out, float& ms) override {
         ms = 0.5f;
+        ++waits;
+        return find(f, out, max_out);
+    }
+    int find(const lpscam::mbt::FrameView& f, lpscam::PersonDetection* out, int max_out) const {
         int k = 0;
         for (const auto& p : people) {
             if (!p.visible || k >= max_out) continue;
@@ -906,12 +974,19 @@ public:
             }
         }
     }
+
+private:
+    std::array<lpscam::PersonDetection, lpscam::mbt::kMaxDetections> found_{};
+    int found_n_ = 0;
+    int frames_left_ = 0;
 };
 
+/// Input: [frames the detector takes in the background, 0 = the loop waits for it].
 static int assign_scenario() {
     namespace mbt = lpscam::mbt;
-    (void)read_numbers();
+    const auto in = read_numbers();
     ScriptedBackend be;
+    be.background_frames = in.empty() ? 0 : static_cast<int>(in[0]);
     // 0 = A, 1 = B, 2 = C, 3 = E (stranger at C's place)
     be.people[0] = { true, 0.18f, 0.95f, 60, 200 };
     be.people[1] = { false, 0.50f, 0.90f, 200, 60 };
@@ -972,7 +1047,95 @@ static int assign_scenario() {
         for (int s = 0; s < mbt::kMaxBodies; ++s) prev_ids[static_cast<size_t>(s)] = out.slots[static_cast<size_t>(s)].tracked ? out.slots[static_cast<size_t>(s)].body_id : 0u;
         std::printf("]}");
     }
-    std::printf("],\"acquisitions\":[%s]}\n", acq.c_str());
+    std::printf("],\"acquisitions\":[%s],\"waits\":%d}\n", acq.c_str(), be.waits);
+    return 0;
+}
+
+/*
+ * BackgroundDetector (background_detector.hpp) with a detector that sleeps: the caller's cost of start() and poll(),
+ * refusal while a run is in progress or not collected, one delivery per run, stale results dropped, and a clean end in
+ * the middle of a run. Prints what the test asserts.
+ */
+static int background_detector() {
+    namespace mbt = lpscam::mbt;
+    (void)read_numbers();
+    using Clock = std::chrono::steady_clock;
+    constexpr int kPending = mbt::BodyInferenceBackend::kDetectionPending;
+    constexpr auto kRun = std::chrono::milliseconds(60);
+    const auto ms_since = [](Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
+    std::atomic<int> runs{ 0 }, prepared{ 0 };
+    const auto make = [&] {
+        return std::make_unique<lpscam::BackgroundDetector>(
+            [&](const mbt::FrameView& f) { ++prepared; return f.right != nullptr; },
+            [&](lpscam::PersonDetection* out, int max_out, float& ms) {
+                std::this_thread::sleep_for(kRun);
+                ms = 60.0f;
+                out[0].score = static_cast<float>(++runs);
+                return (std::min)(1, max_out);
+            });
+    };
+    uint8_t pixel = 0;
+    mbt::FrameView f;
+    f.right = &pixel;
+    f.width = 1280u;
+    f.height = 800u;
+    f.timestamp_s = 10.0;
+    std::array<lpscam::PersonDetection, mbt::kMaxDetections> out{};
+    float ms = 0.0f;
+    auto det = make();
+    const auto wait_done = [&](const mbt::FrameView& now) {   // polls until the run is over (or 2 s)
+        int got = kPending;
+        for (const auto t0 = Clock::now(); got == kPending && ms_since(t0) < 2000.0;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            got = det->poll(now, out.data(), mbt::kMaxDetections, ms);
+        }
+        return got;
+    };
+    const auto settle = [&](int n) {   // the n-th run is over, its result not collected
+        for (const auto t0 = Clock::now(); runs.load() < n && ms_since(t0) < 2000.0;) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    };
+
+    const int idle = det->poll(f, out.data(), mbt::kMaxDetections, ms);
+    auto t0 = Clock::now();
+    const bool started = det->start(f);
+    const bool again = det->start(f);
+    const int early = det->poll(f, out.data(), mbt::kMaxDetections, ms);
+    const double caller_ms = ms_since(t0);
+    const int first = wait_done(f);
+    const float first_score = out[0].score, first_ms = ms;
+    const int twice = det->poll(f, out.data(), mbt::kMaxDetections, ms);
+
+    det->start(f);
+    settle(2);
+    const bool uncollected = det->start(f);
+    mbt::FrameView other = f;
+    other.width = 640u;
+    other.height = 400u;
+    const int resized = det->poll(other, out.data(), mbt::kMaxDetections, ms);
+
+    det->start(f);
+    settle(3);
+    mbt::FrameView late = f;
+    late.timestamp_s = f.timestamp_s + 0.6;
+    const int stale = det->poll(late, out.data(), mbt::kMaxDetections, ms);
+    const bool after_drop = det->start(late);
+    const int fresh = wait_done(late);
+
+    mbt::FrameView empty = f;
+    empty.right = nullptr;
+    const bool bad_frame = det->start(empty);
+    const bool after_bad = det->start(f);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    t0 = Clock::now();
+    det.reset();   // in the middle of a run
+    const double end_ms = ms_since(t0);
+    std::printf("{\"idle\":%d,\"started\":%d,\"again\":%d,\"early\":%d,\"caller_ms\":%.3f,\"first\":%d,\"first_score\":%g,"
+                "\"first_ms\":%g,\"twice\":%d,\"uncollected\":%d,\"resized\":%d,\"stale\":%d,\"after_drop\":%d,\"fresh\":%d,"
+                "\"bad_frame\":%d,\"after_bad\":%d,\"end_ms\":%.1f,\"runs\":%d,\"prepared\":%d,\"pending\":%d}\n",
+                idle, started, again, early, caller_ms, first, static_cast<double>(first_score), static_cast<double>(first_ms),
+                twice, uncollected, resized, stale, after_drop, fresh, bad_frame, after_bad, end_ms, runs.load(),
+                prepared.load(), kPending);
     return 0;
 }
 
@@ -1004,6 +1167,34 @@ public:
         return inner.infer_roi(f, roi, seed, slot, mask, ms);
     }
 };
+
+/* AI runs per second at 30 fps: person in view, just left, and gone for long; then the time to find them again. */
+static int empty_room() {
+    namespace mbt = lpscam::mbt;
+    (void)read_numbers();
+    NoDetectorBackend be;
+    be.with_detector = true;
+    be.inner.people[0] = { true, 0.40f, 0.95f, 60, 200 };
+    auto tracker = std::make_unique<mbt::MultiBodyTracker>();
+    const uint32_t W = 320, H = 200;
+    std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u), mask(LPSCAM_MASK_BYTES, 0u);
+    int runs[4] = {}, found_after = -1;
+    for (int k = 0; k < 510; ++k) {                       // 0-2 s in view, 2-15 s empty, then back
+        be.inner.people[0].visible = k < 60 || k >= 450;
+        be.inner.render(frame, W, H);
+        mbt::FrameView fv;
+        fv.left = frame.data(); fv.right = frame.data(); fv.width = W; fv.height = H;
+        fv.timestamp_s = 50.0 + k / 30.0;
+        mbt::TrackerOutput out;
+        tracker->process(be, fv, out, mask.data());
+        const int part = k < 60 ? 0 : k < 180 ? 1 : (k >= 270 && k < 450) ? 2 : 3;
+        runs[part] += out.roi_runs;
+        if (k >= 450 && found_after < 0 && out.tracked_mask) found_after = k - 450;
+    }
+    std::printf("{\"in_view\":%.1f,\"just_left\":%.1f,\"empty\":%.1f,\"found_after\":%d}\n",
+                runs[0] / 2.0, runs[1] / 4.0, runs[2] / 6.0, found_after);
+    return 0;
+}
 
 static int fallback_regression(bool with_detector) {
     namespace mbt = lpscam::mbt;
@@ -1368,7 +1559,15 @@ static int run_identity_texture() {
     LPSCamBodySlot s{};
     const double dt = 1.0 / 60.0;
     // Three gates locked on shirt A at cx = 0.30
-    DancerIdentityGateCpp g_jump_b, g_jump_a, g_near_b;
+    const auto black = uniform(35u, 128u, 128u), white = uniform(200u, 128u, 128u);
+    DancerIdentityGateCpp g_jump_b, g_jump_a, g_near_b, g_plain_other, g_plain_same;
+    for (int k = 0; k < 5; ++k) {
+        body_at(0.30, s);
+        g_plain_other.validate(s, sig_of(black, s), dt); g_plain_same.validate(s, sig_of(black, s), dt);
+    }
+    body_at(0.75, s);
+    const bool plain_other = g_plain_other.validate(s, sig_of(white, s), dt);
+    const bool plain_same = g_plain_same.validate(s, sig_of(black, s), dt);
     for (int k = 0; k < 5; ++k) {
         body_at(0.30, s);
         const auto sa = sig_of(shirt_a, s);
@@ -1400,9 +1599,11 @@ static int run_identity_texture() {
 
     std::printf(
         "{\"jump_b\":%s,\"jump_a\":%s,\"near_b\":%s,\"sim_ab\":%.6f,\"sim_aa\":%.6f,"
-        "\"impostor_tracked\":%s,\"impostor_out_x\":%.6f,\"rejected_streak\":%d}\n",
+        "\"impostor_tracked\":%s,\"impostor_out_x\":%.6f,\"rejected_streak\":%d,\"identity_rejected\":%s,"
+        "\"plain_other\":%s,\"plain_same\":%s}\n",
         jump_b ? "true" : "false", jump_a ? "true" : "false", near_b ? "true" : "false", sim_ab, sim_aa,
-        impostor_tracked ? "true" : "false", impostor_out_x, streak
+        impostor_tracked ? "true" : "false", impostor_out_x, streak, pipe.identity_rejected() ? "true" : "false",
+        plain_other ? "true" : "false", plain_same ? "true" : "false"
     );
     return 0;
 }
@@ -1704,6 +1905,7 @@ int main(int argc, char** argv) {
     if (mode == "--test-energy")      return run_energy_parity();
     if (mode == "--test-stereo")      return run_stereo_parity();
     if (mode == "--test-stereo-swapped") return run_stereo_swapped_parity();
+    if (mode == "--test-stereo-cloth") return run_stereo_cloth();
     if (mode == "--test-imm")         return run_imm_parity();
     if (mode == "--test-coasting")    return run_coasting_and_mask_parity();
     if (mode == "--test-pipeline-stereo-arm") return run_pipeline_stereo_arm();
@@ -1733,6 +1935,7 @@ int main(int argc, char** argv) {
     if (mode == "--feed-assign")       return feed::assign_scenario();
     if (mode == "--feed-fallback")     return feed::fallback_regression(false);
     if (mode == "--feed-solo-detector") return feed::fallback_regression(true);
+    if (mode == "--feed-empty-room")   return feed::empty_room();
     if (mode == "--feed-tracker-raw-confidence") return feed::tracker_raw_confidence();
     if (mode == "--feed-arm_guards") return feed_arm_guards();
     if (mode == "--feed-body_model") return feed_body_model();
@@ -1745,6 +1948,7 @@ int main(int argc, char** argv) {
     if (mode == "--feed-body-pacer") return feed_body_pacer();
     if (mode == "--feed-quality-governor") return feed_quality_governor();
     if (mode == "--test-quality-levels") return feed::quality_levels();
+    if (mode == "--test-background-detector") return feed::background_detector();
     if (mode == "--test-pipeline-live") return pipeline_checks::run();
     return 2;
 }

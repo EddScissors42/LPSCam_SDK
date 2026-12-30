@@ -555,6 +555,16 @@ class TestTrackerScenarios(_Case):
             self.assertAlmostEqual(end[s][1], 1.0 - start[s][1], delta=0.02, msg="the slot followed its person")
         self.assertTrue(all(set(b) == {0, 1} for b, _ in out[59:]), "nobody is lost on the way")
 
+    def test_second_player_who_comes_back_first_is_still_the_second(self):
+        a, b = self._p(0.36), self._p(0.62)
+        out = self._track([(a, self.OUT)] * 30 + [(a, b)] * 90 + [(self.OUT, self.OUT)] * 24 + [(self.OUT, b)] * 15 + [(a, b)] * 120)
+        first = next(bodies for bodies, _ in out[144:] if bodies)
+        self.assertEqual(set(first), {1})
+        end = out[-1][0]
+        self.assertAlmostEqual(end[0][1], 0.36, delta=0.03)
+        self.assertAlmostEqual(end[1][1], 0.62, delta=0.03)
+        self.assertEqual(out[-1][1][2], 0, "nobody had to be exchanged")
+
     def test_audit_swaps_slot_state_when_the_association_followed_the_wrong_person(self):
         frames = self._duo(60)
         frames += [(self._p(0.7), self._p(0.3))] * 60   # A and B trade places between two frames

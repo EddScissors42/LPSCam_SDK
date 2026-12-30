@@ -95,9 +95,9 @@ class TestRestartRecovery(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.native_dir = _ensure_native_built()
 
-    def _spawn_service(self, env: dict) -> subprocess.Popen:
+    def _spawn_service(self, env: dict, *extra: str) -> subprocess.Popen:
         return subprocess.Popen(
-            [str(self.native_dir / "LPSCamService.exe"), "--console", "--test-synthetic"],
+            [str(self.native_dir / "LPSCamService.exe"), "--console", "--test-synthetic", *extra],
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -244,6 +244,95 @@ class TestRestartRecovery(unittest.TestCase):
             self._stop_proc(svc1)
             if svc2 is not None:
                 self._stop_proc(svc2)
+
+    def test_existing_handle_resumes_after_a_clean_restart(self):
+        """Service restart (services.msc, sc stop / start, monitor recovery): the old service closes in order, and the
+        programs that were reading go on with the new one, as after a crash."""
+        from lpscam_sdk import LPSCamServiceBackend
+
+        ns = f"rc_{secrets.token_hex(4)}"
+        env = dict(os.environ, LPSCAM_IPC_NAMESPACE=ns, LPSCAM_DLL_PATH=str(self.native_dir / "PSCamera10.dll"))
+        svc1, svc2, cam = self._spawn_service(env, "--managed"), None, None
+        try:
+            with mock.patch.dict(os.environ, {"LPSCAM_IPC_NAMESPACE": ns, "LPSCAM_DLL_PATH": env["LPSCAM_DLL_PATH"]}):
+                self.assertIsNotNone(self._wait_status(lambda s: True, 5.0), "first service not reachable")
+                cam = LPSCamServiceBackend(target_w=640, target_h=400, target_fps=60)
+                self.assertTrue(cam.start())
+                self.assertTrue(cam.enable_body_tracking(True))
+                seq = self._wait_new_frame(cam, 0, 3.0)
+                self.assertGreater(seq, 0)
+
+                k32 = _kernel32()
+                k32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+                k32.OpenEventW.restype = ctypes.c_void_p
+                k32.SetEvent.argtypes = [ctypes.c_void_p]
+                stop = k32.OpenEventW(0x0002, 0, f"Local\\LPSCamServiceStop_{ns}")
+                self.assertTrue(stop, "stop event of the managed service not found")
+                k32.SetEvent(stop)
+                k32.CloseHandle(stop)
+                self.assertEqual(svc1.wait(timeout=10), 0)
+                seq = max(seq, self._read_seq(cam, 0)[1])
+
+                svc2 = self._spawn_service(env, "--managed")
+                st = self._wait_status(lambda s: s["active_clients"] >= 1, 5.0)
+                self.assertEqual((st or {}).get("active_clients"), 1, "open program not counted after the restart")
+                self.assertGreater(self._wait_new_frame(cam, seq, 5.0), seq, "no frames after a clean restart")
+                body, dl = None, time.monotonic() + 5.0
+                while body is None and time.monotonic() < dl:
+                    body = cam.read_body_frame(only_new=True)
+                    time.sleep(0.02)
+                self.assertIsNotNone(body, "no bodies after a clean restart")
+
+                # The old control pipe is gone: the next control call opens the session again, body tracking included
+                self.assertTrue(cam.usb_dev.set_led(False), cam.last_error)
+                body, dl = None, time.monotonic() + 3.0
+                while body is None and time.monotonic() < dl:
+                    body = cam.read_body_frame(only_new=True)
+                    time.sleep(0.02)
+                self.assertIsNotNone(body, "body tracking lost when the session was opened again")
+                # A second start() replaces the session, it does not leave the first one holding the camera
+                self.assertTrue(cam.start())
+                st = self._wait_status(lambda s: s["active_clients"] == 1, 3.0)
+                self.assertEqual(st["active_clients"], 1)
+                cam.stop()
+                self.assertFalse(cam.usb_dev.set_led(True), "a stopped session must stay closed")
+                self.assertEqual(self._wait_status(lambda s: s["active_clients"] == 0, 3.0)["active_clients"], 0)
+        finally:
+            if cam is not None:
+                cam.stop()
+            for svc in (svc1, svc2):
+                if svc is not None:
+                    self._stop_proc(svc)
+
+    def test_last_picture_does_not_outlive_its_session(self):
+        """Once nobody uses the camera, no picture stays in the shared memory, and the next program never starts with it."""
+        from lpscam_sdk import LPSCamServiceBackend
+
+        ns = f"rp_{secrets.token_hex(4)}"
+        env = dict(os.environ, LPSCAM_IPC_NAMESPACE=ns, LPSCAM_DLL_PATH=str(self.native_dir / "PSCamera10.dll"))
+        svc = self._spawn_service(env)
+        try:
+            with mock.patch.dict(os.environ, {"LPSCAM_IPC_NAMESPACE": ns, "LPSCAM_DLL_PATH": env["LPSCAM_DLL_PATH"]}):
+                self.assertIsNotNone(self._wait_status(lambda s: True, 5.0), "service not reachable")
+                cam = LPSCamServiceBackend(target_w=640, target_h=400, target_fps=60)
+                self.assertTrue(cam.start())
+                self.assertGreater(self._wait_new_frame(cam, 0, 3.0), 0)
+                cam.stop()
+                self._wait_status(lambda s: s["active_clients"] == 0 and s["device_state"] == "READY", 5.0)
+                k32 = _kernel32()
+                h = k32.OpenFileMappingW(FILE_MAP_READ, 0, f"Local\\LPSCamVideo_{ns}")
+                view = k32.MapViewOfFile(h, FILE_MAP_READ, 0, 0, 8192)
+                try:
+                    self.assertEqual(ctypes.c_uint64.from_address(view + SEQ_OFFSET).value & 1, 1, "old frame still readable")
+                    self.assertEqual(ctypes.string_at(view + 4096, 4096), bytes(4096), "old picture still in memory")
+                finally:
+                    k32.UnmapViewOfFile(view)
+                    k32.CloseHandle(h)
+                self.assertTrue(cam.start())
+                self.assertGreater(self._wait_new_frame(cam, 0, 3.0), 0)
+                cam.stop()
+        finally:
+            self._stop_proc(svc)
 
     def test_restart_without_readers_starts_idle(self):
         """No handle survives the crash: the new instance must not start capture on its own."""

@@ -147,9 +147,9 @@ def render_sidebar_bmp(width: int, height: int) -> Image.Image:
 def render_small_bmp(width: int, height: int) -> Image.Image:
     """Renders the inner-page header badge from the real LPSCam app icon on the white header."""
     canvas = Image.new("RGBA", (width, height), (255, 255, 255, 255))
-    icon = Image.open(ROOT_DIR / "assets" / "icons" / "app_icon.ico")
-    icon.size = max(icon.info.get("sizes", {(256, 256)}))
-    src = icon.convert("RGBA")
+    with Image.open(ROOT_DIR / "assets" / "icons" / "app_icon.ico") as icon:
+        icon.size = max(icon.info.get("sizes", {(256, 256)}))
+        src = icon.convert("RGBA")
     bbox = src.getchannel("A").getbbox()
     if bbox:
         src = src.crop(bbox)

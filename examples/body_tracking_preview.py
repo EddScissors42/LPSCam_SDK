@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import time
 
 import cv2
 import numpy as np
@@ -46,20 +47,28 @@ SLOT_COLORS_BGR = (
 def main() -> int:
     cam = LPSCamServiceBackend(target_w=1280, target_h=800, target_fps=60, eye=EYE_RIGHT)
     if not cam.start():
-        print("[ERROR] Could not connect to LPSCamService. Make sure LPSCamMonitor service is running.")
+        print(f"[ERROR] {cam.last_error}")
         return 1
 
     if not cam.enable_body_tracking(True):
-        print("[ERROR] Body tracking could not start (onnxruntime.dll / pose_landmark_full.onnx missing?).")
+        print(f"[ERROR] {cam.last_error} (onnxruntime.dll / pose_landmark_full.onnx missing?)")
         cam.stop()
         return 2
 
     print("[OK] Body tracking active! Press Q or ESC to quit.")
+    body = mask = None
+    body_t = mask_t = 0.0
     try:
         while True:
             frame = cam.read_frame(only_new=False)
-            body = cam.read_body_frame(only_new=False)
-            mask = cam.read_silhouette_mask(only_new=False)
+            # Bodies come 30 times a second, pictures 60: only the picture waits (each only_new=False read waits for new
+            # data, up to 50 ms), and the last skeleton stays on screen until the next one, 0.3 s at most.
+            now = time.monotonic()
+            new_body, new_mask = cam.read_body_frame(only_new=True), cam.read_silhouette_mask(only_new=True)
+            if new_body is not None or now - body_t > 0.3:
+                body, body_t = new_body, now
+            if new_mask is not None or now - mask_t > 0.3:
+                mask, mask_t = new_mask, now
             if frame is None:
                 if (cv2.waitKey(5) & 0xFF) in (ord("q"), ord("Q"), 27):
                     break

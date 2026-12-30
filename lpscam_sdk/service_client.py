@@ -11,21 +11,38 @@ import os
 from pathlib import Path
 import sys
 import threading
-from typing import Iterator, Optional
+import time
+from typing import Callable, Iterator, Optional
 
 import cv2
 import numpy as np
 
 from .constants import DEFAULT_EYE, EYE_BOTH_SBS, EYE_LEFT, EYE_RIGHT
 from .diag import ps4_log
+from .firmware_manager import PS4FirmwareManager
 from .frame_streamer import PS4CameraBackend
 
 LPSCAM_OK = 0
+LPSCAM_ERR_INVALID_ARG = -1
 LPSCAM_ERR_NO_SERVICE = -2
+LPSCAM_ERR_NO_DEVICE = -3
 LPSCAM_ERR_NO_FRAME = -4
 LPSCAM_ERR_UNSUPPORTED = -6
 
 _STOP_DRAIN_TIMEOUT_S = 1.0
+# With only_new=False a read may repeat the last result for this long, never for ever (camera unplugged, service gone)
+_REPEAT_BODY_S = 0.3
+_REPEAT_FRAME_S = 1.0
+# LPSCamMonitor starts LPSCamService this long after the camera is plugged in, at most (firmware upload included)
+_SERVICE_START_WAIT_S = 12.0
+
+_STATUS_TEXT = {
+    LPSCAM_ERR_INVALID_ARG: "invalid request",
+    LPSCAM_ERR_NO_SERVICE: "LPSCamService is not running (it starts when the camera is plugged in)",
+    LPSCAM_ERR_NO_DEVICE: "LPSCamService could not open the camera",
+    LPSCAM_ERR_UNSUPPORTED: "not supported by this version of LPSCamService",
+    -7: "internal error in LPSCamService (see lpscam_service.log)",
+}
 
 LPSCAM_MAX_WIDTH = 1280
 LPSCAM_MAX_HEIGHT = 800
@@ -425,12 +442,15 @@ class LPSCamServiceBackend:
         target_h: int = 800,
         target_fps: int = 60,
         eye: str = DEFAULT_EYE,
+        auto_reconnect: bool = True,
         **_kwargs,
     ):
         self.target_w = int(target_w)
         self.target_h = int(target_h)
         self.target_fps = int(target_fps)
-        self.eye = eye if eye in _EYE_TO_ENUM else DEFAULT_EYE
+        self.eye = PS4CameraBackend._normalize_eye(eye)
+        self.auto_reconnect = bool(auto_reconnect)   # a control call after a service restart opens the session again
+        self.last_error = ""                         # why the last start() or control call failed
         self.actual_width = self.target_w
         self.actual_height = self.target_h
         self.actual_fps = self.target_fps
@@ -441,13 +461,18 @@ class LPSCamServiceBackend:
         self._idle_cv = threading.Condition(self._handle_lock)
         self._in_flight = 0
         self._closing = False
-        self._bgr_buf = np.empty((LPSCAM_MAX_HEIGHT, LPSCAM_MAX_WIDTH * 2, 3), dtype=np.uint8)
+        self._session_lock = threading.RLock()   # start / stop / reopen, one at a time
+        self._stereo_lock = threading.Lock()
+        self._wanted = False                     # between start() and stop()
+        self._bgr_size = 0                       # bytes of the last picture
+        self._bgr_spare: Optional[np.ndarray] = None
         self._left_yuy2 = np.empty(LPSCAM_MAX_EYE_YUY2_BYTES, dtype=np.uint8)
         self._right_yuy2 = np.empty(LPSCAM_MAX_EYE_YUY2_BYTES, dtype=np.uint8)
         self._mask_buf = np.empty((LPSCAM_MASK_HEIGHT, LPSCAM_MASK_WIDTH), dtype=np.uint8)
         self._last_frame: Optional[np.ndarray] = None
         self._last_body: Optional[dict] = None
         self._last_mask: Optional[np.ndarray] = None
+        self._last_t = {"frame": 0.0, "body": 0.0, "mask": 0.0}
         self.last_frame_meta: Optional[dict] = None  # seq, clocks and size of the last frame read
         self._body_enabled = False
         self.usb_dev = _ServiceUsbDevProxy(self)
@@ -475,9 +500,23 @@ class LPSCamServiceBackend:
                         self._in_flight = 0
                         self._idle_cv.notify_all()
 
+    def _fail(self, what: str, rc: int) -> None:
+        self.last_error = f"{what}: {_STATUS_TEXT.get(rc, f'error {rc}')}"
+
     def start(self) -> bool:
+        """Opens a session with LPSCamService. `last_error` says why when it returns False."""
+        with self._session_lock:
+            if self._handle:
+                self.stop()   # the old session would keep the camera and its light on for ever
+            self._wanted = True
+            ok = self._open_session()
+            self._wanted = ok
+            return ok
+
+    def _open_session(self) -> bool:
         dll = _load_lpscam_dll()
         if dll is None:
+            self.last_error = "PSCamera10.dll was not found or could not be loaded"
             return False
 
         cfg = _LPSCamOpenConfig()
@@ -490,7 +529,9 @@ class LPSCamServiceBackend:
         handle = ctypes.c_void_p(0)
         rc = int(dll.LPSCam_Open(ctypes.byref(handle), ctypes.byref(cfg)))
         if rc != LPSCAM_OK or not handle.value:
+            self._fail("Camera not opened", rc)
             return False
+        self.last_error = ""
 
         with self._handle_lock:
             self._closing = False
@@ -499,7 +540,7 @@ class LPSCamServiceBackend:
         st = query_service_status()
         if st:
             if st["width"]:
-                self.actual_width = st["width"]
+                self.actual_width = st["width"] * (2 if self.eye == EYE_BOTH_SBS else 1)
             if st["height"]:
                 self.actual_height = st["height"]
             if st["fps"]:
@@ -509,6 +550,14 @@ class LPSCamServiceBackend:
         return True
 
     def stop(self) -> None:
+        self._wanted = False   # before the lock: a control call that is reconnecting sees it, gives up and closes
+        if self._session_lock.acquire(timeout=_STOP_DRAIN_TIMEOUT_S):
+            try:
+                self._close_session()
+            finally:
+                self._session_lock.release()
+
+    def _close_session(self) -> None:
         with self._handle_lock:
             self._closing = True
             dll = self._dll
@@ -532,60 +581,104 @@ class LPSCamServiceBackend:
         self._last_mask = None
 
     def set_eye(self, eye: str) -> None:
-        if eye in _EYE_TO_ENUM:
-            self.eye = eye
+        self.eye = PS4CameraBackend._normalize_eye(eye)
+
+    def _control(self, what: str, call: Callable[[ctypes.CDLL, ctypes.c_void_p], int]) -> int:
+        """
+        One control call. LPSCamService restarted: frames go on by themselves, but this session can no longer ask for
+        anything, so it is opened again once (body tracking included) and the call repeated.
+        """
+        rc = LPSCAM_ERR_NO_SERVICE
+        for attempt in range(2):
+            with self._call_slot() as (dll, handle):
+                if dll is None or not handle:
+                    break
+                rc = int(call(dll, ctypes.c_void_p(handle)))
+            if rc != LPSCAM_ERR_NO_SERVICE or attempt or not self.auto_reconnect:
+                break
+            with self._session_lock:
+                if not self._wanted:
+                    break
+                body = self._body_enabled
+                self._close_session()
+                if not self._open_session():
+                    break
+                if not self._wanted:      # stop() came meanwhile
+                    self._close_session()
+                    break
+            if body:
+                with self._call_slot() as (dll, handle):
+                    if dll is not None and handle and int(dll.LPSCam_EnableBodyTracking(ctypes.c_void_p(handle), 1)) == LPSCAM_OK:
+                        self._body_enabled = True
+        if rc != LPSCAM_OK:
+            self._fail(what, rc)
+        return rc
 
     def _set_led_remote(self, on: bool) -> bool:
-        with self._call_slot() as (dll, handle):
-            if dll is None or not handle:
-                return False
-            rc = int(dll.LPSCam_SetLed(ctypes.c_void_p(handle), 1 if on else 0))
-            return rc == LPSCAM_OK
+        return self._control("Light not changed", lambda dll, h: dll.LPSCam_SetLed(h, 1 if on else 0)) == LPSCAM_OK
+
+    def _repeat(self, kind: str, last, max_age_s: float):
+        """The last result, for a read that found nothing new, while it still says something about now."""
+        return last if last is not None and time.monotonic() - self._last_t[kind] <= max_age_s else None
 
     def read_frame(self, only_new: bool = False) -> Optional[np.ndarray]:
+        """
+        The selected eye as BGR (a new array every time). only_new=True: None at once without a new picture; otherwise
+        waits up to 50 ms and then repeats the last picture, for one second at most.
+        """
         with self._call_slot() as (dll, handle):
             if dll is None or not handle:
                 return None
             eye_enum = _EYE_TO_ENUM.get(self.eye, 0)
             meta = _LPSCamFrameMeta()
             meta.struct_size = ctypes.sizeof(_LPSCamFrameMeta)
-            flat_ptr = self._bgr_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
             timeout_ms = 0 if only_new else 50
-            rc = int(
-                dll.LPSCam_ReadColorBgr(
-                    ctypes.c_void_p(handle),
-                    eye_enum,
-                    flat_ptr,
-                    int(self._bgr_buf.nbytes),
-                    ctypes.byref(meta),
-                    timeout_ms,
-                )
-            )
+            # The DLL writes into the array this returns (3 MB: no second copy); too small = the video mode changed
+            rc = LPSCAM_ERR_INVALID_ARG
+            for size in (self._bgr_size * (2 if self.eye == EYE_BOTH_SBS else 1), LPSCAM_MAX_WIDTH * 2 * LPSCAM_MAX_HEIGHT * 3):
+                buf, self._bgr_spare = self._bgr_spare, None
+                if buf is None or buf.nbytes != size:
+                    buf = np.empty(size, dtype=np.uint8)
+                if size:
+                    rc = int(
+                        dll.LPSCam_ReadColorBgr(
+                            ctypes.c_void_p(handle),
+                            eye_enum,
+                            buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                            size,
+                            ctypes.byref(meta),
+                            timeout_ms,
+                        )
+                    )
+                if rc != LPSCAM_ERR_INVALID_ARG:
+                    break
             if rc == LPSCAM_ERR_NO_FRAME:
-                return None if only_new else self._last_frame
+                self._bgr_spare = buf
+                return None if only_new else self._repeat("frame", self._last_frame, _REPEAT_FRAME_S)
             if rc != LPSCAM_OK or meta.width == 0 or meta.height == 0:
                 return None
 
-            self.actual_width = int(meta.width // 2) if self.eye == EYE_BOTH_SBS else int(meta.width)
+            self.actual_width = int(meta.width)   # of this picture: both eyes side by side with "sbs"
             self.actual_height = int(meta.height)
             self.actual_fps = int(meta.fps) or self.actual_fps
             self.last_frame_meta = _frame_meta_dict(meta)
 
             nbytes = int(meta.height) * int(meta.width) * 3
-            view = np.frombuffer(self._bgr_buf.data, dtype=np.uint8, count=nbytes).reshape(
-                (int(meta.height), int(meta.width), 3)
-            )
-            frame = view.copy()
-            self._last_frame = frame
+            self._bgr_size = nbytes // (2 if eye_enum == _EYE_TO_ENUM[EYE_BOTH_SBS] else 1)
+            frame = (buf if buf.nbytes == nbytes else buf[:nbytes].copy()).reshape((int(meta.height), int(meta.width), 3))
+            self._last_frame, self._last_t["frame"] = frame, time.monotonic()
             return frame
 
     def read_stereo_frames(self, only_new: bool = False) -> Optional[tuple[np.ndarray, np.ndarray]]:
         with self._call_slot() as (dll, handle):
             if dll is None or not handle:
                 return None
+            return self._read_stereo(dll, handle, 0 if only_new else 50)
+
+    def _read_stereo(self, dll: ctypes.CDLL, handle: int, timeout_ms: int) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        with self._stereo_lock:   # one pair of buffers for every reader thread
             meta = _LPSCamFrameMeta()
             meta.struct_size = ctypes.sizeof(_LPSCamFrameMeta)
-            timeout_ms = 0 if only_new else 50
             rc = int(
                 dll.LPSCam_ReadStereoYuy2(
                     ctypes.c_void_p(handle),
@@ -611,20 +704,25 @@ class LPSCamServiceBackend:
     # API v2 — On-Demand ONNX Runtime Body Tracking & Silhouette Mask
     # =========================================================================
     def enable_body_tracking(self, enabled: bool) -> bool:
-        with self._call_slot() as (dll, handle):
-            if dll is None or not handle or not hasattr(dll, "LPSCam_EnableBodyTracking"):
-                return False
-            rc = int(dll.LPSCam_EnableBodyTracking(ctypes.c_void_p(handle), 1 if enabled else 0))
-            if rc == LPSCAM_OK:
-                with self._handle_lock:
-                    self._body_enabled = bool(enabled)
-                if not enabled:
-                    self._last_body = None
-                    self._last_mask = None
-                return True
+        """
+        Turns body tracking on or off for this session. The first call loads the AI model (usually under 1 s, up to
+        about 11 s): keep it off the UI thread. `last_error` says why when it returns False.
+        """
+        if self._dll is not None and not hasattr(self._dll, "LPSCam_EnableBodyTracking"):
+            self._fail("Body tracking not changed", LPSCAM_ERR_UNSUPPORTED)
             return False
+        rc = self._control("Body tracking not changed", lambda dll, h: dll.LPSCam_EnableBodyTracking(h, 1 if enabled else 0))
+        if rc != LPSCAM_OK:
+            return False
+        with self._handle_lock:
+            self._body_enabled = bool(enabled)
+        if not enabled:
+            self._last_body = None
+            self._last_mask = None
+        return True
 
     def read_body_frame(self, only_new: bool = False) -> Optional[dict]:
+        """only_new=True: None at once without a new frame; otherwise waits up to 50 ms and then repeats the last (0.3 s)."""
         with self._call_slot() as (dll, handle):
             if dll is None or not handle or not hasattr(dll, "LPSCam_ReadBodyFrame"):
                 return None
@@ -633,7 +731,7 @@ class LPSCamServiceBackend:
             timeout_ms = 0 if only_new else 50
             rc = int(dll.LPSCam_ReadBodyFrame(ctypes.c_void_p(handle), ctypes.byref(raw), timeout_ms))
             if rc == LPSCAM_ERR_NO_FRAME:
-                return None if only_new else self._last_body
+                return None if only_new else self._repeat("body", self._last_body, _REPEAT_BODY_S)
             if rc != LPSCAM_OK:
                 return None
 
@@ -674,7 +772,7 @@ class LPSCamServiceBackend:
                 "inference_ms": float(raw.inference_ms),
                 "bodies": bodies,
             }
-            self._last_body = out
+            self._last_body, self._last_t["body"] = out, time.monotonic()
             return out
 
     @property
@@ -750,11 +848,11 @@ class LPSCamServiceBackend:
                 )
             )
             if rc == LPSCAM_ERR_NO_FRAME:
-                return None if only_new else self._last_mask
+                return None if only_new else self._repeat("mask", self._last_mask, _REPEAT_BODY_S)
             if rc != LPSCAM_OK:
                 return None
             mask = self._mask_buf.copy()
-            self._last_mask = mask
+            self._last_mask, self._last_t["mask"] = mask, time.monotonic()
             return mask
 
 
@@ -785,23 +883,72 @@ class AutoPS4CameraBackend:
         )
         self._prefer_service = bool(prefer_service)
         self._active: Optional[object] = None
+        self._cancel_wait = threading.Event()
         self.via_service: bool = False
+        self.last_error = ""   # why the last start() failed
+
+    @staticmethod
+    def _service_is_coming() -> Optional[bool]:
+        """
+        True: the camera is plugged in and LPSCamMonitor is running, so LPSCamService answers in some seconds. Taking
+        the camera directly meanwhile would lock every game out of it. None: the monitor runs without a camera.
+        """
+        if os.environ.get("LPSCAM_IPC_NAMESPACE", "").strip():
+            return False
+        from .diagnostics import query_windows_service_state
+        from .winusb_bindings import enumerate_present_device_ids
+
+        try:
+            plugged = any("VID_05A9&PID_05" in dev.upper() for dev in enumerate_present_device_ids())
+            return (plugged or None) if query_windows_service_state() in ("running", "pending") else False
+        except Exception:
+            return False
 
     def start(self) -> bool:
+        if self._active is not None:
+            self.stop()
+        self._cancel_wait.clear()
         if self._prefer_service:
             svc = LPSCamServiceBackend(**self._kwargs)
-            if svc.start():
-                self._active = svc
-                self.via_service = True
-                return True
+            deadline = time.monotonic() + _SERVICE_START_WAIT_S
+            firmware_checked = False
+            plugged_t = time.monotonic()
+            while True:
+                if svc.start():
+                    self._active = svc
+                    self.via_service = True
+                    self.last_error = ""
+                    return True
+                self.last_error = svc.last_error
+                now = time.monotonic()
+                coming = self._service_is_coming()
+                if coming:
+                    plugged_t = now
+                # None: the monitor runs and the camera is away, as it is for about 1 s after its firmware was loaded
+                if now >= deadline or coming is False or now - plugged_t > 2.5:
+                    break
+                if not firmware_checked:   # the monitor cannot load a file that Setup, without internet, did not get
+                    firmware_checked = True
+                    if not PS4FirmwareManager.has_valid_firmware() and PS4FirmwareManager.ensure_firmware():
+                        plugged_t = time.monotonic()
+                        deadline = plugged_t + 30.0   # the monitor tries again within 24 s
+                if self._cancel_wait.wait(0.25):
+                    return False
         direct = PS4CameraBackend(**self._kwargs)
         if direct.start():
             self._active = direct
             self.via_service = False
+            self.last_error = ""
             return True
+        self.last_error = "; ".join(t for t in (self.last_error, "the camera could not be opened directly either") if t)
         return False
 
+    def cancel_start(self) -> None:
+        """Ends a start() that is waiting for the service in another thread."""
+        self._cancel_wait.set()
+
     def stop(self) -> None:
+        self._cancel_wait.set()
         if self._active is not None:
             self._active.stop()  # type: ignore[attr-defined]
             self._active = None
@@ -815,12 +962,15 @@ class AutoPS4CameraBackend:
     def read_frame(self, only_new: bool = False) -> Optional[np.ndarray]:
         if self._active is None:
             return None
-        return self._active.read_frame(only_new=only_new)  # type: ignore[attr-defined]
+        frame = self._active.read_frame(only_new=only_new)  # type: ignore[attr-defined]
+        # The direct backend reuses its buffers after two frames; here every picture belongs to the caller
+        return frame if frame is None or self.via_service else frame.copy()
 
     def read_stereo_frames(self, only_new: bool = False) -> Optional[tuple[np.ndarray, np.ndarray]]:
         if self._active is None:
             return None
-        return self._active.read_stereo_frames(only_new=only_new)  # type: ignore[attr-defined]
+        out = self._active.read_stereo_frames(only_new=only_new)  # type: ignore[attr-defined]
+        return (out["left_bgr"], out["right_bgr"]) if isinstance(out, dict) else out
 
     def enable_body_tracking(self, enabled: bool) -> bool:
         if isinstance(self._active, LPSCamServiceBackend):

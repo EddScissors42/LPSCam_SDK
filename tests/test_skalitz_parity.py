@@ -220,14 +220,9 @@ def _build_parity_cli() -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     exe = out_dir / "skalitz_parity_cli.exe"
     src = SKALITZ_CPP_DIR / "parity_cli.cpp"
-    headers = list(SKALITZ_CPP_DIR.glob("*.hpp")) + list(SKALITZ_CPP_DIR.glob("parity/*.hpp")) + [
-        ROOT_DIR / "native" / "include" / "lpscam.h",
-        ROOT_DIR / "native" / "service" / "pose_detector_math.hpp",
-        ROOT_DIR / "native" / "service" / "multi_body_tracker.hpp",
-        ROOT_DIR / "native" / "service" / "track_roi_state.hpp",
-        ROOT_DIR / "native" / "common" / "sensor_clock.hpp",
-        ROOT_DIR / "native" / "common" / "body_pacer.hpp",
-    ]
+    native = ROOT_DIR / "native"
+    headers = [p for d in ("skalitz_cpp", "skalitz_cpp/parity", "service", "common", "include")
+               for p in (native / d).glob("*.h*")]
     newest = max(p.stat().st_mtime for p in [src, *headers])
     if exe.is_file() and exe.stat().st_mtime >= newest:
         return exe
@@ -367,6 +362,13 @@ class TestSkalitzCppParity(unittest.TestCase):
         self.assertLess(abs(cpp["frac_wrist_disp_px"] - 20.0), 0.1)
         self.assertLess(cpp["frac_max_disp_err_px"], 0.1)
         self.assertAlmostEqual(cpp["frac_torso_depth_m"], cpp["expected_depth_m"], delta=0.015)
+
+    def test_stereo_fast_search_and_repeating_cloth(self):
+        cpp = _run_cli(self.cli, "--test-stereo-cloth")
+        self.assertTrue(cpp["same_joints"])
+        self.assertGreaterEqual(cpp["matched"], 24)
+        self.assertLess(cpp["worst_px"], 1e-6)
+        self.assertEqual(cpp["striped_matched"], 0)   # no depth is better than a wrong one
 
     def test_stereo_swapped_eye_order_is_not_triangulated(self):
         cpp = _run_cli(self.cli, "--test-stereo-swapped")
@@ -830,13 +832,13 @@ class TestSkalitzCppParity(unittest.TestCase):
         w, sh, tr = cpp["wrist"], cpp["shoulder"], cpp["tracked"]
         # 100 ms dip to 0.35 during the swing: still at the held 0.95
         self.assertTrue(all(v >= 0.949 for v in w[60:66]), w[58:70])
-        # Network loses the wrist (raw 0.02): no hold, drops at once (to the estimator's hidden-arm floor 0.32)
-        self.assertTrue(all(v < 0.35 for v in w[90:100]), w[88:102])
+        # Network loses the wrist (raw 0.02): no hold, drops at once (to the estimator's hidden-arm floor 0.28: Inferred, not Tracked)
+        self.assertTrue(all(v < 0.30 for v in w[90:100]), w[88:102])
         self.assertGreaterEqual(w[100], 0.949)   # immediate re-attack
         # Sustained low (raw 0.25 for 1 s): held 0.25 s, below 0.5 within 0.45 s, settles at the raw/floor level
         self.assertTrue(all(v >= 0.949 for v in w[130:144]), w[128:150])
         self.assertLess(w[130 + 27], 0.5)
-        self.assertLess(w[189], 0.35)
+        self.assertLess(w[189], 0.30)
         # Untouched joints are never modified
         self.assertTrue(all(abs(v - 0.95) < 1e-6 for v in sh[:220]))
         # Whole-body dropout: coasting keeps the held level through the 0.25 s hold, then decays; the slot is
@@ -864,6 +866,9 @@ class TestSkalitzCppParity(unittest.TestCase):
         self.assertTrue(cpp["impostor_tracked"])
         self.assertAlmostEqual(cpp["impostor_out_x"], 0.30, delta=0.03)
         self.assertEqual(cpp["rejected_streak"], 1)
+        self.assertTrue(cpp["identity_rejected"])       # the tracker looks for the dancer again
+        self.assertFalse(cpp["plain_other"], msg="a white shirt is not the black one, although neither has a colour")
+        self.assertTrue(cpp["plain_same"])
 
     def test_identity_gate_spatial_logic_matches_python(self):
         person_lock = _legacy_module("skalitz.vision.person_lock")

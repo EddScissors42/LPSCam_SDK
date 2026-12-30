@@ -206,15 +206,20 @@ inline void service_log(const char* fmt, ...) {
     CreateDirectoryW(dir2.c_str(), nullptr);
     std::wstring log_path = dir2 + L"\\lpscam_service.log";
 
-    // Cap log file size at 512 KB
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    const wchar_t* mode = L"ab";
-    if (GetFileAttributesExW(log_path.c_str(), GetFileExInfoStandard, &fad)) {
-        if (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 512u * 1024u) {
-            mode = L"wb";
-        }
+    // A normal account may own these folders (the Sensor app creates them too): never follow a link out of them,
+    // this also runs as SYSTEM
+    for (const std::wstring& p : { dir1, dir2, log_path }) {
+        const DWORD attrs = GetFileAttributesW(p.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return;
     }
-    FILE* f = _wfopen(log_path.c_str(), mode);
+
+    // Cap log file size at 512 KB; the previous one stays as lpscam_service.log.1
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(log_path.c_str(), GetFileExInfoStandard, &fad) &&
+        (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 512u * 1024u)) {
+        MoveFileExW(log_path.c_str(), (log_path + L".1").c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    FILE* f = _wfopen(log_path.c_str(), L"ab");
     if (f) {
         std::fputs(line, f);
         std::fclose(f);

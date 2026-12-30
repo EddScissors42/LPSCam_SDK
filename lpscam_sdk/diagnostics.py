@@ -141,6 +141,18 @@ def _safe(fn: Callable[[], object], default: object) -> object:
         return default
 
 
+def system_dll_state() -> str:
+    """The System32 copy of PSCamera10.dll, the one games load: "same" as the installed runtime, "different", "missing"
+    or "unknown" (no installed runtime to compare with)."""
+    runtime = _registered_runtime_dir()
+    if runtime is None or not (runtime / "PSCamera10.dll").is_file():
+        return "unknown"
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "PSCamera10.dll"
+    if not system.is_file():
+        return "missing"
+    return "same" if system.read_bytes() == (runtime / "PSCamera10.dll").read_bytes() else "different"
+
+
 def collect_facts() -> dict:
     """Runs every quick probe. Slow (up to some seconds): call it off the UI thread."""
     exe = _safe(find_service_exe, None)
@@ -151,6 +163,7 @@ def collect_facts() -> dict:
         "monitor": _safe(query_windows_service_state, "unknown"),
         "service": _safe(query_service_status, None),
         "api_version": _safe(client_api_version, None),
+        "system_dll": _safe(system_dll_state, "unknown"),
         "service_exe": exe is not None,
         "service_version": "",
         "runtime_rc": None,
@@ -202,7 +215,7 @@ def quick_checks(facts: dict) -> list[Check]:
         out.append(Check("usb", "USB port", INFO, "Windows did not report the port speed."))
     elif usb.get("superspeed"):
         out.append(Check("usb", "USB port", OK, "USB 3.0 (SuperSpeed)."))
-    elif state == "BOOTLOADER_UPLOADING":
+    elif state in ("BOOTLOADER_UPLOADING", "DRIVER_MISSING"):  # before its firmware runs the camera is a USB 2.0 device
         out.append(Check("usb", "USB port", INFO, "USB 2.0 link for now. It is checked again once the firmware is running."))
     else:
         out.append(Check("usb", "USB port", FAIL, "Running at USB 2.0 speed, too slow for both lenses.",
@@ -231,6 +244,9 @@ def quick_checks(facts: dict) -> list[Check]:
         out.append(Check("service", "LPSCamService (camera and tracking)", OK, f"Answering{f' ({version})' if version else ''}; {used}."))
     elif not plugged:
         out.append(Check("service", "LPSCamService (camera and tracking)", INFO, "Not running. It starts when the camera is plugged in."))
+    elif state != "READY" or monitor in ("missing", "stopped", "pending"):  # already reported above: not a second problem
+        out.append(Check("service", "LPSCamService (camera and tracking)", INFO,
+                         "Not running yet. LPSCamMonitor starts it once the camera is ready."))
     else:
         out.append(Check("service", "LPSCamService (camera and tracking)", FAIL, "The camera is plugged in, but the service does not answer.",
                          "Unplug the camera, wait 10 seconds and plug it back in. If it still fails, restart Windows."))
@@ -238,6 +254,11 @@ def quick_checks(facts: dict) -> list[Check]:
     api = facts.get("api_version")
     if api is None:
         out.append(Check("dll", "PSCamera10.dll", FAIL, "Not found.", RUN_SETUP_HINT))
+    elif facts.get("system_dll") == "missing":
+        out.append(Check("dll", "PSCamera10.dll", FAIL, "Not in System32, so games cannot find the sensor.", RUN_SETUP_HINT))
+    elif facts.get("system_dll") == "different":
+        out.append(Check("dll", "PSCamera10.dll", WARN, "Games still load the previous version.",
+                         "Restart Windows to finish the update. If this stays, run LPSCam SDK Setup again."))
     elif int(api) >= EXPECTED_API_VERSION:
         out.append(Check("dll", "PSCamera10.dll", OK, f"API v{int(api)}."))
     else:
@@ -496,6 +517,10 @@ def overall_status(checks: Iterable[Check]) -> str:
 # =============================================================================
 def sanitize(text: str) -> str:
     """Removes the user name, the PC name, profile paths and USB serial numbers."""
+    home = os.path.expanduser("~")
+    if len(home) > 3:   # the real folder first: its name may hold any character, such as an apostrophe
+        parts = [re.escape(p) for p in re.split(r"[\\/]+", home) if p]
+        text = re.sub("(?i)" + r"[\\/]+".join(parts) + r"(?!\w)", "%USERPROFILE%", text)
     text = re.sub(r"(?i)\b[a-z]:[\\/]+users[\\/]+[^\\/\r\n\"']+", "%USERPROFILE%", text)
     text = re.sub(r"(?i)(usb[#\\]+vid_[0-9a-f]{4}&pid_[0-9a-f]{4}(?:&mi_[0-9a-f]{2})?)[#\\]+[^#\\\s\"']+", r"\1#<id>", text)
     for name, repl in ((os.environ.get("USERNAME", ""), "<user>"), (os.environ.get("COMPUTERNAME", ""), "<pc>")):

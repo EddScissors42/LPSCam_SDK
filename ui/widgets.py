@@ -652,13 +652,14 @@ class StatusPill(QLabel):
         self._font_heading = font_heading
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setFixedHeight(24)
-        self.set_tone(tone, text)
+        self.refresh_theme()
 
     def set_tone(self, tone: str, text: Optional[str] = None) -> None:
-        self._tone = tone
-        if text is not None:
+        if text is not None and str(text) != self.text():
             self.setText(str(text))
-        self.refresh_theme()
+        if tone != self._tone:  # called for every skeleton: a new style sheet costs far more than the text
+            self._tone = tone
+            self.refresh_theme()
 
     def refresh_theme(self) -> None:
         tone_map = {
@@ -702,11 +703,15 @@ class CameraPreviewCanvas(QFrame):
             self._qimage = None
             self.update()
             return
-        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-        if not rgb.flags["C_CONTIGUOUS"]:
-            rgb = np.ascontiguousarray(rgb)
-        h, w, ch = rgb.shape
-        self._qimage = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+        # Scaled here to the size it is shown at: OpenCV does it far faster than the painter
+        h, w = frame_bgr.shape[:2]
+        dpr = self.devicePixelRatioF()
+        scale = min((self.width() - 2) * dpr / w, (self.height() - 2) * dpr / h)   # paintEvent leaves 1 px on every side
+        if 0.05 < scale < 0.95:
+            w, h = max(1, round(w * scale)), max(1, round(h * scale))
+            frame_bgr = cv2.resize(frame_bgr, (w, h), interpolation=cv2.INTER_AREA if scale < 0.5 else cv2.INTER_LINEAR)
+        self._frame_bgra = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2BGRA)  # the QImage only points to it
+        self._qimage = QImage(self._frame_bgra.data, w, h, 4 * w, QImage.Format.Format_RGB32)
         self.update()
 
     def clear_frame(self, title: str = "Camera Preview Idle", subtitle: str = "") -> None:

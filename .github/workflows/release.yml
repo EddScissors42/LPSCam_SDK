@@ -56,9 +56,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller==6.22.3 ruff ziglang==0.17.1
 
+      # bash stops at the first command that fails; PowerShell only reports the last one
       - name: Build Native Runtime, Lint & Automated Test Suite
+        shell: bash
         run: |
           python native/build_native.py
+          python packaging/fetch_onnx_runtime.py
           ruff check .
           python -m compileall -q main.py version.py assets lpscam_sdk ui native packaging examples tests
           python -m unittest discover -s tests -v

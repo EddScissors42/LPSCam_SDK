@@ -99,6 +99,7 @@ def stage_sdk_tree(stage_dir: Path, native_dir: Path | None = None) -> None:
     shutil.copy2(ROOT_DIR / "pyproject.toml", py_dir / "pyproject.toml")
     shutil.copy2(ROOT_DIR / "README.md", py_dir / "README.md")
     shutil.copy2(ROOT_DIR / "LICENSE", py_dir / "LICENSE")
+    shutil.copytree(ROOT_DIR / "docs", py_dir / "docs", ignore=ignore)   # README.md links to them
 
     inc_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(ROOT_DIR / "native" / "include" / "lpscam.h", inc_dir / "lpscam.h")

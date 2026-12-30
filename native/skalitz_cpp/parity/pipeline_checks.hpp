@@ -134,6 +134,9 @@ inline int run() {
                     r.out.landmarks[lm::LEFT_HIP].visibility, r.out.landmarks[lm::LEFT_KNEE].visibility,
                     r.out.landmarks[lm::LEFT_ANKLE].visibility, r.p->confidence_hold().raw(lm::LEFT_HIP),
                     r.p->confidence_hold().raw(lm::LEFT_KNEE), r.p->confidence_hold().raw(lm::LEFT_ANKLE));
+        for (int i = 0; i < 3; ++i) r.step(LPSCamBodySlot{});   // a short dropout, coasted
+        std::printf(",\"waist_coast\":[%.4f,%.4f,%.4f]", r.out.landmarks[lm::LEFT_HIP].visibility,
+                    r.out.landmarks[lm::LEFT_KNEE].visibility, r.out.landmarks[lm::LEFT_ANKLE].visibility);
     }
     {   // Four frames with left and right flipped by the network: 3D and picture stay together
         Run r;

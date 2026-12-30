@@ -74,5 +74,5 @@ O **LPSCam SDK** é uma plataforma nativa e independente para a **PlayStation 4 
 
 ### Marco 3.2 — O que falta no formato Kinect v2
 - **Orientações:** conferidas com a referência em Python (`tests/test_pscamera10_dll.py`, erro abaixo de 1e-4 a menos do sinal). Falta comparar a convenção com um Kinect v2 real e testar no jogo.
-- **Chão e inclinação da câmera:** não são medidos. O plano informado é um padrão (câmera a 1,05 m, sem inclinação). Quando houver uma medida, ela liga `LPSCAM_KINECT_FRAME_FLAG_FLOOR_VALID` no lugar de `FLOOR_ASSUMED`, sem mudar o ABI.
+- **Chão:** a altura não é medida (a inclinação da câmera é, e já sai corrigida no esqueleto). O plano informado é um padrão (câmera a 1,05 m). Quando houver uma medida, ela liga `LPSCAM_KINECT_FRAME_FLAG_FLOOR_VALID` no lugar de `FLOOR_ASSUMED`, sem mudar o ABI.
 - **Estado da mão:** ainda não é classificado (`Unknown` / `NotTracked`).

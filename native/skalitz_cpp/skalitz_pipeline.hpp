@@ -94,6 +94,7 @@ public:
         mask_refiner_.reset();
         limb_depth_.reset();
         conf_hold_.reset();
+        completed_.fill(false);
         has_last_ts_ = false;
         last_ts_s_ = 0.0;
         pending_dt_s_ = 0.0;
@@ -108,6 +109,8 @@ public:
     const LimbDepthFusionCpp& limb_depth() const { return limb_depth_; }
     const DancerIdentityGateCpp& identity() const { return identity_; }
     const InertialCoastingFilterCpp& person_lock() const { return person_lock_; }
+    /* True when the last process() took the detection for another person (the locked dancer was coasted). */
+    bool identity_rejected() const { return identity_rejected_; }
     const ConfidenceHoldCpp& confidence_hold() const { return conf_hold_; }
 
     const RootTrackerCpp& root_tracker() const { return root_; }
@@ -141,6 +144,8 @@ public:
 
     /* Body id stamped on every slot this pipeline outputs (owned by the orchestrator, kept across resets). */
     void set_body_id(uint32_t id) { person_lock_.set_body_id(id); }
+    /// Images the bodies of one frame share; the owner calls invalidate() on every frame. nullptr = its own.
+    void set_wrist_luma_cache(WristLumaCacheCpp* cache) { wrist_luma_ = cache; }
     uint32_t body_id() const { return person_lock_.body_id(); }
 
     /* Camera-wide vertical epipolar offset, shared across the per-body pipelines by the service. */
@@ -195,9 +200,14 @@ public:
         }
         has_last_ts_ = true;
         last_ts_s_ = std::isfinite(timestamp_s) ? timestamp_s : last_ts_s_;
+        if (dt_raw > kVideoHoleS) {   // no video for a while: the body was lost even if no frame said so
+            person_lock_.reset();
+            forget_motion(dt_raw);
+        }
 
         // 0. Dancer identity gate (Python DancerIdentityLock.validate_candidate): an impostor / background jump is
         //    treated as "no person this frame", so the locked dancer is coasted instead of blended into it.
+        identity_rejected_ = false;
         if (slot.tracked && identity_enabled_ && !is_synthetic_video) {
             TorsoSignatureYuv cand_sig{};
             if (right_yuy2 && width >= 16u && height >= 16u) {
@@ -206,6 +216,7 @@ public:
             const int rejected = identity_.rejected_streak();
             if (!identity_.validate(slot, cand_sig, dt)) {
                 slot.tracked = 0u;
+                identity_rejected_ = true;
             } else if (rejected >= DancerIdentityGateCpp::kReleaseStreak) {
                 body_.note_absence();    // the lock gave up on the known dancer: this may be another one
             }
@@ -221,17 +232,9 @@ public:
                 slot.energy_norm = static_cast<float>(std::clamp(snap.energy_factor, 0.0, 1.0));
                 refine_mask(slot, mask_320x240, mask_pid);
                 conf_hold_.apply(slot, dt, nullptr, /*coasting=*/true);
+                keep_completed_inferred(slot);
             } else {
-                // Python reset_transient: what was learned about this dancer (body, scale, pitch, arm depth bias,
-                // colours, room depth) survives, only the motion state goes.
-                estimator_.age_reacquire(dt_raw);
-                estimator_.reset_transient();
-                root_.reset_transient(last_ts_s_);
-                body_.reset_transient();
-                wrist_flow_.reset();
-                limb_scaler_.reset();
-                pending_dt_s_ = 0.0;
-                conf_hold_.reset();
+                forget_motion(dt_raw);
                 energy_meter_.decay_no_body(dt);
                 refine_mask(slot, mask_320x240, mask_pid);
             }
@@ -326,7 +329,7 @@ public:
             if (view.valid()) {
                 appearance_.observe(view, lm_xyc, WristFlowTrackerCpp::arm_joints_from_blazepose(world),
                                     features_.body_model && body_.just_locked_a_pose());
-                wrist_flow_.refine_blazepose_33(view, lm_xyc, world, &appearance_);
+                wrist_flow_.refine_blazepose_33(view, lm_xyc, world, &appearance_, wrist_luma_);
                 flow_ran = true;
             }
         }
@@ -410,10 +413,8 @@ public:
 
         // 10. Published confidence hold (after every consumer of the raw value, coasting history included)
         conf_hold_.apply(slot, dt, &observed_conf);
-        // A completed joint has a position but nobody saw it: Inferred, never Tracked because of the completion
-        for (int i = 0; i < lm::COUNT; ++i) {
-            if (completed[i]) slot.landmarks[i].visibility = (std::max)(slot.landmarks[i].visibility, kCompletedConf);
-        }
+        for (int i = 0; i < lm::COUNT; ++i) completed_[static_cast<size_t>(i)] = completed[i];
+        keep_completed_inferred(slot);
 
         const double own = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
         own_ms_ = 0.9 * own_ms_ + 0.1 * (std::min)(20.0, own);
@@ -431,6 +432,33 @@ private:
     };
 
     static constexpr float kCompletedConf = 0.25f;   // between LPSCAM_KINECT_INFERRED_MIN_CONF and _TRACKED_MIN_CONF
+    static constexpr double kVideoHoleS = 1.0;       // no frame for this long = a loss
+    bool identity_rejected_ = false;                 // the last detection was somebody else
+
+    /// Python reset_transient: what was learned about this dancer (body, scale, pitch, arm depth bias, colours, room
+    /// depth) survives, only the motion state goes.
+    void forget_motion(double dt_raw) {
+        estimator_.age_reacquire(dt_raw);
+        estimator_.reset_transient();
+        root_.reset_transient(last_ts_s_);
+        body_.reset_transient();
+        wrist_flow_.reset();
+        limb_scaler_.reset();
+        pending_dt_s_ = 0.0;
+        conf_hold_.reset();
+        completed_.fill(false);
+    }
+
+    /// A completed joint has a position but nobody saw it: Inferred, never Tracked because of the completion. Also on
+    /// the coasted frames after it, or the legs would blink between Inferred and NotTracked.
+    void keep_completed_inferred(LPSCamBodySlot& slot) const {
+        for (int i = 0; i < lm::COUNT; ++i) {
+            if (completed_[static_cast<size_t>(i)]) slot.landmarks[i].visibility = (std::max)(slot.landmarks[i].visibility, kCompletedConf);
+        }
+    }
+
+    WristLumaCacheCpp* wrist_luma_ = nullptr;
+    std::array<bool, lm::COUNT> completed_{};   // hips / legs the body model filled in on the last detected frame
 
     /* Moves per-landmark data along with the guards' left/right swaps (source = Kinect joint each one came from). */
     static void carry_sides(std::array<std::array<float, 5>, lm::COUNT>& v, const std::array<int, 25>& source) {

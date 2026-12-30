@@ -471,9 +471,11 @@ private:
     bool   owned_ = false;
 };
 
-inline bool upload_firmware_to_bootloader_once(uint32_t wait_reenum_ms = 5500u) {
+inline bool upload_firmware_to_bootloader_once(uint32_t wait_reenum_ms = 5500u, const char** why = nullptr) {
+    const auto failed = [&](const char* reason) { if (why) *why = reason; return false; };
+    if (why) *why = "";
     auto& api = WinUsbApi::instance();
-    if (!api.available) return false;
+    if (!api.available) return failed("winusb.dll could not be loaded");
 
     // An upload in the other process takes up to ~8 s (chunks + re-enumeration wait)
     FirmwareUploadLock upload_lock(12000u);
@@ -488,7 +490,9 @@ inline bool upload_firmware_to_bootloader_once(uint32_t wait_reenum_ms = 5500u) 
     }
 
     std::vector<uint8_t> fw;
-    if (!load_verified_firmware(fw)) return false;
+    if (!load_verified_firmware(fw)) {
+        return failed("firmware.bin is missing or wrong: open LPSCam Preview once with internet, or run Setup again");
+    }
 
     HANDLE h_file = CreateFileW(
         boot_devs[0].path.c_str(),
@@ -499,12 +503,12 @@ inline bool upload_firmware_to_bootloader_once(uint32_t wait_reenum_ms = 5500u) 
         FILE_FLAG_OVERLAPPED,
         nullptr
     );
-    if (h_file == INVALID_HANDLE_VALUE) return false;
+    if (h_file == INVALID_HANDLE_VALUE) return failed("the camera could not be opened (in use by another program?)");
 
     PVOID h_usb = nullptr;
     if (!api.Initialize(h_file, &h_usb)) {
         CloseHandle(h_file);
-        return false;
+        return failed("WinUSB did not start on the camera");
     }
 
     ULONG timeout_ms = 2500u;
@@ -540,14 +544,14 @@ inline bool upload_firmware_to_bootloader_once(uint32_t wait_reenum_ms = 5500u) 
 
     api.Free(h_usb);
     CloseHandle(h_file);
-    if (!ok) return false;
+    if (!ok) return failed("the camera refused the firmware");
 
     ULONGLONG deadline = GetTickCount64() + wait_reenum_ms;
     while (GetTickCount64() < deadline) {
         if (!find_ps4_winusb_paths(false, true).empty()) return true;
         Sleep(150);
     }
-    return false;
+    return failed("the camera did not come back after the firmware");
 }
 
 } // namespace lpscam

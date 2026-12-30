@@ -144,6 +144,7 @@ class TestPipelinePort(unittest.TestCase):
         self.assertEqual(r["waist_tier"], 3)
         self.assertTrue(all(0.10 <= c < 0.30 for c in r["waist_conf"]), r["waist_conf"])
         self.assertTrue(all(c < 0.10 for c in r["waist_raw"]), r["waist_raw"])
+        self.assertTrue(all(0.10 <= c < 0.30 for c in r["waist_coast"]), r["waist_coast"])
         self.assertEqual(r["flip_swaps"], 4)
         self.assertLess(r["flip_2d_dev"], 0.003)
         self.assertAlmostEqual(*r["child_scale"], delta=0.02)

@@ -44,7 +44,7 @@ def describe_driver_status(hw_status: dict, drv_info: dict) -> dict:
         firmware = "Cached — camera firmware is ready."
     elif installed:
         drv_pill = ("warn", "Driver: Ready (Firmware Pending)")
-        firmware = "Pending — downloaded automatically on first use."
+        firmware = "Missing. Open Camera Preview once with internet, or run LPSCam SDK Setup again."
     else:
         drv_pill = ("err", "Driver: Not Installed")
         firmware = "Not available until the driver is installed."

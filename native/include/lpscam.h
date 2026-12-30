@@ -437,7 +437,10 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_SetVideoMode(
     uint32_t fps
 );
 
-/* Enables (1) or disables (0) on-demand ONNX Runtime body tracking for this client session. */
+/*
+ * Enables (1) or disables (0) on-demand ONNX Runtime body tracking for this client session. The first enable loads the
+ * models and may block (usually under 1 s, up to ~11 s on a very busy PC): do not call it on a render thread.
+ */
 LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_EnableBodyTracking(
     LPSCamHandle handle,
     uint32_t enabled

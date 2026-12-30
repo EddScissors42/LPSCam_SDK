@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import io
 from pathlib import Path
+import shutil
 import sys
 import urllib.request
 import zipfile
@@ -40,7 +41,6 @@ DML_NUGET_URL = (
 
 POSE_MODEL_URLS = (
     "https://huggingface.co/unity/inference-engine-blaze-pose/resolve/main/models/pose_landmarks_detector_full.onnx",
-    "https://github.com/opencv/opencv_zoo/raw/main/models/pose_estimation_mediapipe/pose_estimation_mediapipe_2023mar.onnx",
 )
 
 DETECTOR_MODEL_URLS = (
@@ -87,6 +87,11 @@ def _extract_member(zf: zipfile.ZipFile, suffix_lower: str, dest: Path) -> bool:
     return False
 
 
+def _is_expected(path: Path) -> bool:
+    """The file is there and is the pinned one (an interrupted write or an older version is fetched again)."""
+    return path.is_file() and _sha256_file(path) == EXPECTED_SHA256[path.name]
+
+
 def fetch_all(out_dir: Path, extract_headers_dir: Path | None = None, force: bool = False) -> dict[str, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     ort_dll = out_dir / "onnxruntime.dll"
@@ -95,13 +100,15 @@ def fetch_all(out_dir: Path, extract_headers_dir: Path | None = None, force: boo
     model_path = out_dir / "models" / "pose_landmark_full.onnx"
     detector_path = out_dir / "models" / "pose_detection.onnx"
 
-    need_ort = force or (not ort_dll.is_file()) or (extract_headers_dir is not None)
+    need_ort = force or not _is_expected(ort_dll) or not ort_lic.is_file() or (extract_headers_dir is not None)
     if need_ort:
         raw = _download(ORT_NUGET_URL)
         with zipfile.ZipFile(io.BytesIO(raw)) as zf:
             if not _extract_member(zf, "runtimes/win-x64/native/onnxruntime.dll", ort_dll):
                 raise RuntimeError("onnxruntime.dll not found inside NuGet package")
-            _extract_member(zf, "license.txt", ort_lic)
+            # The package names it LICENSE; it has to ship with the DLL
+            if not any(_extract_member(zf, name, ort_lic) for name in ("license.txt", "license")):
+                raise RuntimeError("ONNX Runtime license not found inside NuGet package")
             if extract_headers_dir is not None:
                 extract_headers_dir.mkdir(parents=True, exist_ok=True)
                 for member in zf.namelist():
@@ -109,7 +116,7 @@ def fetch_all(out_dir: Path, extract_headers_dir: Path | None = None, force: boo
                     if norm.startswith("build/native/include/") and norm.endswith("_c_api.h"):
                         fname = Path(member).name
                         (extract_headers_dir / fname).write_bytes(zf.read(member))
-                _extract_member(zf, "license.txt", extract_headers_dir / "LICENSE_onnxruntime.txt")
+                shutil.copy2(ort_lic, extract_headers_dir / "LICENSE_onnxruntime.txt")
         got_sha = _sha256_file(ort_dll)
         expected = EXPECTED_SHA256.get("onnxruntime.dll", "")
         if expected and got_sha != expected:
@@ -117,7 +124,7 @@ def fetch_all(out_dir: Path, extract_headers_dir: Path | None = None, force: boo
             raise RuntimeError(f"onnxruntime.dll SHA-256 mismatch: {got_sha} != {expected}")
         print(f"[OK] {ort_dll.name} ({ort_dll.stat().st_size / (1024*1024):.2f} MB) sha256={got_sha}")
 
-    if force or not dml_dll.is_file():
+    if force or not _is_expected(dml_dll):
         raw = _download(DML_NUGET_URL)
         with zipfile.ZipFile(io.BytesIO(raw)) as zf:
             if not _extract_member(zf, "bin/x64-win/directml.dll", dml_dll):
@@ -129,7 +136,7 @@ def fetch_all(out_dir: Path, extract_headers_dir: Path | None = None, force: boo
             raise RuntimeError(f"DirectML.dll SHA-256 mismatch: {got_sha} != {expected}")
         print(f"[OK] {dml_dll.name} ({dml_dll.stat().st_size / (1024*1024):.2f} MB) sha256={got_sha}")
 
-    if force or not model_path.is_file() or model_path.stat().st_size < 5_000_000:
+    if force or not _is_expected(model_path):
         model_data = None
         last_err: Exception | None = None
         for url in POSE_MODEL_URLS:

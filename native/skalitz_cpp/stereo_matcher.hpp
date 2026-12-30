@@ -24,6 +24,8 @@
  */
 #pragma once
 
+#include <emmintrin.h>
+#include <optional>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -69,6 +71,8 @@ public:
     static constexpr double kNarrowPriorMaxAgeS = 0.12;
     static constexpr int    kNarrowSearchHalfPx = 16;
     static constexpr double kNarrowAcceptNcc    = 0.60;
+    static constexpr int    kPeakWidthPx        = 4;      // the peak itself reaches this far
+    static constexpr double kMinPeakGap         = 0.03;   // the best match must beat every other place by this much
 
     explicit StereoMatcherCpp(double baseline_m = kPs4StereoBaselineM)
         : baseline_m_(baseline_m) {}
@@ -303,6 +307,71 @@ private:
         return sum_ts / (tpl_norm * std::sqrt(var_s));
     }
 
+    /*
+     * patch_zncc() of one template over many positions of a YUY2 plane, in exact integer sums (SSE2): the search spends
+     * nearly all its time here. For 9 to 19 pixel patches; reads nothing outside the patch.
+     */
+    class YuyPatchMatcher {
+    public:
+        static bool supports(uint32_t stride, int side) { return stride == 2u && side >= 9 && side <= 19; }
+
+        YuyPatchMatcher(const uint8_t* plane, uint32_t width, int half_sz, const std::vector<float>& tpl_zm, double tpl_norm)
+            : plane_(plane), row_bytes_(static_cast<size_t>(width) * 2u), half_(half_sz), side_(half_sz * 2 + 1),
+              last_(side_ - 8), n_(static_cast<double>(side_) * side_), tpl_norm_(tpl_norm) {
+            const int covered = side_ > 16 ? 16 : 8;      // columns the full vectors already counted
+            alignas(16) int16_t mask[8];
+            for (int i = 0; i < 8; ++i) mask[i] = last_ + i >= covered ? 0x00FF : 0;
+            tail_mask_ = _mm_load_si128(reinterpret_cast<const __m128i*>(mask));
+            for (int r = 0; r < side_; ++r) {
+                const float* q = tpl_zm.data() + static_cast<size_t>(r) * static_cast<size_t>(side_);
+                int16_t v[kMaxSide];
+                // The template minus its first pixel: whole numbers again (the mean goes with sum_t_)
+                for (int c = 0; c < side_; ++c) { v[c] = static_cast<int16_t>(std::lrint(q[c] - tpl_zm[0])); sum_t_ += v[c]; }
+                for (int i = 0; i < 8; ++i) {
+                    tpl_[r][i] = v[i];
+                    tpl_[r][8 + i] = side_ > 16 ? v[8 + i] : int16_t{ 0 };
+                    tpl_[r][16 + i] = last_ + i >= covered ? v[last_ + i] : int16_t{ 0 };
+                }
+            }
+        }
+
+        double operator()(int cx, int cy) const {
+            const uint8_t* p = plane_ + static_cast<size_t>(cy - half_) * row_bytes_ + static_cast<size_t>(cx - half_) * 2u;
+            const __m128i luma = _mm_set1_epi16(0x00FF), zero = _mm_setzero_si128();
+            __m128i s1 = zero, s2 = zero, s3 = zero;      // sum s, sum s*s, sum t*s
+            const auto add = [&](__m128i px, const int16_t* t) {
+                s1 = _mm_add_epi32(s1, _mm_sad_epu8(px, zero));
+                s2 = _mm_add_epi32(s2, _mm_madd_epi16(px, px));
+                s3 = _mm_add_epi32(s3, _mm_madd_epi16(px, _mm_load_si128(reinterpret_cast<const __m128i*>(t))));
+            };
+            for (int r = 0; r < side_; ++r, p += row_bytes_) {
+                add(_mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), luma), tpl_[r]);
+                if (side_ > 16) add(_mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)), luma), tpl_[r] + 8);
+                add(_mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 2 * last_)), tail_mask_), tpl_[r] + 16);
+            }
+            const double s = hsum(s1), ss = hsum(s2), ts = hsum(s3);
+            const double var_s = ss - s * s / n_;
+            if (var_s <= 1e-4) return -1.0;
+            return (ts - static_cast<double>(sum_t_) * s / n_) / (tpl_norm_ * std::sqrt(var_s));
+        }
+
+    private:
+        static constexpr int kMaxSide = 19;
+        static double hsum(__m128i v) {
+            v = _mm_add_epi32(v, _mm_shuffle_epi32(v, _MM_SHUFFLE(1, 0, 3, 2)));
+            v = _mm_add_epi32(v, _mm_shuffle_epi32(v, _MM_SHUFFLE(2, 3, 0, 1)));
+            return static_cast<double>(_mm_cvtsi128_si32(v));
+        }
+
+        const uint8_t* plane_;
+        size_t  row_bytes_;
+        int     half_, side_, last_;      // last_: first column of the overlapping last vector
+        double  n_, tpl_norm_;
+        int64_t sum_t_ = 0;
+        __m128i tail_mask_;
+        alignas(16) int16_t tpl_[kMaxSide][24]{};
+    };
+
     static bool search_band_zncc(
         const uint8_t* sec_plane,
         uint32_t stride,
@@ -318,7 +387,8 @@ private:
         double& out_best_ncc,
         double& out_best_u,
         double& out_best_v,
-        bool& out_on_x_edge
+        bool& out_on_x_edge,
+        double& out_second_ncc
     ) {
         const int min_x = half_sz;
         const int max_x = static_cast<int>(width) - 1 - half_sz;
@@ -334,6 +404,12 @@ private:
         const int ny = ys1 - ys0 + 1;
         std::vector<double> grid(static_cast<size_t>(nx) * ny, -2.0);
 
+        std::optional<YuyPatchMatcher> fast;
+        if (YuyPatchMatcher::supports(stride, half_sz * 2 + 1)) fast.emplace(sec_plane, width, half_sz, tpl_zm, tpl_norm);
+        const auto zncc = [&](int sx, int sy) {
+            return fast ? (*fast)(sx, sy) : patch_zncc(sec_plane, stride, width, sx, sy, half_sz, tpl_zm, tpl_norm);
+        };
+
         double best = -2.0;
         int bx = 0, by = 0;
 
@@ -343,7 +419,7 @@ private:
         for (int iy = 0; iy < ny; ++iy) {
             const int sy = ys0 + iy;
             for (int ix = 0; ix < nx; ++ix) {
-                const double c = patch_zncc(sec_plane, stride, width, xs0 + ix, sy, half_sz, tpl_zm, tpl_norm);
+                const double c = zncc(xs0 + ix, sy);
                 grid[static_cast<size_t>(iy) * nx + ix] = c;
                 if (c > best) {
                     best = c;
@@ -353,11 +429,19 @@ private:
             }
         }
 
+        // Best score away from the peak: as good as the peak itself on stripes, checks or a shirt hem
+        out_second_ncc = -2.0;
+        for (int iy = 0; iy < ny; ++iy) {
+            for (int ix = 0; ix < nx; ++ix) {
+                if (std::abs(ix - bx) > kPeakWidthPx) out_second_ncc = (std::max)(out_second_ncc, grid[static_cast<size_t>(iy) * nx + ix]);
+            }
+        }
+
         // Ensure neighbors around best peak are computed for 2D parabolic sub-pixel fit
         auto get_cell = [&](int ix, int iy) -> double {
             double& cell = grid[static_cast<size_t>(iy) * nx + ix];
             if (cell < -1.5) {
-                cell = patch_zncc(sec_plane, stride, width, xs0 + ix, ys0 + iy, half_sz, tpl_zm, tpl_norm);
+                cell = zncc(xs0 + ix, ys0 + iy);
             }
             return cell;
         };
@@ -411,7 +495,7 @@ private:
         const int v_off_int = static_cast<int>(std::lround(vertical_offset_px_));
         constexpr int kVertTol = 3;
 
-        // Core landmarks to triangulate (torso + arms + legs: fast < 0.35 ms total)
+        // Core landmarks to triangulate (torso + arms + legs)
         static constexpr int kTargetJoints[] = {
             lm::NOSE,
             lm::LEFT_SHOULDER, lm::RIGHT_SHOULDER,
@@ -461,7 +545,7 @@ private:
             // "right" band is primary. Geometric-left primary (default) -> match in the "left" band at
             // u_left = u_right - disp (disp >= 0); otherwise at u_left = u_right + disp. v_left = v_right + v_off.
             const int v_center = v_p + v_off_int;
-            double best_ncc = -2.0, best_u = 0.0, best_v = 0.0;
+            double best_ncc = -2.0, best_u = 0.0, best_v = 0.0, second_ncc = -2.0;
             bool on_edge = false;
             bool found = false;
 
@@ -479,8 +563,8 @@ private:
                     if (search_band_zncc(
                             left_plane, stride, width, height,
                             nu0, nu1, v_center - kVertTol, v_center + kVertTol,
-                            half_sz, tpl_zm, p_norm, best_ncc, best_u, best_v, on_edge) &&
-                        best_ncc >= kNarrowAcceptNcc && !on_edge) {
+                            half_sz, tpl_zm, p_norm, best_ncc, best_u, best_v, on_edge, second_ncc) &&
+                        best_ncc >= kNarrowAcceptNcc && !on_edge && best_ncc - second_ncc >= kMinPeakGap) {
                         found = true;
                     }
                 }
@@ -494,9 +578,10 @@ private:
                 if (!search_band_zncc(
                         left_plane, stride, width, height,
                         fu0, fu1, v_center - kVertTol, v_center + kVertTol,
-                        half_sz, tpl_zm, p_norm, best_ncc, best_u, best_v, on_edge)) {
+                        half_sz, tpl_zm, p_norm, best_ncc, best_u, best_v, on_edge, second_ncc)) {
                     continue;
                 }
+                if (best_ncc - second_ncc < kMinPeakGap) continue;   // many places look the same: no depth is better than a wrong one
                 // Band cut by the frame edge: a peak on the cut is a false lock (the true match is outside
                 // the image), so this joint gets no stereo. The disp ~ 0 end is rejected by triangulate_point.
                 const bool band_clamped = (fu0 < half_sz) || (fu1 > static_cast<int>(width) - 1 - half_sz);
@@ -534,7 +619,7 @@ private:
                     if (search_band_zncc(
                             right_plane, stride, width, height,
                             u_p - rev_half, u_p + rev_half, v_p - 2, v_p + 2,
-                            half_sz, rev_zm, r_norm, rev_ncc, rev_u, rev_v, rev_edge)) {
+                            half_sz, rev_zm, r_norm, rev_ncc, rev_u, rev_v, rev_edge, second_ncc)) {
                         if (rev_ncc < 0.45 || std::fabs(rev_u - u_p_d) > 2.0) {
                             continue;
                         }

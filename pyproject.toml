@@ -21,7 +21,7 @@ gui = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["lpscam_sdk*", "assets*"]
+include = ["lpscam_sdk*"]
 
 [tool.ruff]
 target-version = "py310"

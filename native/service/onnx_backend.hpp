@@ -650,9 +650,6 @@ private:
         if (auto sdk = get_env_w(L"LPSCAM_SDK_DIR"); !sdk.empty()) {
             cands.push_back(sdk + L"\\Runtime\\onnxruntime.dll");
         }
-        if (auto pd = get_env_w(L"ProgramData"); !pd.empty()) {
-            cands.push_back(pd + L"\\LPSCamSDK\\Runtime\\onnxruntime.dll");
-        }
         for (const auto& c : cands) {
             if (file_exists(c)) return c;
         }
@@ -669,9 +666,6 @@ private:
         }
         if (auto sdk = get_env_w(L"LPSCAM_SDK_DIR"); !sdk.empty()) {
             cands.push_back(sdk + L"\\Runtime\\models\\pose_landmark_full.onnx");
-        }
-        if (auto pd = get_env_w(L"ProgramData"); !pd.empty()) {
-            cands.push_back(pd + L"\\LPSCamSDK\\Models\\pose_landmark_full.onnx");
         }
         for (const auto& c : cands) {
             if (file_exists(c)) return c;
@@ -822,27 +816,6 @@ private:
         return idx_landmarks_ >= 0;
     }
 
-    static inline void sample_yuy2_rgb01(const uint8_t* yuy2, uint32_t w, uint32_t h, int sx, int sy, float& r, float& g, float& b) {
-        if (sx < 0 || sy < 0 || sx >= static_cast<int>(w) || sy >= static_cast<int>(h)) {
-            r = g = b = 0.0f;
-            return;
-        }
-        const uint32_t pair_x = static_cast<uint32_t>(sx) & ~1u;
-        const uint8_t* p = yuy2 + (static_cast<size_t>(sy) * w + pair_x) * 2u;
-        const int yv = static_cast<int>((sx & 1) ? p[2] : p[0]);
-        const int uv = static_cast<int>(p[1]) - 128;
-        const int vv = static_cast<int>(p[3]) - 128;
-
-        const int ri = std::clamp(yv + ((359 * vv) >> 8), 0, 255);
-        const int gi = std::clamp(yv + ((-88 * uv - 183 * vv) >> 8), 0, 255);
-        const int bi = std::clamp(yv + ((454 * uv) >> 8), 0, 255);
-
-        constexpr float kInv255 = 1.0f / 255.0f;
-        r = static_cast<float>(ri) * kInv255;
-        g = static_cast<float>(gi) * kInv255;
-        b = static_cast<float>(bi) * kInv255;
-    }
-
     void preprocess_yuy2_crop(
         const uint8_t* yuy2,
         uint32_t src_w,
@@ -855,24 +828,37 @@ private:
         const float step_x = roi_side / static_cast<float>(input_w_);
         const float step_y = roi_side / static_cast<float>(input_h_);
         const size_t plane_sz = static_cast<size_t>(input_w_) * input_h_;
-
+        // value + 384 -> clamped to 0..255, divided by 255 (the colour terms stay within -361..616)
+        static const auto kUnit = [] {
+            std::array<float, 1024> t{};
+            for (int i = 0; i < 1024; ++i) t[static_cast<size_t>(i)] = static_cast<float>(std::clamp(i - 384, 0, 255)) * (1.0f / 255.0f);
+            return t;
+        }();
+        const auto source = [](float origin, uint32_t d, float step) {
+            return static_cast<int>(std::floor(origin + (static_cast<float>(d) + 0.5f) * step));
+        };
+        // Source columns of the crop, the same in every row; the ones outside the picture stay black
+        columns_.resize(input_w_);
+        for (uint32_t dx = 0; dx < input_w_; ++dx) {
+            const int sx = source(roi_x0, dx, step_x);
+            columns_[dx] = sx >= 0 && sx < static_cast<int>(src_w) ? sx : -1;
+        }
+        const size_t step = input_nchw_ ? 1u : 3u, g_off = input_nchw_ ? plane_sz : 1u, b_off = 2u * g_off;
         for (uint32_t dy = 0; dy < input_h_; ++dy) {
-            const int sy = static_cast<int>(std::floor(roi_y0 + (static_cast<float>(dy) + 0.5f) * step_y));
-            for (uint32_t dx = 0; dx < input_w_; ++dx) {
-                const int sx = static_cast<int>(std::floor(roi_x0 + (static_cast<float>(dx) + 0.5f) * step_x));
-                float r, g, b;
-                sample_yuy2_rgb01(yuy2, src_w, src_h, sx, sy, r, g, b);
-                if (input_nchw_) {
-                    const size_t idx = static_cast<size_t>(dy) * input_w_ + dx;
-                    input_tensor_buf[0 * plane_sz + idx] = r;
-                    input_tensor_buf[1 * plane_sz + idx] = g;
-                    input_tensor_buf[2 * plane_sz + idx] = b;
-                } else {
-                    const size_t idx = (static_cast<size_t>(dy) * input_w_ + dx) * 3u;
-                    input_tensor_buf[idx + 0u] = r;
-                    input_tensor_buf[idx + 1u] = g;
-                    input_tensor_buf[idx + 2u] = b;
+            const int sy = source(roi_y0, dy, step_y);
+            const uint8_t* row = sy >= 0 && sy < static_cast<int>(src_h) ? yuy2 + static_cast<size_t>(sy) * src_w * 2u : nullptr;
+            float* out = input_tensor_buf.data() + static_cast<size_t>(dy) * input_w_ * step;
+            for (uint32_t dx = 0; dx < input_w_; ++dx, out += step) {
+                const int sx = columns_[dx];
+                if (!row || sx < 0) {
+                    out[0] = out[g_off] = out[b_off] = 0.0f;
+                    continue;
                 }
+                const uint8_t* p = row + static_cast<size_t>(sx & ~1) * 2u;
+                const int y = p[(sx & 1) * 2] + 384, u = static_cast<int>(p[1]) - 128, v = static_cast<int>(p[3]) - 128;
+                out[0]     = kUnit[static_cast<size_t>(y + ((359 * v) >> 8))];
+                out[g_off] = kUnit[static_cast<size_t>(y + ((-88 * u - 183 * v) >> 8))];
+                out[b_off] = kUnit[static_cast<size_t>(y + ((454 * u) >> 8))];
             }
         }
     }
@@ -923,6 +909,7 @@ private:
     int                       idx_mask_      = -1;
     int                       idx_world_     = -1;
 
+    mutable std::vector<int>  columns_;             // scratch of preprocess_yuy2_crop (body thread)
     std::vector<float>        input_tensor_buf_;   // landmark input, reused by every infer_roi call (body thread)
     std::array<float, skalitz::SilhouetteGrid::kN> mask_grid_{};   // person probability of the last infer_roi
     bool                      mask_grid_valid_ = false;

@@ -85,6 +85,8 @@ function Copy-InfWithCatalog([string]$SourceInf, [string]$DestInf, [string]$Cata
     [System.IO.File]::WriteAllText($DestInf, (($out -join "`r`n") + "`r`n"), [System.Text.Encoding]::ASCII)
 }
 
+$script:FirmwareReady = $true
+
 function Ensure-FirmwareCached {
     $fwDir = Join-Path $env:ProgramData 'LegacySensor\Firmware'
     $primaryFw = Join-Path $fwDir 'firmware.bin'
@@ -143,7 +145,8 @@ function Ensure-FirmwareCached {
         }
     }
 
-    Write-Log 'WARN' 'Could not download OV580 firmware (offline?). Driver is installed; firmware will download automatically on first camera use.'
+    $script:FirmwareReady = $false
+    Write-Log 'WARN' 'Could not download OV580 firmware (offline?). The driver is installed; open LPSCam Preview once with internet, or run Setup again.'
 }
 
 $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("lpscam_sdk_drv_" + [System.Guid]::NewGuid().ToString('N'))
@@ -188,7 +191,7 @@ try {
 
     # Immediately discard temporary private key before invoking pnputil
     if ($CertThumb) {
-        Remove-Item "Cert:\LocalMachine\My\$CertThumb" -Force -ErrorAction SilentlyContinue
+        Remove-Item "Cert:\LocalMachine\My\$CertThumb" -DeleteKey -Force -ErrorAction SilentlyContinue
         $CertThumb = $null
     }
 
@@ -210,13 +213,14 @@ try {
     }
 
     Write-Log 'INFO' 'PlayStation 4 Camera WinUSB driver installation completed successfully.'
+    if (-not $script:FirmwareReady) { exit 2 }   # Setup tells the user
     exit 0
 } catch {
     Write-Log 'ERROR' $_.Exception.Message
     exit 1
 } finally {
     if ($CertThumb) {
-        Remove-Item "Cert:\LocalMachine\My\$CertThumb" -Force -ErrorAction SilentlyContinue
+        Remove-Item "Cert:\LocalMachine\My\$CertThumb" -DeleteKey -Force -ErrorAction SilentlyContinue
     }
     if (Test-Path -LiteralPath $WorkDir) {
         Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue

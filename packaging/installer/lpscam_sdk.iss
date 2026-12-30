@@ -112,10 +112,10 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#NativeDir}\LPSCamMonitor.exe"; DestDir: "{app}\Runtime"; Flags: ignoreversion
 Source: "{#NativeDir}\LPSCamService.exe"; DestDir: "{app}\Runtime"; Flags: ignoreversion
 Source: "{#NativeDir}\PSCamera10.dll"; DestDir: "{app}\Runtime"; Flags: ignoreversion
-Source: "{#NativeDir}\PSCamera10.dll"; DestDir: "{sys}"; Flags: replacesameversion restartreplace
+Source: "{#NativeDir}\PSCamera10.dll"; DestDir: "{sys}"; Flags: replacesameversion restartreplace uninsrestartdelete
 Source: "{#OnnxRuntimeDir}\onnxruntime.dll"; DestDir: "{app}\Runtime"; Flags: ignoreversion
 Source: "{#OnnxRuntimeDir}\DirectML.dll"; DestDir: "{app}\Runtime"; Flags: ignoreversion
-Source: "{#OnnxRuntimeDir}\LICENSE_onnxruntime.txt"; DestDir: "{app}\Runtime"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#OnnxRuntimeDir}\LICENSE_onnxruntime.txt"; DestDir: "{app}\Runtime"; Flags: ignoreversion
 Source: "{#OnnxRuntimeDir}\models\pose_landmark_full.onnx"; DestDir: "{app}\Runtime\models"; Flags: ignoreversion
 Source: "{#OnnxRuntimeDir}\models\pose_detection.onnx"; DestDir: "{app}\Runtime\models"; Flags: ignoreversion
 Source: "NOTICE_models.txt"; DestDir: "{app}\Runtime\models"; DestName: "NOTICE.txt"; Flags: ignoreversion
@@ -131,6 +131,8 @@ Source: "{#SdkStageDir}\*"; DestDir: "{app}\SDK"; Flags: ignoreversion recursesu
 Type: files; Name: "{sys}\LPSCam.dll"
 Type: files; Name: "{app}\Runtime\LPSCam.dll"
 Type: files; Name: "{app}\SDK\lib\LPSCam.lib"
+; Libraries of the previous Preview: another Python or NumPy version uses other file names
+Type: filesandordirs; Name: "{app}\Viewer\_internal"
 ; Shortcuts from the old "LPSCam Camera Viewer" name
 Type: files; Name: "{group}\LPSCam Camera Viewer.lnk"
 Type: files; Name: "{autodesktop}\LPSCam Camera Viewer.lnk"
@@ -145,19 +147,16 @@ Name: "{autodesktop}\LPSCam Preview"; Filename: "{app}\Viewer\{#MyViewerExe}"; W
 Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: string; ValueName: "LPSCAM_SDK_DIR"; ValueData: "{app}"; Flags: preservestringtype uninsdeletevalue
 
 [Run]
-; 1. Install WinUSB driver and stage verified OV580 firmware inside the installer's elevated context
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\driver\install_driver.ps1"" -InfPath ""{app}\driver\legacy_pscam_device.inf"""; StatusMsg: "Installing PlayStation 4 Camera WinUSB driver and verifying firmware..."; Flags: runhidden waituntilterminated
+; The driver and the service are installed by InstallDriverAndService below, which checks their results
 
-; 2. Register and start LPSCamMonitor Windows Service (supervises LPSCamService when camera is connected)
-Filename: "{app}\Runtime\LPSCamMonitor.exe"; Parameters: "--install-service"; StatusMsg: "Starting LPSCam background monitor service..."; Flags: runhidden waituntilterminated
-
-; 3. Optional post-install launch of LPSCam Preview directly on live Camera Preview (non-elevated user token)
+; Optional post-install launch of LPSCam Preview directly on live Camera Preview (non-elevated user token)
 Filename: "{app}\Viewer\{#MyViewerExe}"; Parameters: "--preview"; Description: "Open LPSCam Preview now"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
 var
   ShouldRemoveDriverOnUninstall: Boolean;
   VCRedistNeedsRestart: Boolean;
+  ServiceStopped: Boolean;   { Setup stopped LPSCamMonitor and has not started it again yet }
 
 const
   VCRuntimeKey = 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
@@ -234,15 +233,48 @@ begin
   Result := VCRedistNeedsRestart;
 end;
 
-{ After the files are in place, load onnxruntime.dll the way the service does and report a failure. }
-procedure CurStepChanged(CurStep: TSetupStep);
+{ After the files are in place: driver + firmware, then the LPSCamMonitor service. Returns '' or what went wrong. }
+function InstallDriverAndService(): String;
+var
+  PsExe, Params: String;
+  ResultCode: Integer;
+begin
+  Result := '';
+
+  WizardForm.StatusLabel.Caption := 'Installing PlayStation 4 Camera WinUSB driver and verifying firmware...';
+  PsExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "' +
+    ExpandConstant('{app}\driver\install_driver.ps1') + '" -InfPath "' +
+    ExpandConstant('{app}\driver\legacy_pscam_device.inf') + '"';
+  if not Exec(PsExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    ResultCode := 1;
+  Log(Format('install_driver.ps1 exit code %d', [ResultCode]));
+  if ResultCode = 2 then
+    Result := Result + '- The camera firmware could not be downloaded. Connect to the internet and open LPSCam Preview once.' + #13#10
+  else if ResultCode <> 0 then
+    Result := Result + '- The camera driver could not be installed. Details: ' +
+      ExpandConstant('{commonappdata}\LegacySensor\Logs\driver_install.log') + #13#10;
+
+  WizardForm.StatusLabel.Caption := 'Starting LPSCam background monitor service...';
+  if not Exec(ExpandConstant('{app}\Runtime\LPSCamMonitor.exe'), '--install-service', '', SW_HIDE,
+      ewWaitUntilTerminated, ResultCode) then
+    ResultCode := 1;
+  Log(Format('LPSCamMonitor --install-service exit code %d', [ResultCode]));
+  if ResultCode = 0 then
+    ServiceStopped := False
+  else
+    Result := Result + '- The LPSCam background service did not start. Restart Windows; if games still cannot find the ' +
+      'sensor, run this Setup again.' + #13#10;
+end;
+
+{ Loads onnxruntime.dll the way the service does. Returns '' or why body tracking cannot start. }
+function CheckBodyTracking(): String;
 var
   ServiceExe: String;
-  Report: String;
   ResultCode: Integer;
   Output: TExecOutput;
 begin
-  if CurStep <> ssPostInstall then Exit;
+  Result := '';
   if VCRedistNeedsRestart then
   begin
     Log('Skipping LPSCamService --check-runtime: the VC++ runtime update finishes after the restart.');
@@ -255,14 +287,35 @@ begin
     Log('Could not run LPSCamService --check-runtime: ' + SysErrorMessage(ResultCode));
     Exit;
   end;
-  Report := '';
   if GetArrayLength(Output.StdOut) > 0 then
-    Report := Output.StdOut[0];
-  Log(Format('LPSCamService --check-runtime exit code %d: %s', [ResultCode, Report]));
-  if ResultCode <> 0 then
-    SuppressibleMsgBox(
-      'Camera video is installed, but body tracking cannot start on this PC:' + #13#10#13#10 + Report,
+    Result := Output.StdOut[0];
+  Log(Format('LPSCamService --check-runtime exit code %d: %s', [ResultCode, Result]));
+  if ResultCode = 0 then
+    Result := ''
+  else
+    Result := '- Camera video is installed, but body tracking cannot start on this PC: ' + Result + #13#10;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Problems: String;
+begin
+  if CurStep <> ssPostInstall then Exit;
+  Problems := InstallDriverAndService();
+  Problems := Problems + CheckBodyTracking();
+  if Problems <> '' then
+    SuppressibleMsgBox('LPSCam SDK was copied to this PC, but something needs attention:' + #13#10#13#10 + Problems,
       mbError, MB_OK, IDOK);
+end;
+
+{ Setup cancelled or failed after it stopped the service: start it again, whatever version is on disk. }
+procedure DeinitializeSetup();
+var
+  ResultCode: Integer;
+begin
+  if not ServiceStopped then Exit;
+  Exec(ExpandConstant('{sys}\sc.exe'), 'start LPSCamMonitor', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Log(Format('Setup ended before the service was updated; sc start exit code %d', [ResultCode]));
 end;
 
 { The finish page shows no sidebar art: hide the bitmap and let the text use the full page width. }
@@ -287,32 +340,22 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  MonitorExe: String;
   ResultCode: Integer;
-  ServiceRemoved: Boolean;
 begin
   Result := '';
-  ServiceRemoved := False;
-  { Stop any existing LPSCamMonitor service cleanly before upgrading Runtime binaries }
-  MonitorExe := ExpandConstant('{app}\Runtime\LPSCamMonitor.exe');
-  if FileExists(MonitorExe) then
+  { Stop the service (it holds the Runtime files) without deleting it: its settings, such as the Environment value,
+    survive the update. The new LPSCamMonitor.exe does it, because an installed old one has no --stop-service. }
+  ExtractTemporaryFile('LPSCamMonitor.exe');
+  if Exec(ExpandConstant('{tmp}\LPSCamMonitor.exe'), '--stop-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
-    ServiceRemoved := Exec(MonitorExe, '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Log(Format('LPSCamMonitor --stop-service exit code %d', [ResultCode]));
+    if ResultCode <> 3 then   { 3 = not installed }
+      ServiceStopped := True;
   end;
 
-  { After the service is stopped (it may hold the old runtime loaded through onnxruntime.dll) }
+  { After the service is stopped (it may hold the old runtime loaded through onnxruntime.dll). When this fails, Setup
+    ends here and DeinitializeSetup starts the old service again. }
   Result := InstallVCRedistIfNeeded();
-
-  { The setup aborts here and Inno rolls nothing back: put the old (untouched) install's service back,
-    so a failed runtime update does not also take camera video away. }
-  if (Result <> '') and ServiceRemoved and FileExists(MonitorExe) then
-  begin
-    Log('VC++ runtime install failed; re-registering the existing LPSCamMonitor service.');
-    if not Exec(MonitorExe, '--install-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-      Log('Could not re-register LPSCamMonitor: ' + SysErrorMessage(ResultCode))
-    else
-      Log(Format('LPSCamMonitor --install-service exit code %d', [ResultCode]));
-  end;
 end;
 
 function InitializeUninstall(): Boolean;
@@ -328,9 +371,10 @@ begin
   begin
     ShouldRemoveDriverOnUninstall := (
       MsgBox(
-        'Do you also want to remove the PlayStation 4 Camera WinUSB driver from Windows?',
+        'Do you also want to remove the PlayStation 4 Camera WinUSB driver from Windows?' + #13#10#13#10 +
+        'Answer No if you also use Legacy PSCam Sensor: it needs the same driver.',
         mbConfirmation,
-        MB_YESNO or MB_DEFBUTTON1
+        MB_YESNO or MB_DEFBUTTON2
       ) = IDYES
     );
   end;

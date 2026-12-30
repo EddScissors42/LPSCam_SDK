@@ -35,6 +35,16 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _use_parent_console() -> None:
+    """The installed LPSCamViewer.exe is a window program without a console: print to the terminal that started it."""
+    if sys.stdout is not None or sys.platform != "win32":
+        return
+    import ctypes
+
+    if ctypes.windll.kernel32.AttachConsole(-1):  # ATTACH_PARENT_PROCESS
+        sys.stdout = sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)  # noqa: SIM115 - lives as long as the program
+
+
 def _run_diagnose() -> int:
     """Full check for when the window does not open. Exit code 0 unless a check failed."""
     from lpscam_sdk import create_camera_backend, get_logs_dir, open_in_shell

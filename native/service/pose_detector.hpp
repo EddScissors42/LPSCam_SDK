@@ -131,9 +131,22 @@ public:
     int detect_yuy2(const uint8_t* yuy2, int w, int h, float min_score, PersonDetection* out, int max_out,
                     float& out_ms) {
         out_ms = 0.0f;
-        if (!ready_ || !yuy2 || w < 16 || h < 16 || max_out <= 0 || !out) return -1;
+        return prepare(yuy2, w, h) ? run_prepared(min_score, out, max_out, out_ms) : -1;
+    }
 
+    /// First half of detect_yuy2: the network input. The frame is not needed after it.
+    bool prepare(const uint8_t* yuy2, int w, int h) {
+        if (!ready_ || !yuy2 || w < 16 || h < 16) return false;
         preprocess_letterbox(yuy2, w, h);
+        frame_w_ = w;
+        frame_h_ = h;
+        return true;
+    }
+
+    /// Second half: the network on the prepared input. May run on another thread, never while prepare() does.
+    int run_prepared(float min_score, PersonDetection* out, int max_out, float& out_ms) {
+        out_ms = 0.0f;
+        if (!ready_ || max_out <= 0 || !out) return -1;
 
         int64_t dims[4];
         if (input_nchw_) {
@@ -163,7 +176,7 @@ public:
             check_ok(ort_->GetTensorMutableData(outs[idx_boxes_], reinterpret_cast<void**>(&boxes))) &&
             check_ok(ort_->GetTensorMutableData(outs[idx_scores_], reinterpret_cast<void**>(&scores))) &&
             boxes && scores) {
-            const auto dets = detector::postprocess(boxes, scores, anchors_, w, h, min_score, max_out);
+            const auto dets = detector::postprocess(boxes, scores, anchors_, frame_w_, frame_h_, min_score, max_out);
             count = static_cast<int>(dets.size());
             for (int i = 0; i < count; ++i) out[i] = dets[static_cast<size_t>(i)];
         }
@@ -203,9 +216,6 @@ private:
         }
         if (auto sdk = get_env_w(L"LPSCAM_SDK_DIR"); !sdk.empty()) {
             cands.push_back(sdk + L"\\Runtime\\models\\pose_detection.onnx");
-        }
-        if (auto pd = get_env_w(L"ProgramData"); !pd.empty()) {
-            cands.push_back(pd + L"\\LPSCamSDK\\Models\\pose_detection.onnx");
         }
         for (const auto& c : cands) {
             if (file_exists(c)) return c;
@@ -335,7 +345,7 @@ private:
 
     /// Letterbox (square side max(w, h) centred on the frame) -> 224x224 RGB in [-1, 1]; padding = -1.0, i.e. black
     /// pixels, as MediaPipe's ImageToTensorCalculator (BORDER_ZERO pads with 0 before mapping [0, 255] to [-1, 1]).
-    /// Nearest-pixel sampling and the integer YUY2->RGB of onnx_backend.hpp (sample_yuy2_rgb01).
+    /// Nearest-pixel sampling and the integer YUY2->RGB of onnx_backend.hpp (preprocess_yuy2_crop).
     void preprocess_letterbox(const uint8_t* yuy2, int w, int h) {
         const detector::Letterbox lb = detector::make_letterbox(w, h);
         const int n = detector::kInputSize;
@@ -382,6 +392,8 @@ private:
     bool            ready_    = false;
     bool            uses_dml_ = false;
     bool            input_nchw_ = false;
+    int             frame_w_  = 0;         // frame that input_buf_ was made from
+    int             frame_h_  = 0;
 
     std::string                        input_name_;
     std::vector<int64_t>               input_dims_;

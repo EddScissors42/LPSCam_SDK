@@ -69,7 +69,11 @@ try {
     foreach ($store in @('Cert:\LocalMachine\My', 'Cert:\LocalMachine\Root', 'Cert:\LocalMachine\TrustedPublisher')) {
         Get-ChildItem -Path $store -ErrorAction SilentlyContinue |
             Where-Object { $_.Subject -eq $CertSubject } |
-            Remove-Item -Force -ErrorAction SilentlyContinue
+            ForEach-Object {
+                # The private key goes too (only the My store can hold one)
+                if ($store -like '*\My') { Remove-Item -Path "$store\$($_.Thumbprint)" -DeleteKey -Force -ErrorAction SilentlyContinue }
+                else { Remove-Item -Path "$store\$($_.Thumbprint)" -Force -ErrorAction SilentlyContinue }
+            }
     }
 
     Write-Log 'INFO' 'LPSCam WinUSB driver cleanup completed.'

@@ -298,8 +298,8 @@ class SettingsPage(QWidget):
                 "Live preview and body tracking viewer for the PlayStation 4 Camera, built on PSCamera10.dll "
                 "and LPSCamService.",
             ),
-            ("Components", "Camera Preview (instant live video) and Body Tracking (skeleton & silhouette)."),
-            ("Driver & Firmware", "Installed by LPSCam SDK Setup. The Viewer only shows their status."),
+            ("Components", "Camera Preview, Body Tracking, Room Setup and Diagnostics."),
+            ("Driver & Firmware", "Installed by LPSCam SDK Setup. LPSCam Preview only shows their status."),
         )
         self.about_rows = []
         for i, (title, subtitle) in enumerate(rows):

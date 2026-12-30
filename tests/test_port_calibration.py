@@ -137,6 +137,18 @@ def _scenario_tiers(rng):
     return fr
 
 
+def _scenario_learned_wrong(rng):
+    """A tilt learned from a leaning torso, then a level camera, a camera that is moved, and bows: frame counts below."""
+    fr = [_frame(_hide(_pose(rng, bend=0.35), LEGS)) for _ in range(45)]                      # sofa, legs out of view
+    fr += [_frame(_pose(rng, squat=0.5)) for _ in range(20)]                                  # seated, feet in view
+    fr += [_frame(_pose(rng, size=0.6)) for _ in range(2)]                                    # too small to be measured
+    fr += [_frame(_pose(rng)) for _ in range(60)]                                             # stands: level at once
+    fr += [_frame(_pose(rng, tilt=0.33)) for _ in range(135)]                                 # the camera was moved
+    fr += [_frame(_pose(rng, tilt=0.33 if i % 2 else -0.30)) for i in range(20)]              # nothing steady to learn
+    fr += [_frame(_pose(rng, tilt=0.33, bend=-0.62)) for _ in range(100)]                     # leaning back, held
+    return fr
+
+
 def _scenario_tilt_mono(rng, tilt=math.radians(8.0), n=110):
     # Starts with frames whose ankles are unseen and whose torso is too short to measure a tilt on
     short = [_frame(_hide(_pose(rng, size=0.65), LEGS)) for _ in range(3)]
@@ -330,6 +342,13 @@ class CalibrationPortTests(unittest.TestCase):
         self.assertTrue(min(s[4] for s in st) < -0.005 < 0.005 < max(s[4] for s in st))
         _cpp, drift = self._compare("drift", _scenario_drift(rng), seed=-5.0, trace=trace)
         self.assertEqual((drift[0][5], drift[80][5], drift[-1][5]), (1, 0, 1))
+        _cpp, wrong = self._compare("learned-wrong", _scenario_learned_wrong(rng), trace=trace)
+        deg = [math.degrees(s[3]) for s in wrong]
+        self.assertGreater(abs(deg[44]), 10.0)
+        self.assertAlmostEqual(deg[66], deg[44], delta=0.01)
+        self.assertLess(abs(deg[126]), 1.0)
+        self.assertAlmostEqual(deg[261], math.degrees(math.atan(0.78 * math.tan(0.33))), delta=1.5)
+        self.assertAlmostEqual(deg[-1], deg[261], delta=1.0)
         self._compare("fuzz", _scenario_fuzz(rng), trace=trace)
 
         # Only the old threshold fusion (uncertainty_fusion off) and the disk wall profile may stay unreached

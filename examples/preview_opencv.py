@@ -1,6 +1,9 @@
 """
 LPSCam SDK Example — Live 60 FPS PlayStation 4 Camera preview using OpenCV.
 
+Reads through LPSCamService, so games and other apps can use the camera at the same time. Only on a PC without the
+service does it open the camera directly, and then no other program can use it meanwhile.
+
 Run directly from `%LPSCAM_SDK_DIR%\\SDK\\examples\\` or the repository root:
     py preview_opencv.py
 
@@ -21,13 +24,14 @@ for _candidate in (_HERE.parent / "python", _HERE.parent):
     if (_candidate / "lpscam_sdk").is_dir() and str(_candidate) not in sys.path:
         sys.path.insert(0, str(_candidate))
 
-from lpscam_sdk import EYE_BOTH_SBS, EYE_LEFT, EYE_RIGHT, PS4CameraBackend  # noqa: E402
+from lpscam_sdk import EYE_BOTH_SBS, EYE_LEFT, EYE_RIGHT, create_camera_backend  # noqa: E402
 
 
 def main() -> int:
-    cam = PS4CameraBackend(target_w=1280, target_h=800, target_fps=60, eye=EYE_RIGHT)
+    cam = create_camera_backend(target_w=1280, target_h=800, target_fps=60, eye=EYE_RIGHT)
     if not cam.start():
-        print("[ERROR] Could not open PlayStation 4 Camera. Check USB 3.0 connection and WinUSB driver.")
+        print(f"[ERROR] {cam.last_error}")
+        print("Check the USB 3.0 connection and the driver, and that no other program holds the camera.")
         return 1
 
     print(f"[OK] Streaming {cam.actual_width}x{cam.actual_height} @ {cam.actual_fps} FPS. Press Q or ESC to quit.")

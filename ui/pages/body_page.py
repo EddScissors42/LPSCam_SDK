@@ -198,15 +198,16 @@ def _draw_depth_radar(
     # Header tag
     depth_src = "STEREO" if any(b.get("depth_source") == "Stereo" for b in bodies) else "DEPTH"
     hdr_col = (140, 235, 130) if depth_src == "STEREO" else (180, 162, 142)
-    cv2.putText(vis, f"RADAR · {depth_src}", (x0 + 8, y0 + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, hdr_col, 1, cv2.LINE_AA)
+    cv2.putText(vis, f"RADAR - {depth_src}", (x0 + 8, y0 + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, hdr_col, 1, cv2.LINE_AA)
 
     # Plot tracked bodies in metric (X, Z) space
     for b in bodies:
-        z_m = max(0.3, min(max_z, float(b.get("depth_m", 2.0))))
+        depth_m = float(b.get("depth_m", 2.0))
+        z_m = max(0.3, min(max_z, depth_m))
         x_m = float(b.get("center_x_m", 0.0))
         if mirror:
             x_m = -x_m
-        px = int(round(cx + (x_m / 2.2) * (rw * 0.44)))
+        px = int(round(cx + (x_m / max_z) * max_r))
         py = int(round(cy - (z_m / max_z) * max_r))
         px = max(x0 + 6, min(x1 - 6, px))
         py = max(y0 + 18, min(cy - 4, py))
@@ -218,7 +219,7 @@ def _draw_depth_radar(
         cv2.circle(vis, (px, py), 2, (255, 255, 255), -1, cv2.LINE_AA)
         cv2.putText(
             vis,
-            f"{z_m:.2f}m",
+            f"{depth_m:.2f}m",
             (max(x0 + 6, min(x1 - 36, px - 14)), max(y0 + 26, py - 9)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.34,
@@ -262,15 +263,10 @@ def render_body_canvas(
                 continue
 
             # Flat light grey cutout, like the player in a depth image
-            alpha = (smooth.astype(np.float32) / 255.0) * 0.94
-            alpha = np.where(fg, alpha, 0.0)[:, :, None]
+            alpha = np.where(fg, smooth, 0).astype(np.float32) * (0.94 / 255.0)
             fill_layer = np.empty_like(vis)
             fill_layer[:, :] = PLAYER_GREY_BGR
-            vis = np.clip(
-                vis.astype(np.float32) * (1.0 - alpha) + fill_layer.astype(np.float32) * alpha,
-                0,
-                255,
-            ).astype(np.uint8)
+            vis = cv2.blendLinear(vis, fill_layer, 1.0 - alpha, alpha)
 
             # Dark edge alone, slot color with two or more players
             contours, _ = cv2.findContours(fg.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -689,11 +685,13 @@ class BodyPage(QWidget):
             if not (self._starting or self._active or self._error_text):
                 self.set_active_state(False)
 
+    _last_ms = 0.0
+
     def update_body_metrics(self, body_frame: Optional[dict]) -> None:
         if not body_frame:
             return
         prov = str(body_frame.get("provider") or "None")
-        ms = float(body_frame.get("inference_ms") or 0.0)
+        ms = self._last_ms = float(body_frame.get("inference_ms") or 0.0) or self._last_ms  # 0: no AI run in this frame
         skalitz_tag = "Skalitz · " if body_frame.get("skalitz_active") else ""
         bodies = body_frame.get("bodies") or []
         self.pill_provider.set_tone("ok", f"{skalitz_tag}{prov} · {ms:.1f} ms")

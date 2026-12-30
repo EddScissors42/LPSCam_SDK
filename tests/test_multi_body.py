@@ -629,6 +629,14 @@ class TestMultiBodyParity(unittest.TestCase):
         self.assertEqual(res["detector_runs"], 0)
         self._check_solo(res)
 
+    def test_empty_room_is_searched_less_often(self):
+        res = _run_feed(self.cli, "--feed-empty-room", [0])
+        self.assertGreaterEqual(res["in_view"], 29.0)
+        self.assertGreaterEqual(res["just_left"], 25.0)
+        self.assertLessEqual(res["empty"], 11.0)
+        self.assertGreaterEqual(res["empty"], 6.0)
+        self.assertTrue(0 <= res["found_after"] <= 12, res)
+
     def test_detector_present_one_person_equals_single_body_loop(self):
         """The shipping configuration (detector model installed, phase limit 2) with one dancer."""
         res = _run_feed(self.cli, "--feed-solo-detector", [0])
@@ -670,9 +678,16 @@ class TestMultiBodyParity(unittest.TestCase):
     def test_assign_scenario_golden(self):
         """
         parity_cli --feed-assign: scripted scene, phase limit 3, A / B / C / E with distinct shirts (A at x 0.18,
-        B 0.50, C 0.82, E = a stranger at C's place). The golden is the slot/id rule set of the plan.
+        B 0.50, C 0.82, E = a stranger at C's place). The golden is the slot/id rule set of the plan. It holds with the
+        detector called by the loop (0) and with the service's background detector, 1 and 3 frames late.
         """
-        res = _run_feed(self.cli, "--feed-assign", [0])
+        for late in (0, 1, 3):
+            with self.subTest(detector_frames_late=late):
+                res = _run_feed(self.cli, "--feed-assign", [late])
+                self.assertEqual(res["waits"] == 0, late > 0, "a background detector never holds the body loop")
+                self._check_assign_scenario(res)
+
+    def _check_assign_scenario(self, res):
         frames = res["frames"]
         by_phase: dict[str, list] = {}
         for f in frames:
@@ -713,6 +728,21 @@ class TestMultiBodyParity(unittest.TestCase):
         ids = [a["body_id"] for a in res["acquisitions"]]
         self.assertEqual(ids, sorted(ids))
         self.assertEqual(ids, [1, 2, 3, 4, 5, 6])
+
+    def test_background_detector_hands_over_each_result_once(self):
+        """parity_cli --test-background-detector: BackgroundDetector with a detector that takes 60 ms."""
+        r = _run_feed(self.cli, "--test-background-detector", [0])
+        pending = r["pending"]
+        self.assertEqual((r["idle"], r["early"], r["twice"]), (pending,) * 3)
+        self.assertEqual((r["started"], r["again"]), (1, 0), "one run at a time")
+        self.assertLess(r["caller_ms"], 30.0, "the body loop never waits for the 60 ms run")
+        self.assertEqual((r["first"], r["first_score"], r["first_ms"]), (1, 1, 60))
+        self.assertEqual(r["uncollected"], 0, "a finished run is collected before the next one")
+        self.assertEqual((r["resized"], r["stale"]), (pending, pending), "another mode or an old picture: dropped")
+        self.assertEqual((r["after_drop"], r["fresh"]), (1, 1))
+        self.assertEqual((r["bad_frame"], r["after_bad"]), (0, 1), "a frame it cannot use leaves it free")
+        self.assertLess(r["end_ms"], 500.0)
+        self.assertEqual((r["runs"], r["prepared"]), (5, 6))
 
 if __name__ == "__main__":
     unittest.main()

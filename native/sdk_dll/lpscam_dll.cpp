@@ -37,6 +37,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <tmmintrin.h>
 #include <windows.h>
 
 #include <algorithm>
@@ -89,6 +90,7 @@ struct LPSCamClientOpaque {
 
     std::atomic<bool>        closing{ false };
     std::mutex               pipe_mtx;
+    uint32_t                 pipe_owed       = 0;   // see pipe_transact
     std::mutex               body_open_mtx;
 
     // Video SHM ('LPV1'); video_mtx guards last_seq + scratch_left / scratch_right
@@ -174,12 +176,61 @@ static inline uint8_t clamp_u8(int v) {
     return static_cast<uint8_t>(v);
 }
 
+// 16 pixels at a time, the same bytes as the scalar loop below (the constants are split so that every product fits in
+// 16 bits: 359 = 256 + 103, -183 = 73 - 256, 454 = 512 - 58). Returns the pixels done.
+__attribute__((target("ssse3")))
+static uint32_t yuy2_row_to_bgr24_ssse3(const uint8_t* s, uint8_t* d, uint32_t w) {
+    const __m128i low = _mm_set1_epi16(0x00FF), mid = _mm_set1_epi16(128);
+    const __m128i k103 = _mm_set1_epi16(103), k73 = _mm_set1_epi16(73), km88 = _mm_set1_epi16(-88), km58 = _mm_set1_epi16(-58);
+    const __m128i b0 = _mm_setr_epi8(0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1, -1, 5);
+    const __m128i g0 = _mm_setr_epi8(-1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1, -1);
+    const __m128i r0 = _mm_setr_epi8(-1, -1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1);
+    const __m128i b1 = _mm_setr_epi8(-1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1, 10, -1);
+    const __m128i g1 = _mm_setr_epi8(5, -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1, 10);
+    const __m128i r1 = _mm_setr_epi8(-1, 5, -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1);
+    const __m128i b2 = _mm_setr_epi8(-1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15, -1, -1);
+    const __m128i g2 = _mm_setr_epi8(-1, -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15, -1);
+    const __m128i r2 = _mm_setr_epi8(10, -1, -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15);
+    uint32_t x = 0;
+    for (; x + 16u <= w; x += 16u, s += 32, d += 48) {
+        __m128i out[3][2];   // b, g, r of 8 pixels each
+        for (int half = 0; half < 2; ++half) {
+            const __m128i px = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 16 * half));
+            const __m128i y  = _mm_and_si128(px, low);
+            const __m128i uv = _mm_sub_epi16(_mm_srli_epi16(px, 8), mid);
+            const __m128i u  = _mm_shufflehi_epi16(_mm_shufflelo_epi16(uv, _MM_SHUFFLE(2, 2, 0, 0)), _MM_SHUFFLE(2, 2, 0, 0));
+            const __m128i v  = _mm_shufflehi_epi16(_mm_shufflelo_epi16(uv, _MM_SHUFFLE(3, 3, 1, 1)), _MM_SHUFFLE(3, 3, 1, 1));
+            const __m128i r_off = _mm_add_epi16(v, _mm_srai_epi16(_mm_mullo_epi16(k103, v), 8));
+            const __m128i g_off = _mm_sub_epi16(
+                _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(km88, u), _mm_mullo_epi16(k73, v)), 8), v);
+            const __m128i b_off = _mm_add_epi16(_mm_add_epi16(u, u), _mm_srai_epi16(_mm_mullo_epi16(km58, u), 8));
+            out[0][half] = _mm_add_epi16(y, b_off);
+            out[1][half] = _mm_add_epi16(y, g_off);
+            out[2][half] = _mm_add_epi16(y, r_off);
+        }
+        const __m128i b = _mm_packus_epi16(out[0][0], out[0][1]);
+        const __m128i g = _mm_packus_epi16(out[1][0], out[1][1]);
+        const __m128i r = _mm_packus_epi16(out[2][0], out[2][1]);
+        const auto mix = [&](const __m128i& mb, const __m128i& mg, const __m128i& mr) __attribute__((target("ssse3"))) {
+            return _mm_or_si128(_mm_or_si128(_mm_shuffle_epi8(b, mb), _mm_shuffle_epi8(g, mg)), _mm_shuffle_epi8(r, mr));
+        };
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d),      mix(b0, g0, r0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 16), mix(b1, g1, r1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d + 32), mix(b2, g2, r2));
+    }
+    return x;
+}
+
 static void yuy2_to_bgr24_plane(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h, uint32_t dst_stride) {
+    static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
     const uint32_t src_row_bytes = w * 2u;
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t* s = src + static_cast<size_t>(y) * src_row_bytes;
         uint8_t* d = dst + static_cast<size_t>(y) * dst_stride;
-        for (uint32_t x = 0; x + 1u < w; x += 2u) {
+        const uint32_t done = has_ssse3 ? yuy2_row_to_bgr24_ssse3(s, d, w) : 0u;
+        s += static_cast<size_t>(done) * 2u;
+        d += static_cast<size_t>(done) * 3u;
+        for (uint32_t x = done; x + 1u < w; x += 2u) {
             const int y0 = static_cast<int>(s[0]);
             const int u  = static_cast<int>(s[1]) - 128;
             const int y1 = static_cast<int>(s[2]);
@@ -202,13 +253,15 @@ static void yuy2_to_bgr24_plane(const uint8_t* src, uint8_t* dst, uint32_t w, ui
 }
 
 static HANDLE connect_control_pipe(const std::wstring& pipe_name, DWORD wait_ms) {
+    // Whoever answers may learn who we are, never act as us
+    constexpr DWORD kFlags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
     HANDLE h = CreateFileW(
         pipe_name.c_str(),
         LPSCAM_PIPE_CLIENT_ACCESS,
         0,
         nullptr,
         OPEN_EXISTING,
-        FILE_FLAG_OVERLAPPED,
+        kFlags,
         nullptr
     );
     if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY) {
@@ -219,7 +272,7 @@ static HANDLE connect_control_pipe(const std::wstring& pipe_name, DWORD wait_ms)
                 0,
                 nullptr,
                 OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
+                kFlags,
                 nullptr
             );
         }
@@ -262,11 +315,10 @@ static bool pipe_io_overlapped(
         DWORD wr = WaitForMultipleObjects(n_waits, waits, FALSE, timeout_ms);
         if (wr != WAIT_OBJECT_0) {
             CancelIoEx(h_pipe, &ovl);
-            // Wait for kernel to release our stack OVERLAPPED before returning
-            DWORD dummy = 0;
-            GetOverlappedResult(h_pipe, &ovl, &dummy, TRUE);
+            // Wait for kernel to release our stack OVERLAPPED before returning. It may have finished just before the cancel.
+            const bool done = GetOverlappedResult(h_pipe, &ovl, &xfer, TRUE) && xfer == len;
             CloseHandle(ovl.hEvent);
-            return false;
+            return done;
         }
         if (!GetOverlappedResult(h_pipe, &ovl, &xfer, FALSE)) {
             CloseHandle(ovl.hEvent);
@@ -278,17 +330,25 @@ static bool pipe_io_overlapped(
     return xfer == len;
 }
 
+// `owed` (per connection, under its pipe_mtx): answers of calls that gave up waiting. They still arrive, in order, and
+// would be taken for the answer of the next call.
 static bool pipe_transact(
     HANDLE h_pipe,
     HANDLE h_cancel,
     const LPSCamPipeRequest& req,
     LPSCamPipeResponse& resp,
-    DWORD timeout_ms = 4000u
+    DWORD timeout_ms = 4000u,
+    uint32_t* owed = nullptr
 ) {
+    while (owed && *owed > 0u) {
+        if (!pipe_io_overlapped(h_pipe, h_cancel, false, &resp, sizeof(resp), timeout_ms)) return false;
+        --*owed;
+    }
     if (!pipe_io_overlapped(h_pipe, h_cancel, true, const_cast<LPSCamPipeRequest*>(&req), sizeof(req), timeout_ms)) {
         return false;
     }
     if (!pipe_io_overlapped(h_pipe, h_cancel, false, &resp, sizeof(resp), timeout_ms)) {
+        if (owed) ++*owed;
         return false;
     }
     return resp.magic == LPSCAM_PIPE_MAGIC && resp.version == LPSCAM_PIPE_VERSION;
@@ -811,7 +871,7 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_SetLed(LPSCamHandle handle, uint32_t 
     req.arg0    = enabled ? 1u : 0u;
     req.pid     = GetCurrentProcessId();
     LPSCamPipeResponse resp{};
-    if (!pipe_transact(c->h_pipe, c->h_cancel_ev, req, resp, 3000u)) return LPSCAM_ERR_NO_SERVICE;
+    if (!pipe_transact(c->h_pipe, c->h_cancel_ev, req, resp, 3000u, &c->pipe_owed)) return LPSCAM_ERR_NO_SERVICE;
     return static_cast<LPSCamStatus>(resp.status);
 }
 
@@ -841,7 +901,7 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_SetVideoMode(
     req.arg2    = fps;
     req.pid     = GetCurrentProcessId();
     LPSCamPipeResponse resp{};
-    if (!pipe_transact(c->h_pipe, c->h_cancel_ev, req, resp, 3000u)) return LPSCAM_ERR_NO_SERVICE;
+    if (!pipe_transact(c->h_pipe, c->h_cancel_ev, req, resp, 3000u, &c->pipe_owed)) return LPSCAM_ERR_NO_SERVICE;
     return static_cast<LPSCamStatus>(resp.status);
 }
 
@@ -866,7 +926,7 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_EnableBodyTracking(LPSCamHandle handl
 
     LPSCamPipeResponse resp{};
     const DWORD timeout_ms = enabled ? 11000u : 4000u;
-    if (!pipe_transact(c->h_pipe, c->h_cancel_ev, req, resp, timeout_ms)) {
+    if (!pipe_transact(c->h_pipe, c->h_cancel_ev, req, resp, timeout_ms, &c->pipe_owed)) {
         return LPSCAM_ERR_NO_SERVICE;
     }
     if (resp.status != LPSCAM_OK) return static_cast<LPSCamStatus>(resp.status);

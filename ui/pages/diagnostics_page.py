@@ -9,6 +9,7 @@ The quick checks run when the page opens and leave the camera off. "Run Full Che
 from __future__ import annotations
 
 import threading
+import time
 from typing import Callable, Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
@@ -129,6 +130,7 @@ class DiagnosticsPage(QWidget):
         self._rows: list[CheckRow] = []
 
         self._quick_done.connect(self._on_quick_done)
+        self._full_at = -1e9  # when the last full check ended
         self._full_done.connect(self._on_full_done)
         self._progress.connect(self._on_progress)
         self._build_ui()
@@ -224,7 +226,7 @@ class DiagnosticsPage(QWidget):
 
     def enter(self) -> None:
         """Called when the page is opened: quick checks, camera off."""
-        if not self._mode:
+        if not self._mode and time.monotonic() - self._full_at > 300.0:  # keeps the results of a recent full check
             self._start("quick")
 
     def cancel(self) -> None:
@@ -313,6 +315,8 @@ class DiagnosticsPage(QWidget):
             return
         self._set_mode("")
         self.facts = facts
+        if isinstance(result, diag.StreamResult):
+            self._full_at = time.monotonic()
         live = diag.stream_checks(result) if isinstance(result, diag.StreamResult) else [
             diag.Check("video", "Live video", diag.SKIP, "Checked when the camera is ready.")]
         self._show_checks(diag.quick_checks(facts) + live)

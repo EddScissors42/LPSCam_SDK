@@ -142,14 +142,15 @@ struct TorsoSignatureYuv {
  *
  * Appearance: the Python gate compares 12x8 HSV histograms with HISTCMP_CORREL against 0.35. Here the signature
  * is the YUY2 luma/chroma histogram and the score the Bhattacharyya coefficient (TorsoSignatureYuv::similarity),
- * whose scale differs, so the threshold is kColorThresh = 0.50 (unrelated shirts score ~0-0.3, the same shirt
- * ~0.8-1.0). With no signature on either side the colour term is 1.0 (no evidence), exactly like Python with
+ * whose scale differs, so the threshold is kColorThresh = 0.70 (the same shirt scores ~0.8-1.0; two
+ * different plain ones, black and white for example, up to 0.65, because 65 % of the score is colour). With no signature on either side the colour term is 1.0 (no evidence), exactly like Python with
  * no frame.
  */
 class DancerIdentityGateCpp {
 public:
     static constexpr double kMaxJumpNorm      = 0.28;  // dancer_lock_max_jump_norm
-    static constexpr double kColorThresh      = 0.50;  // Bhattacharyya analogue of dancer_lock_color_thresh 0.35
+    static constexpr double kColorThresh      = 0.70;  // Bhattacharyya analogue of dancer_lock_color_thresh 0.35
+    static constexpr double kFloorColorThresh = 0.35;  // on the floor the torso patch is a poor one: only a clear mismatch
     static constexpr int    kReleaseStreak    = 18;
     static constexpr float  kSignatureAlpha   = 0.05f; // cv2.addWeighted(ref, 0.95, cand, 0.05)
 
@@ -270,7 +271,7 @@ public:
         bool impostor = false;
         if (in_floor) {
             const double floor_jump = max_jump * 1.45;
-            if (dist > floor_jump && color_corr < kColorThresh * 0.70) impostor = true;
+            if (dist > floor_jump && color_corr < kFloorColorThresh) impostor = true;
             else if (dist > floor_jump * 1.85) impostor = true;
         } else if (dist > max_jump) {
             if (color_corr < kColorThresh || scale_ratio > 2.2 || scale_ratio < 0.38) impostor = true;

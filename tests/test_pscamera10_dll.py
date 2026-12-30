@@ -51,6 +51,8 @@ if os.name == "nt":
 
 LPSCAM_OK = 0
 LPSCAM_ERR_INVALID_ARG = -1
+LPSCAM_EYE_RIGHT, LPSCAM_EYE_LEFT = 0, 1
+LPSCAM_ERR_NO_SERVICE = -2
 LPSCAM_ERR_NO_FRAME = -4
 
 # lpscam.h (API v3)
@@ -122,6 +124,11 @@ def _load_dll(path: Path) -> ctypes.CDLL:
     dll.LPSCam_ReadStereoYuy2.restype = ctypes.c_int32
     dll.LPSCam_ReadKinectBodies.argtypes = [vp, ctypes.POINTER(KinectFrame), ctypes.c_uint32]
     dll.LPSCam_ReadKinectBodies.restype = ctypes.c_int32
+    dll.LPSCam_SetLed.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    dll.LPSCam_SetLed.restype = ctypes.c_int32
+    dll.LPSCam_ReadColorBgr.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32,
+                                        ctypes.c_void_p, ctypes.c_uint32]
+    dll.LPSCam_ReadColorBgr.restype = ctypes.c_int32
     return dll
 
 
@@ -199,6 +206,7 @@ class FakeService:
                       "body": k.CreateEventW(None, True, False, f"Local\\LPSCamBodyReady_{ns}")}
         self.pipe_name = f"\\\\.\\pipe\\LPSCamControl_{ns}"
         self._stop = False
+        self.replies: list[tuple[float, int]] = []   # (delay in s, status) of the next answers; then 0 s, OK
         self._threads: list[threading.Thread] = []
         first = self._new_instance()  # created before returning: LPSCam_Open may run right away
         self._listener = threading.Thread(target=self._listen, args=(first,), daemon=True)
@@ -235,7 +243,9 @@ class FakeService:
         while not self._stop:
             if not k.ReadFile(h, buf, 32, ctypes.byref(n), None) or n.value != 32:
                 break
-            resp = struct.pack("<IIiIIIIIIIQ", PIPE_MAGIC, 1, 0, 4, 1, self.width, self.height, 60, 0, 0,
+            delay_s, status = self.replies.pop(0) if self.replies else (0.0, 0)
+            time.sleep(delay_s)
+            resp = struct.pack("<IIiIIIIIIIQ", PIPE_MAGIC, 1, status, 4, 1, self.width, self.height, 60, 0, 0,
                                self.vseq.value)
             k.WriteFile(h, resp, len(resp), ctypes.byref(n), None)
         k.DisconnectNamedPipe(h)
@@ -819,6 +829,40 @@ class TestPSCamera10FakeService(unittest.TestCase):
         self.assertTrue(all(s == INFERRED for s in states_raw[dip]), states_raw[dip])  # what raw would give
         self.assertEqual(set(states_held), {TRACKED})
 
+    def test_late_answer_is_not_taken_for_the_next_one(self):
+        """A control call that gave up waiting still gets its answer later: the next call must not read it."""
+        svc = self._service()
+        h = self._open(svc, body=False)
+        svc.replies = [(3.4, -7)]                                            # the DLL waits 3 s
+        self.assertEqual(self.dll.LPSCam_SetLed(h, 1), LPSCAM_ERR_NO_SERVICE)
+        self.assertEqual(self.dll.LPSCam_SetLed(h, 0), LPSCAM_OK)
+        svc.replies = [(0.0, -7)]
+        self.assertEqual(self.dll.LPSCam_SetLed(h, 1), -7)                    # and they stay in step
+
+    def test_bgr_conversion_is_exact(self):
+        """The vector path of LPSCam_ReadColorBgr against the integer formula, every (y, u, v) region covered."""
+        svc = self._service()
+        h = self._open(svc, body=False)
+        rng = np.random.default_rng(5)
+        plane = rng.integers(0, 256, (400, 320, 4), dtype=np.uint8)          # Y0 U Y1 V
+        plane[:256, :256, 1] = np.arange(256)[:, None]                       # every (u, v) pair...
+        plane[:256, :256, 3] = np.arange(256)[None, :]
+        plane[:128, :, 0], plane[128:256, :, 0] = 0, 255                     # ...with the clamping at both ends
+        svc.video[VIDEO_HDR:VIDEO_HDR + plane.nbytes] = plane.tobytes()
+        svc.video[VIDEO_HDR + MAX_EYE:VIDEO_HDR + MAX_EYE + plane.nbytes] = plane[::-1].tobytes()
+        fn = self.dll.LPSCam_ReadColorBgr
+        for eye, src in ((LPSCAM_EYE_LEFT, plane), (LPSCAM_EYE_RIGHT, plane[::-1])):
+            svc.publish_video()                                              # one frame per read
+            out = np.zeros((400, 640, 3), dtype=np.uint8)
+            rc = fn(h, eye, out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), out.nbytes, None, 500)
+            self.assertEqual(rc, LPSCAM_OK)
+            s = src.astype(np.int32)
+            u, v = s[..., 1] - 128, s[..., 3] - 128
+            off = np.stack([(454 * u) >> 8, (-88 * u - 183 * v) >> 8, (359 * v) >> 8], axis=-1)
+            want = np.empty((400, 640, 3), dtype=np.int32)
+            want[:, 0::2], want[:, 1::2] = s[..., 0:1] + off, s[..., 2:3] + off
+            np.testing.assert_array_equal(out, np.clip(want, 0, 255).astype(np.uint8))
+
     def test_reads_are_all_or_nothing(self):
         svc = self._service()
         h = self._open(svc)
@@ -1073,13 +1117,18 @@ class TestPSCamera10SyntheticService(unittest.TestCase):
         with mmap.mmap(-1, 64, tagname=f"Local\\LPSCamVideo_{self.ns}") as video:
             f, seen, prev = _new_kinect_frame(), 0, 0
             times: dict[int, int] = {}
-            deadline = time.monotonic() + 10.0
-            while seen < 20 and time.monotonic() < deadline:
+
+            def note_video_time() -> None:
                 seq, ts = struct.unpack_from("<QQ", video, 16)
                 if not seq & 1 and struct.unpack_from("<Q", video, 16)[0] == seq:
                     times[seq] = ts
+
+            deadline = time.monotonic() + 10.0
+            while seen < 20 and time.monotonic() < deadline:
+                note_video_time()
                 if self.dll.LPSCam_ReadKinectBodies(self.h, ctypes.byref(f), 1) != LPSCAM_OK:
                     continue
+                note_video_time()  # the body comes ~2 ms after its frame, often while the read above still waits
                 self.assertGreater(f.timestamp_us - prev, 29_000)
                 prev = f.timestamp_us
                 if f.source_video_seq in times:

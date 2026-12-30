@@ -40,6 +40,8 @@
 #include "onnx_backend.hpp"
 #include "pose_detector.hpp"
 #include "multi_body_tracker.hpp"
+#include "background_detector.hpp"
+#include "process_priority.hpp"
 #include "quality_governor.hpp"
 
 using namespace lpscam;
@@ -258,6 +260,15 @@ static void park_seqlock_odd(uint64_t* seq_ptr) {
     MemoryBarrier();
 }
 
+// End of a capture session: the last picture must not be the first one of the next session, nor stay readable in the
+// shared memory once nobody uses the camera. An odd seq reads as "no frame yet".
+static void clear_video_picture() {
+    if (!g_hdr || !g_shm_base) return;
+    ResetEvent(g_ev_video_ready);
+    park_seqlock_odd(&g_hdr->seq);
+    std::memset(g_shm_base + LPSCAM_VIDEO_LEFT_OFFSET, 0, LPSCAM_VIDEO_SHM_BYTES - LPSCAM_VIDEO_LEFT_OFFSET);
+}
+
 static bool init_shared_memory() {
     SecurityAttributesGuard sa_shm(SDDL_SHM_READONLY);
     SecurityAttributesGuard sa_ev(SDDL_EVENT_WAITONLY);
@@ -464,6 +475,7 @@ static void run_synthetic_capture_loop() {
         Sleep(sleep_ms);
     }
 
+    clear_video_picture();
     g_capture_active.store(false);
     g_capture_phase.store(CAPTURE_PHASE_IDLE);
     g_device_state.store(LPSCAM_STATE_READY);
@@ -620,24 +632,29 @@ static bool copy_latest_stereo_yuy2_from_shm(
     uint64_t& out_ts_us
 ) {
     if (!g_hdr) return false;
-    uint64_t seq1 = __atomic_load_n(&g_hdr->seq, __ATOMIC_ACQUIRE);
-    if (seq1 == 0u || (seq1 & 1u) != 0u || seq1 == last_video_seq) return false;
+    uint64_t seq1 = 0;
+    LPSCamVideoHeader snap{};
+    // A frame replaced during the copy: take the newer one at once instead of waiting for yet another
+    for (int attempt = 0; ; ++attempt) {
+        if (attempt == 3) return false;
+        seq1 = __atomic_load_n(&g_hdr->seq, __ATOMIC_ACQUIRE);
+        if (seq1 == 0u || (seq1 & 1u) != 0u || seq1 == last_video_seq) return false;
 
-    LPSCamVideoHeader snap = *g_hdr;
-    if (snap.width == 0u || snap.height == 0u || snap.width > LPSCAM_MAX_WIDTH || snap.height > LPSCAM_MAX_HEIGHT) {
-        return false;
+        snap = *g_hdr;
+        if (snap.width == 0u || snap.height == 0u || snap.width > LPSCAM_MAX_WIDTH || snap.height > LPSCAM_MAX_HEIGHT) {
+            return false;
+        }
+        const uint32_t bytes = snap.width * snap.height * 2u;
+        if (left_dst.size() < bytes)  left_dst.resize(bytes);
+        if (right_dst.size() < bytes) right_dst.resize(bytes);
+        std::memcpy(left_dst.data(),  g_shm_base + snap.left_offset,  bytes);
+        std::memcpy(right_dst.data(), g_shm_base + snap.right_offset, bytes);
+
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&g_hdr->seq, __ATOMIC_ACQUIRE) == seq1) break;
     }
-    const uint32_t bytes = snap.width * snap.height * 2u;
-    if (left_dst.size() < bytes)  left_dst.resize(bytes);
-    if (right_dst.size() < bytes) right_dst.resize(bytes);
-    std::memcpy(left_dst.data(),  g_shm_base + snap.left_offset,  bytes);
-    std::memcpy(right_dst.data(), g_shm_base + snap.right_offset, bytes);
 
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    uint64_t seq2 = __atomic_load_n(&g_hdr->seq, __ATOMIC_ACQUIRE);
-    if (seq1 != seq2) return false;
-
-    last_video_seq = seq2;
+    last_video_seq = seq1;
     out_w = snap.width;
     out_h = snap.height;
     out_ts_us = snap.timestamp_us;
@@ -649,8 +666,20 @@ static bool copy_latest_stereo_yuy2_from_shm(
 // ============================================================================
 class OnnxBodyBackend final : public mbt::BodyInferenceBackend {
 public:
-    OnnxBodyBackend(OnnxPoseBackend& landmarks, PoseDetectorOnnx& detector) : lm_(landmarks), det_(detector) {}
+    OnnxBodyBackend(OnnxPoseBackend& landmarks, PoseDetectorOnnx& detector)
+        : lm_(landmarks), det_(detector),
+          search_([this](const mbt::FrameView& f) {
+                      return det_.prepare(f.right, static_cast<int>(f.width), static_cast<int>(f.height));
+                  },
+                  [this](PersonDetection* out, int max_out, float& ms) {
+                      return det_.run_prepared(detector::kDefaultMinScore, out, max_out, ms);
+                  }) {}
     bool detector_available() const override { return det_.available(); }
+    bool detects_in_background() const override { return search_.available(); }
+    bool start_detection(const mbt::FrameView& f) override { return search_.start(f); }
+    int poll_detection(const mbt::FrameView& f, PersonDetection* out, int max_out, float& ms) override {
+        return search_.poll(f, out, max_out, ms);
+    }
     int detect(const mbt::FrameView& f, PersonDetection* out, int max_out, float& ms) override {
         return det_.detect_yuy2(f.right, static_cast<int>(f.width), static_cast<int>(f.height),
                                 detector::kDefaultMinScore, out, max_out, ms);
@@ -662,8 +691,9 @@ public:
     const float* mask_probability() const override { return lm_.mask_probability(); }
 
 private:
-    OnnxPoseBackend&  lm_;
-    PoseDetectorOnnx& det_;
+    OnnxPoseBackend&   lm_;
+    PoseDetectorOnnx&  det_;
+    BackgroundDetector search_;   // last member: its thread ends before the rest goes
 };
 
 /*
@@ -1153,7 +1183,10 @@ static void start_body_life_locked() {
     stop_body_life_locked();
     g_body_stop.store(false);
     g_body_init_state.store(0);
-    g_body_thread = std::thread(run_body_tracking_loop);
+    g_body_thread = std::thread([] {
+        raise_body_thread();
+        run_body_tracking_loop();
+    });
 }
 
 // ============================================================================
@@ -1182,6 +1215,16 @@ struct Ov580Session {
         return api.ControlTransfer(h_vc, pkt, payload, 12u, &xfer, nullptr) != FALSE;
     }
 
+    /// Unsticks the control pipe after a request the camera refused (frame_streamer.py _recover_control_pipe).
+    void recover_control_pipe() {
+        auto& api = WinUsbApi::instance();
+        if (api.ResetPipe) api.ResetPipe(h_vc, 0x00u);
+        uint8_t got[26] = {};
+        ULONG xfer = 0;
+        WinUsbSetupPacket get_probe{ 0xA1u, UVC_GET_CUR, VS_PROBE_CONTROL, 1u, 26u };
+        api.ControlTransfer(h_vs, get_probe, got, 26u, &xfer, nullptr);
+    }
+
     void set_uvc_ctrl(uint8_t entity_id, uint8_t selector, const uint8_t* data, uint16_t len) {
         auto& api = WinUsbApi::instance();
         if (!h_vc || !api.ControlTransfer) return;
@@ -1194,6 +1237,8 @@ struct Ov580Session {
             len
         };
         ULONG xfer = 0;
+        if (api.ControlTransfer(h_vc, pkt, buf.data(), len, &xfer, nullptr)) return;
+        recover_control_pipe();   // one refused request would leave the picture dark for the whole session
         api.ControlTransfer(h_vc, pkt, buf.data(), len, &xfer, nullptr);
     }
 
@@ -1236,18 +1281,29 @@ struct Ov580Session {
 
         WinUsbSetupPacket set_commit{ 0x21u, UVC_SET_CUR, VS_COMMIT_CONTROL, 1u, 26u };
         if (!api.ControlTransfer(h_vs, set_commit, commit_buf, 26u, &xfer, nullptr)) {
-            return false;
+            recover_control_pipe();
+            if (!api.ControlTransfer(h_vs, set_commit, commit_buf, 26u, &xfer, nullptr)) return false;
         }
         apply_isp_defaults();
         geom = g;
         return true;
     }
 
+    /// What stopped open(), for the log ("" after a success).
+    const char* failed_step = "";
+    DWORD       failed_error = 0;
+    bool fail(const char* step) {
+        failed_error = GetLastError();
+        failed_step = step;
+        close();
+        return false;
+    }
+
     bool open(uint32_t w, uint32_t h, uint32_t fps) {
         auto& api = WinUsbApi::instance();
         if (!api.available || !api.GetAssociatedInterface || !api.SetCurrentAlternateSetting ||
             !api.RegisterIsochBuffer || !api.ReadIsochPipeAsap || !api.GetOverlappedResult) {
-            return false;
+            return fail("winusb.dll");
         }
 
         auto stream_devs = find_ps4_winusb_paths(false, true);
@@ -1255,9 +1311,9 @@ struct Ov580Session {
             g_capture_phase.store(CAPTURE_PHASE_UPLOADING);
             const bool uploaded = upload_firmware_to_bootloader_once(5500u);
             g_capture_phase.store(CAPTURE_PHASE_OPENING);
-            if (!uploaded) return false;
+            if (!uploaded) return fail("no camera, or its firmware could not be loaded");
             stream_devs = find_ps4_winusb_paths(false, true);
-            if (stream_devs.empty()) return false;
+            if (stream_devs.empty()) return fail("camera did not come back after the firmware");
         }
 
         h_file = CreateFileW(
@@ -1269,16 +1325,9 @@ struct Ov580Session {
             FILE_FLAG_OVERLAPPED,
             nullptr
         );
-        if (h_file == INVALID_HANDLE_VALUE) return false;
-
-        if (!api.Initialize(h_file, &h_vc)) {
-            close();
-            return false;
-        }
-        if (!api.GetAssociatedInterface(h_vc, 0u, &h_vs)) {
-            close();
-            return false;
-        }
+        if (h_file == INVALID_HANDLE_VALUE) return fail("CreateFile (camera in use by another program?)");
+        if (!api.Initialize(h_file, &h_vc)) return fail("WinUsb_Initialize (camera in use by another program?)");
+        if (!api.GetAssociatedInterface(h_vc, 0u, &h_vs)) return fail("video interface");
 
         ULONG ctrl_timeout = 2000u;
         if (api.SetPipePolicy) {
@@ -1286,10 +1335,7 @@ struct Ov580Session {
             api.SetPipePolicy(h_vs, 0x00u, PIPE_TRANSFER_TIMEOUT_POLICY, sizeof(ctrl_timeout), &ctrl_timeout);
         }
 
-        if (!api.SetCurrentAlternateSetting(h_vs, 1u)) {
-            close();
-            return false;
-        }
+        if (!api.SetCurrentAlternateSetting(h_vs, 1u)) return fail("USB bandwidth (alternate setting 1)");
 
         if (api.QueryPipeEx) {
             for (UCHAR p = 0; p < 8; ++p) {
@@ -1304,12 +1350,11 @@ struct Ov580Session {
 
         IspGeometry g = find_isp_geometry(w, h, fps);
         if (!bring_up_isp(g)) {
-            if (!bring_up_isp(find_isp_geometry(640, 400, 60))) {
-                close();
-                return false;
-            }
+            service_log("[LPSCamService] Camera refused %ux%u @ %u fps; trying 640x400 @ 60.", g.eye_w, g.eye_h, g.fps);
+            if (!bring_up_isp(find_isp_geometry(640, 400, 60))) return fail("video mode");
         }
         set_led(g_led_desired.load());
+        failed_step = "";
         return true;
     }
 
@@ -1373,6 +1418,9 @@ static void publish_ov580_frame_to_shm(const uint8_t* raw_buf, const IspGeometry
 
 static void run_real_ov580_capture_loop() {
     auto& api = WinUsbApi::instance();
+    constexpr ULONGLONG kNoFrameMs = 3000u;   // a stream without a single whole frame for this long is reopened
+    std::string last_failure;                 // logged once, not on every retry
+    uint32_t empty_sessions = 0;              // sessions in a row that delivered nothing
 
     while (!g_capture_stop.load() && !g_shutdown.load()) {
         uint32_t req_w, req_h, req_fps;
@@ -1381,8 +1429,8 @@ static void run_real_ov580_capture_loop() {
             req_w = g_req_w;
             req_h = g_req_h;
             req_fps = g_req_fps;
+            g_mode_dirty.store(false);
         }
-        g_mode_dirty.store(false);
         g_led_dirty.store(false);
 
         Ov580Session sess;
@@ -1398,8 +1446,18 @@ static void run_real_ov580_capture_loop() {
                 clients = video_clients_locked();
             }
             publish_metadata_only(st, clients, false);
+            const std::string failure = std::string(sess.failed_step) + ", error " + std::to_string(sess.failed_error);
+            if (failure != last_failure) {
+                service_log("[LPSCamService] Camera not opened: %s (device state %u). Retrying.", failure.c_str(), st);
+                last_failure = failure;
+            }
             for (int i = 0; i < 10 && !g_capture_stop.load() && !g_shutdown.load(); ++i) Sleep(50);
             continue;
+        }
+        last_failure.clear();
+        // A camera that keeps delivering nothing says so once, not at every retry
+        if (empty_sessions == 0u) {
+            service_log("[LPSCamService] Camera streaming %ux%u @ %u fps.", sess.geom.eye_w, sess.geom.eye_h, sess.geom.fps);
         }
 
         g_capture_active.store(true);
@@ -1441,14 +1499,20 @@ static void run_real_ov580_capture_loop() {
             }
         }
 
+        constexpr int32_t kPtsSameFrame = 150000;   // 1 ms of the 150 MHz camera counter; frames are 4 ms apart or more
         const uint32_t frame_cap = sess.geom.frame_bytes();
         std::vector<uint8_t> frame_buf(frame_cap + 65536u, 0);
         size_t frame_pos = 0;
+        bool frame_done = false;    // the frame in progress was published
         int last_fid = -1;
         uint32_t cur_pts = 0;
         SensorClock sensor_clock;   // per session: the camera counter restarts with the stream
         uint32_t cur_urb = 0;
         uint32_t consecutive_err = 0;
+        uint64_t frames = 0, dropped = 0;
+        ULONGLONG last_frame_ms = GetTickCount64();
+        const char* ended = "client request";
+        if (!reg_ok) ended = "USB transfers refused";
         // Set after a failed URB or a wait timeout: the isoch stream is no longer contiguous,
         // so the next resubmit must use ContinueStream=FALSE (WinUSB rejects TRUE then).
         bool resync = false;
@@ -1458,17 +1522,22 @@ static void run_real_ov580_capture_loop() {
                 sess.set_led(g_led_desired.load());
             }
 
+            if (GetTickCount64() - last_frame_ms > kNoFrameMs) {
+                ended = "no whole frame for 3 s";
+                break;
+            }
             DWORD w_res = WaitForSingleObject(evs[cur_urb], 400);
             if (w_res == WAIT_TIMEOUT) {
                 // Stream gap: drop the frame in progress so pre- and post-gap payload never merge
                 // into one torn frame. Publishing resumes at the next clean FID boundary.
                 resync = true;
                 frame_pos = 0;
+                frame_done = false;
                 last_fid = -1;
-                if (++consecutive_err >= 5u) break;
+                if (++consecutive_err >= 5u) { ended = "no USB data for 2 s"; break; }
                 continue;
             }
-            if (w_res != WAIT_OBJECT_0) break;
+            if (w_res != WAIT_OBJECT_0) { ended = "wait failed"; break; }
 
             DWORD bytes_ret = 0;
             if (!api.GetOverlappedResult(sess.h_vs, &ovls[cur_urb], &bytes_ret, FALSE)) {
@@ -1476,13 +1545,14 @@ static void run_real_ov580_capture_loop() {
                 // Device truly gone: reopen. Anything else (e.g. a transient xHCI
                 // ERROR_GEN_FAILURE under bus load) resyncs the stream, as frame_streamer.py does,
                 // and only a full ring of consecutive failures forces a reopen.
-                if (urb_err == ERROR_DEVICE_NOT_CONNECTED || urb_err == ERROR_BAD_COMMAND) break;
+                if (urb_err == ERROR_DEVICE_NOT_CONNECTED || urb_err == ERROR_BAD_COMMAND) { ended = "camera unplugged"; break; }
                 // The dropped URB may have carried the FID toggle or part of the frame: discard the
                 // frame in progress and only publish again after the next clean FID boundary.
                 resync = true;
                 frame_pos = 0;
+                frame_done = false;
                 last_fid = -1;
-                if (++consecutive_err >= ISO_NUM_TRANSFERS) break;
+                if (++consecutive_err >= ISO_NUM_TRANSFERS) { ended = "USB errors"; break; }
             } else {
                 consecutive_err = 0;
                 const uint8_t* base = urb_bufs[cur_urb].data();
@@ -1499,14 +1569,13 @@ static void run_real_ov580_capture_loop() {
                     if (hdr12) {
                         int fid = pkt[1] & 0x01;
                         uint32_t pts = read_u32_le(pkt + 2);
-                        if (last_fid != -1 && fid != last_fid) {
-                            // Whole frames only, like frame_streamer.py: a lost packet shifts every row after it,
-                            // and the 8 spare rows are more than one packet, so a shorter frame may be a torn one.
-                            if (frame_pos >= frame_cap) {
-                                publish_ov580_frame_to_shm(frame_buf.data(), sess.geom, cur_pts,
-                                                           sensor_clock.stamp(cur_pts, monotonic_us()));
-                            }
+                        // The camera counter is the same in every packet of a frame. Another one under the same frame
+                        // id means that a stretch with two id changes was lost: what comes is another frame.
+                        const int32_t pts_step = static_cast<int32_t>(pts - cur_pts);
+                        if (last_fid != -1 && (fid != last_fid || pts_step > kPtsSameFrame || pts_step < -kPtsSameFrame)) {
+                            if (!frame_done) ++dropped;
                             frame_pos = 0;
+                            frame_done = false;
                         }
                         last_fid = fid;
                         cur_pts = pts;
@@ -1515,6 +1584,16 @@ static void run_real_ov580_capture_loop() {
                     if (payload_len > 0 && frame_pos + payload_len <= frame_buf.size()) {
                         std::memcpy(frame_buf.data() + frame_pos, pkt + hdr_len, payload_len);
                         frame_pos += payload_len;
+                    }
+                    // Published with its last byte, not when the next frame starts (up to 4 ms later). Whole frames
+                    // only, like frame_streamer.py: a lost packet shifts every row after it, and the 8 spare rows are
+                    // more than one packet, so a shorter frame may be a torn one.
+                    if (!frame_done && frame_pos >= frame_cap && last_fid != -1) {
+                        frame_done = true;
+                        ++frames;
+                        last_frame_ms = GetTickCount64();
+                        publish_ov580_frame_to_shm(frame_buf.data(), sess.geom, cur_pts,
+                                                   sensor_clock.stamp(cur_pts, monotonic_us()));
                     }
                 }
             }
@@ -1525,14 +1604,14 @@ static void run_real_ov580_capture_loop() {
                 ISO_PACKETS_PER_TRANSFER, pkt_descs[cur_urb].data(), &ovls[cur_urb]
             );
             if (!ok_resub && GetLastError() != ERROR_IO_PENDING) {
-                if (resync) break;
+                if (resync) { ended = "USB transfers refused"; break; }
                 // ContinueStream=TRUE refused (stream gap): retry once as a fresh ASAP start
                 ResetEvent(evs[cur_urb]);
                 ok_resub = api.ReadIsochPipeAsap(
                     isoch_handles[cur_urb], 0u, xfer_bytes, FALSE,
                     ISO_PACKETS_PER_TRANSFER, pkt_descs[cur_urb].data(), &ovls[cur_urb]
                 );
-                if (!ok_resub && GetLastError() != ERROR_IO_PENDING) break;
+                if (!ok_resub && GetLastError() != ERROR_IO_PENDING) { ended = "USB transfers refused"; break; }
             }
             resync = false;
             cur_urb = (cur_urb + 1u) % ISO_NUM_TRANSFERS;
@@ -1548,8 +1627,17 @@ static void run_real_ov580_capture_loop() {
         }
         sess.close();
         g_capture_active.store(false);
+        const bool wanted = !g_capture_stop.load() && !g_shutdown.load();
+        // Empty sessions are retried ever more slowly, up to 5 s
+        if (frames > 0u || empty_sessions == 0u) service_log("[LPSCamService] Camera session ended (%s): %llu frames, %llu incomplete%s.", ended,
+                    static_cast<unsigned long long>(frames), static_cast<unsigned long long>(dropped),
+                    wanted ? "; reopening" : "");
+        empty_sessions = frames > 0u ? 0u : empty_sessions + 1u;
+        const uint32_t wait_ms = empty_sessions == 0u ? 0u : (std::min)(5000u, 250u << (std::min)(empty_sessions, 5u));
+        for (uint32_t t = 0; t < wait_ms && !g_capture_stop.load() && !g_shutdown.load() && !g_mode_dirty.load(); t += 50u) Sleep(50);
     }
 
+    clear_video_picture();
     g_capture_phase.store(CAPTURE_PHASE_IDLE);
     uint32_t st = probe_current_device_state();
     g_device_state.store(st);
@@ -1562,19 +1650,30 @@ static void stop_capture_life_locked() {
     if (g_capture_thread.joinable()) {
         g_capture_thread.join();
     }
+    set_service_in_use(false);
 }
 
 static void start_capture_life_locked() {
     stop_capture_life_locked(); // never clear the stop flag while an old worker may still run
     g_capture_stop.store(false);
     g_capture_phase.store(CAPTURE_PHASE_OPENING);
+    set_service_in_use(true);
     g_capture_thread = std::thread([]() {
+        raise_capture_thread();
         if (g_synthetic_mode) {
             run_synthetic_capture_loop();
         } else {
             run_real_ov580_capture_loop();
         }
     });
+}
+
+// Clients that were connected when the service was told to stop (under g_state_mtx). Their threads wake on the stop event
+// and release their holds before main gets to look, so each of them counts itself here.
+static uint32_t g_video_clients_at_stop = 0;
+static uint32_t g_body_clients_at_stop = 0;
+static bool stop_requested() {
+    return g_shutdown.load() || (g_stop_event && WaitForSingleObject(g_stop_event, 0) == WAIT_OBJECT_0);
 }
 
 // Drops one video / body reference and stops the worker when it was the last one.
@@ -1584,6 +1683,7 @@ static void release_video_client() {
     {
         std::lock_guard<std::mutex> lk(g_state_mtx);
         if (g_active_clients > 0u) --g_active_clients;
+        if (stop_requested()) ++g_video_clients_at_stop;
         if (g_hdr) g_hdr->active_clients = video_clients_locked();
         should_stop = (video_clients_locked() == 0u);
     }
@@ -1596,6 +1696,7 @@ static void release_body_client() {
     {
         std::lock_guard<std::mutex> lk(g_state_mtx);
         if (g_body_clients > 0u) --g_body_clients;
+        if (stop_requested()) ++g_body_clients_at_stop;
         if (g_body_hdr) g_body_hdr->active_body_clients = body_clients_locked();
         should_stop = (body_clients_locked() == 0u);
     }
@@ -1754,8 +1855,9 @@ static void run_orphan_watchdog() {
 
 // Called once at startup, before the pipe loop accepts clients.
 static void start_orphan_recovery_if_needed() {
-    if (g_prev.video_seq_was_odd || g_prev.body_seq_was_odd) {
-        service_log("[LPSCamService] Previous writer died mid-write (video_odd=%d body_odd=%d); seqlock parked for repair.",
+    // The picture is left "being written" after every session (clear_video_picture), so only the bodies tell
+    if (g_prev.body_seq_was_odd) {
+        service_log("[LPSCamService] Previous instance did not end cleanly (video_odd=%d body_odd=%d).",
                     g_prev.video_seq_was_odd ? 1 : 0, g_prev.body_seq_was_odd ? 1 : 0);
     }
     if (!g_prev.video_existed || g_prev.video_clients == 0u) return;
@@ -1932,10 +2034,14 @@ static void handle_pipe_client(HANDLE h_pipe) {
                 case LPSCAM_CMD_SET_MODE: {
                     std::lock_guard<std::mutex> lk(g_state_mtx);
                     IspGeometry g = find_isp_geometry(req.arg0, req.arg1, req.arg2);
+                    // The running mode is left alone: a restart would stop the picture of every other program.
+                    // Asked for but not running (the camera fell back to 640x400): try again.
+                    const bool asked   = g.eye_w == g_req_w && g.eye_h == g_req_h && g.fps == g_req_fps;
+                    const bool running = g_hdr && g.eye_w == g_hdr->width && g.eye_h == g_hdr->height && g.fps == g_hdr->fps;
                     g_req_w   = g.eye_w;
                     g_req_h   = g.eye_h;
                     g_req_fps = g.fps;
-                    g_mode_dirty.store(true);
+                    if (!asked || !running) g_mode_dirty.store(true);
                     resp.status = LPSCAM_OK;
                     break;
                 }
@@ -2159,7 +2265,7 @@ int wmain(int argc, wchar_t** argv) {
         return CreateNamedPipeW(
             g_names.pipe_name.c_str(),
             open_mode,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             4096,
             4096,
@@ -2271,6 +2377,13 @@ int wmain(int argc, wchar_t** argv) {
     {
         std::lock_guard<std::mutex> life(g_capture_life_mtx);
         stop_capture_life_locked();
+    }
+    // A clean stop is followed by a start as often as a crash is (service restart, monitor recovery): the next instance
+    // resumes for the programs that still hold the sections only if the headers say how many there were.
+    {
+        std::lock_guard<std::mutex> lk(g_state_mtx);
+        if (g_hdr) g_hdr->active_clients = g_video_clients_at_stop + video_clients_locked();
+        if (g_body_hdr) g_body_hdr->active_body_clients = g_body_clients_at_stop + body_clients_locked();
     }
     cleanup_shared_memory();
     if (pending_pipe != INVALID_HANDLE_VALUE) CloseHandle(pending_pipe);

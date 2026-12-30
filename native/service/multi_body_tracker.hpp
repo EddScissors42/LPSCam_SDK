@@ -101,6 +101,8 @@ inline constexpr int    kOwnerPatchHalf     = 4;      // 9x9 patch
 inline constexpr int    kOwnerMinArea       = 12;
 inline constexpr int    kOwnerFallbackArea  = 60;
 inline constexpr double kOwnerBboxPad       = 0.10;
+inline constexpr double kEmptyRoomAfterS    = 5.0;    // nobody for this long: search less often
+inline constexpr double kEmptyRoomSearchS   = 0.1;
 
 // ============================================================================
 // Inference backend seam (ONNX in the service, synthetic in tests / --test-synthetic-bodies)
@@ -121,6 +123,15 @@ public:
     virtual bool detector_available() const = 0;
     /// People on the frame (sorted by score). Returns the count, or -1 on error. `ms` = detector run time.
     virtual int detect(const FrameView& f, PersonDetection* out, int max_out, float& ms) = 0;
+    /*
+     * Optional: a detector that runs next to the body loop (background_detector.hpp). The tracker then never calls
+     * detect(). start_detection() returns at once (false = the last run is not over); poll_detection() gives what
+     * detect() would have, once and one or two frames later, or kDetectionPending.
+     */
+    static constexpr int kDetectionPending = -2;
+    virtual bool detects_in_background() const { return false; }
+    virtual bool start_detection(const FrameView&) { return false; }
+    virtual int poll_detection(const FrameView&, PersonDetection*, int, float&) { return kDetectionPending; }
     /// One body's landmarks (see OnnxPoseBackend::infer_roi). False only on a backend failure.
     virtual bool infer_roi(const FrameView& f, TrackRoiState& roi, const float* seed_roi, LPSCamBodySlot& slot,
                            uint8_t* private_mask, float& ms) = 0;
@@ -817,6 +828,7 @@ public:
         : phase_limit_(std::clamp(phase_limit, 1, kMaxBodies)) {
         for (auto& t : tracks_) {
             t.pipeline = std::make_unique<skalitz::SkalitzPipelineCpp>();
+            t.pipeline->set_wrist_luma_cache(&wrist_luma_);
             apply_energy_shaping(t);
             t.mask.assign(LPSCAM_MASK_BYTES, 0u);
         }
@@ -867,6 +879,7 @@ public:
         for (auto& w : warm_) w = WarmAnchor{};
         assoc_.reset();
         last_frame_s_ = -1e9;
+        last_seen_s_ = last_search_s_ = -1e9;
         pending_.clear();
         dup_.reset();
         sched_.reset();
@@ -894,6 +907,7 @@ public:
      */
     bool process(BodyInferenceBackend& be, const FrameView& f, TrackerOutput& out, uint8_t* out_mask) {
         out = TrackerOutput{};
+        wrist_luma_.invalidate();
         fallback_ = !be.detector_available() || phase_limit_ <= 1;
         const bool ok = fallback_ ? process_fallback(be, f, out) : process_multi(be, f, out);
         if (!ok) return false;
@@ -955,6 +969,7 @@ private:
         t.pipeline->process(f.left, f.right, f.width, f.height, f.timestamp_s, t.slot, t.mask.data(), f.synthetic,
                             static_cast<uint8_t>(s + 1));
         stats_.skalitz_ms += ms_since(t0);
+        if (t.pipeline->identity_rejected()) t.roi.prev_tracked = false;   // the crop is on a bystander: search the dancer again
         stats_.mask_ms += t.pipeline->mask_ms();
         v_off_ = t.pipeline->stereo_vertical_offset_px();
         has_v_off_ = true;
@@ -1171,12 +1186,12 @@ private:
         ++stats_.implausible;
     }
 
-    /// Hands `c` to slot 0's track (or an untracked slot to coast / stay empty) before its pipeline runs.
-    void take_or_miss(Track& t, Candidate& c) {
+    /// Hands `c` to slot `s`'s track (or an untracked slot to coast / stay empty) before its pipeline runs.
+    void take_or_miss(Track& t, Candidate& c, int s = 0) {
         std::array<double, kMaxBodies> none;
         none.fill(std::numeric_limits<double>::quiet_NaN());
         if (c.valid) {
-            take_candidate(t, c, 0, none, false);
+            take_candidate(t, c, s, none, false);
             return;
         }
         t.roi = c.roi;
@@ -1274,15 +1289,25 @@ private:
         const bool det_due = (can_take && (since_det >= (slow && calm ? kDetectorSlowS : kDetectorIntervalS) || loss_flag_)) ||
                              (any_lost && n_tracks >= 2 && (!slow || since_det >= kLostSearchSlowS));
         if (any_lost) last_loss_s_ = now;
-        if (det_due) {
-            float dms = 0.0f;
-            n_dets = be.detect(f, dets.data(), kMaxDetections, dms);
-            if (n_dets < 0) n_dets = 0;
+        float dms = 0.0f;
+        int got = BodyInferenceBackend::kDetectionPending;
+        bool searched = false;
+        if (be.detects_in_background()) {
+            got = be.poll_detection(f, dets.data(), kMaxDetections, dms);
+            searched = det_due && be.start_detection(f);
+        } else if (det_due) {
+            got = be.detect(f, dets.data(), kMaxDetections, dms);
+            out.inference_ms += dms;   // this frame waited for it
+            searched = true;
+        }
+        if (searched) {
             last_det_s_ = now;
             loss_flag_ = false;
+        }
+        if (got != BodyInferenceBackend::kDetectionPending) {
+            n_dets = (std::max)(got, 0);
             out.detector_ran = true;
             out.detector_ms = dms;
-            out.inference_ms += dms;
             ++stats_.det_runs;
             stats_.det_ms += dms;
         }
@@ -1378,7 +1403,13 @@ private:
         }
 
         // 3b. Nobody tracked at the start of the frame: the pre-tracker full-frame search into slot 0
-        if (n_tracks == 0) acquire_full_frame(be, f, out);
+        //     (10 times a second once the room has been empty for a while: the full AI on every frame finds nobody sooner)
+        if (n_tracks > 0) last_seen_s_ = now;
+        if (last_seen_s_ < -1e8) last_seen_s_ = now;
+        if (n_tracks == 0 && (now - last_seen_s_ < kEmptyRoomAfterS || now - last_search_s_ >= kEmptyRoomSearchS || now < last_search_s_)) {
+            last_search_s_ = now;
+            acquire_full_frame(be, f, out);
+        }
 
         // 4. New bodies: detections nobody owns -> pending (2 detector hits in a row) -> gate -> slot
         if (out.detector_ran) {
@@ -1430,18 +1461,23 @@ private:
 
     /*
      * Nobody is tracked: the single-body service's step on slot 0 (full-frame landmark crop, the slot-0 pipeline
-     * fed every frame, no detector confirmation) behind Python's empty-room gate. A tracked result takes slot 0 with
-     * a new body id. A backend failure is "nobody this frame" (the multi path always publishes).
+     * fed every frame, no detector confirmation) behind Python's empty-room gate. A tracked result takes the slot
+     * whose memory recognises them, else slot 0, with a new body id. A backend failure is "nobody this frame" (the multi path always publishes).
      */
     void acquire_full_frame(BodyInferenceBackend& be, const FrameView& f, TrackerOutput& out) {
-        Track& t = tracks_[0];
+        Track& search = tracks_[0];   // its crop state drives the search
         Candidate& c = cand_[0];
-        infer_candidate(be, f, t.roi, nullptr, c, out);
+        infer_candidate(be, f, search.roi, nullptr, c, out);
+        if (c.valid) last_seen_s_ = f.timestamp_s;   // somebody may be there: every frame from here on
         gate_first_body(c, f);
         const LPSCamBodySlot raw = c.slot;
-        take_or_miss(t, c);
+        // A dancer who was in another slot goes back there (player 2 must not come back as player 1)
+        const int s = c.valid ? (std::max)(0, choose_slot(raw, f)) : 0;
+        Track& t = tracks_[static_cast<size_t>(s)];
+        if (s != 0) search.roi.reset();
+        take_or_miss(t, c, s);
         set_coast_crowded(t, false);
-        run_pipeline(t, 0, f);
+        run_pipeline(t, s, f);
         if (!t.slot.tracked) {
             std::memset(&t.slot, 0, sizeof(t.slot));
             t.silhouette.reset();
@@ -1452,11 +1488,11 @@ private:
         t.pipeline->set_body_id(t.body_id);
         t.slot.body_id = t.body_id;
         t.acquired_s = f.timestamp_s;
-        memory_[0] = ReentryMemory{};
-        dup_.forget_slot(0);
-        sched_.on_acquire(0);
-        enroll(0, raw, f);
-        note_live(t, 0, f);
+        memory_[static_cast<size_t>(s)] = ReentryMemory{};
+        dup_.forget_slot(s);
+        sched_.on_acquire(s);
+        enroll(s, raw, f);
+        note_live(t, s, f);
     }
 
     /// Body-sized box of a detection: square on the hip centre with the full-body radius |kp1 - kp0|.
@@ -1639,6 +1675,9 @@ private:
     uint32_t id_counter_ = 0u;
     double   last_det_s_ = -1e9;
     double   last_frame_s_ = -1e9;
+    double   last_seen_s_ = -1e9;    // last frame with somebody, or something that looked like it
+    double   last_search_s_ = -1e9;  // last full-frame search in an empty room
+    skalitz::WristLumaCacheCpp wrist_luma_;   // reduced images of this frame, shared by the bodies
     bool     loss_flag_ = false;
     bool     has_v_off_ = false;
     double   v_off_ = 0.0;

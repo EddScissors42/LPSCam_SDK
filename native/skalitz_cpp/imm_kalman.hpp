@@ -442,7 +442,8 @@ public:
         for (int j = 0; j < kJoints; ++j) {
             res[j].pos = out[j];
             const bool is_arm_hidden = (hidden[j] > 0.0 && j >= lm::LEFT_ELBOW && j <= lm::RIGHT_THUMB);
-            res[j].conf = is_arm_hidden ? (std::max)(in[j].conf, 0.32f) : in[j].conf;
+            // Python floors this at 0.32; the SDK calls 0.30 and more Tracked, and a hidden arm is a guess: Inferred
+            res[j].conf = is_arm_hidden ? (std::max)(in[j].conf, 0.28f) : in[j].conf;
         }
         return res;
     }

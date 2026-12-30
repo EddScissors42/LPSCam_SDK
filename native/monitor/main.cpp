@@ -90,12 +90,14 @@ static std::wstring get_sibling_service_exe() {
 // Returns false when the service cannot be asked (not listening, busy, hung, wrong reply).
 static bool query_service_clients(const IpcNames& names, uint32_t& out_clients) {
     out_clients = 0;
+    // This runs as SYSTEM: whoever answers may learn who we are, never act as us
+    constexpr DWORD kFlags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
     HANDLE h = CreateFileW(names.pipe_name.c_str(), LPSCAM_PIPE_CLIENT_ACCESS, 0, nullptr, OPEN_EXISTING,
-                           FILE_FLAG_OVERLAPPED, nullptr);
+                           kFlags, nullptr);
     if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PIPE_BUSY &&
         WaitNamedPipeW(names.pipe_name.c_str(), 500)) {
         h = CreateFileW(names.pipe_name.c_str(), LPSCAM_PIPE_CLIENT_ACCESS, 0, nullptr, OPEN_EXISTING,
-                        FILE_FLAG_OVERLAPPED, nullptr);
+                        kFlags, nullptr);
     }
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD mode = PIPE_READMODE_MESSAGE;
@@ -296,6 +298,9 @@ static void run_monitor_loop() {
     // camera is currently present, so readers left attached to the shared memory get a writer
     // back (LPSCamService resumes capture for them, see its restart recovery).
     bool want_service = false;
+    std::string last_fw_failure;      // logged once, not on every retry
+    Tick fw_retry_at = 0;
+    uint32_t fw_failures = 0;
 
     while (!g_stop.load()) {
         DWORD timeout_ms = 3000u;
@@ -318,9 +323,22 @@ static void run_monitor_loop() {
 
         // 1. If PS4 Camera is connected in bootloader (0580), upload verified firmware immediately
         auto boot_devs = find_ps4_winusb_paths(true, false);
-        if (!boot_devs.empty()) {
-            const bool up_ok = upload_firmware_to_bootloader_once(5500u);
-            service_log("[LPSCamMonitor] Bootloader camera found; firmware upload %s.", up_ok ? "done" : "FAILED");
+        if (wr == WAIT_OBJECT_0 + 1u || boot_devs.empty()) fw_retry_at = 0;   // something was plugged in: try at once
+        if (boot_devs.empty()) {
+            fw_failures = 0;
+            last_fw_failure.clear();
+        } else if (now >= fw_retry_at) {
+            const char* why = "";
+            if (upload_firmware_to_bootloader_once(5500u, &why)) {
+                service_log("[LPSCamMonitor] Bootloader camera found; firmware upload done.");
+                fw_failures = 0;
+                last_fw_failure.clear();
+            } else {
+                if (last_fw_failure != why) service_log("[LPSCamMonitor] Camera firmware not loaded: %s. Retrying.", why);
+                last_fw_failure = why;
+                fw_failures = (std::min)(fw_failures + 1u, 4u);
+                fw_retry_at = GetTickCount64() + (std::min)(static_cast<Tick>(30000u), static_cast<Tick>(3000u) << (fw_failures - 1u));
+            }
         }
 
         // 2. Streaming mode (058B/058A) present: keep LPSCamService warm
@@ -430,6 +448,47 @@ static void WINAPI service_main(DWORD, LPWSTR*) {
     report_scm_status(SERVICE_STOPPED);
 }
 
+/// Stops the service and waits until its process is gone (its files can be replaced then).
+static bool stop_service_and_wait(SC_HANDLE h_svc, DWORD timeout_ms = 20000u) {
+    SERVICE_STATUS_PROCESS sp{};
+    DWORD need = 0;
+    HANDLE h_proc = nullptr;
+    if (QueryServiceStatusEx(h_svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&sp), sizeof(sp), &need) && sp.dwProcessId) {
+        h_proc = OpenProcess(SYNCHRONIZE, FALSE, sp.dwProcessId);
+    }
+    SERVICE_STATUS st{};
+    ControlService(h_svc, SERVICE_CONTROL_STOP, &st);
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    bool stopped = false;
+    do {
+        stopped = QueryServiceStatus(h_svc, &st) && st.dwCurrentState == SERVICE_STOPPED;
+        if (!stopped) Sleep(100);
+    } while (!stopped && GetTickCount64() < deadline);
+    if (h_proc) {
+        WaitForSingleObject(h_proc, 3000u);
+        CloseHandle(h_proc);
+    }
+    return stopped;
+}
+
+/// Setup, before it replaces the files: 0 = stopped, 3 = not installed, 1 = it did not stop.
+static int stop_windows_service() {
+    SC_HANDLE h_scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!h_scm) return 1;
+    SC_HANDLE h_svc = OpenServiceW(h_scm, kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    int rc = 1;
+    if (!h_svc) {
+        rc = GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST ? 3 : 1;
+    } else {
+        rc = stop_service_and_wait(h_svc) ? 0 : 1;
+        CloseServiceHandle(h_svc);
+    }
+    CloseServiceHandle(h_scm);
+    std::printf(rc == 0 ? "[OK] Service LPSCamMonitor stopped.\n" : rc == 3 ? "Service LPSCamMonitor is not installed.\n"
+                                                                          : "Service LPSCamMonitor could not be stopped.\n");
+    return rc;
+}
+
 static int install_windows_service() {
     SC_HANDLE h_scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE);
     if (!h_scm) {
@@ -438,13 +497,22 @@ static int install_windows_service() {
     }
 
     std::wstring exe = L"\"" + get_self_exe_path() + L"\"";
-    SC_HANDLE h_svc = OpenServiceW(h_scm, kServiceName, SERVICE_ALL_ACCESS);
-    if (h_svc) {
-        ChangeServiceConfigW(
-            h_svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-            exe.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, kServiceDisplay
-        );
-    } else {
+    SC_HANDLE h_svc = nullptr;
+    // A service deleted while another program holds a handle to it (Services window, Task Manager) goes away only when
+    // that program lets go: wait for it instead of reporting an install that is about to disappear.
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (attempt > 0) Sleep(500);
+        h_svc = OpenServiceW(h_scm, kServiceName, SERVICE_ALL_ACCESS);
+        if (h_svc) {
+            if (ChangeServiceConfigW(h_svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+                                     exe.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr, kServiceDisplay)) break;
+            const DWORD err = GetLastError();
+            CloseServiceHandle(h_svc);
+            h_svc = nullptr;
+            SetLastError(err);
+            if (err == ERROR_SERVICE_MARKED_FOR_DELETE) continue;
+            break;
+        }
         h_svc = CreateServiceW(
             h_scm,
             kServiceName,
@@ -456,10 +524,11 @@ static int install_windows_service() {
             exe.c_str(),
             nullptr, nullptr, nullptr, nullptr, nullptr
         );
+        if (h_svc || GetLastError() != ERROR_SERVICE_MARKED_FOR_DELETE) break;
     }
 
     if (!h_svc) {
-        std::fprintf(stderr, "[LPSCamMonitor] CreateService failed (err=%lu).\n", GetLastError());
+        std::fprintf(stderr, "[LPSCamMonitor] The service could not be registered (err=%lu).\n", GetLastError());
         CloseServiceHandle(h_scm);
         return 2;
     }
@@ -469,8 +538,9 @@ static int install_windows_service() {
     ChangeServiceConfig2W(h_svc, SERVICE_CONFIG_DESCRIPTION, &desc);
 
     // Recovery: restart the monitor 5 s after every failure, without limit (the SCM repeats the
-    // last action for each failure after the third, so the one-day reset changes nothing). Its job object kills LPSCamService when the monitor dies, so without this a single
-    // monitor crash would leave every game with NO_SERVICE until a reboot.
+    // last action for each failure after the third, so the one-day reset changes nothing). Its job
+    // object kills LPSCamService when the monitor dies, so without this a single monitor crash
+    // would leave every game with NO_SERVICE until a reboot.
     SC_ACTION actions[3] = {
         { SC_ACTION_RESTART, 5000u },
         { SC_ACTION_RESTART, 5000u },
@@ -488,9 +558,14 @@ static int install_windows_service() {
     fa_flag.fFailureActionsOnNonCrashFailures = TRUE;
     ChangeServiceConfig2W(h_svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &fa_flag);
 
-    StartServiceW(h_svc, 0, nullptr);
+    const bool started = StartServiceW(h_svc, 0, nullptr) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING;
+    const DWORD start_err = started ? 0u : GetLastError();
     CloseServiceHandle(h_svc);
     CloseServiceHandle(h_scm);
+    if (!started) {
+        std::fprintf(stderr, "[LPSCamMonitor] The service is installed but did not start (err=%lu).\n", start_err);
+        return 3;
+    }
     std::printf("[OK] Service LPSCamMonitor installed and started.\n");
     return 0;
 }
@@ -505,12 +580,7 @@ static int uninstall_windows_service() {
         return 0; // Already removed
     }
 
-    SERVICE_STATUS st{};
-    ControlService(h_svc, SERVICE_CONTROL_STOP, &st);
-    for (int i = 0; i < 20; ++i) {
-        if (QueryServiceStatus(h_svc, &st) && st.dwCurrentState == SERVICE_STOPPED) break;
-        Sleep(150);
-    }
+    stop_service_and_wait(h_svc);
     DeleteService(h_svc);
     CloseServiceHandle(h_svc);
     CloseServiceHandle(h_scm);
@@ -540,6 +610,8 @@ int wmain(int argc, wchar_t** argv) {
             return install_windows_service();
         } else if (arg == L"--uninstall-service") {
             return uninstall_windows_service();
+        } else if (arg == L"--stop-service") {
+            return stop_windows_service();
         } else if (arg == L"--self-test") {
             const int bad = lpscam::monitor_policy::run_self_test(
                 [](const char* what) { std::printf("[FAIL] %s\n", what); });

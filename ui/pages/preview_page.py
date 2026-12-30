@@ -260,6 +260,8 @@ class PreviewPage(QWidget):
 
     def set_hardware_state(self, state: str) -> None:
         self._hw_state = str(state or "DISCONNECTED")
+        if self._hw_state in ("DISCONNECTED", "DRIVER_MISSING"):
+            self._error_text = ""  # why an earlier start failed says nothing about this
         self._sync_controls_state()
 
     def set_starting_state(self, message: str = "Starting your PlayStation 4 Camera...") -> None:

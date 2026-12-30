@@ -39,6 +39,7 @@ class SkeletonCalibrationCpp {
 public:
     static constexpr int kJoints = 25;
     static constexpr int kPitchSamples = 40;
+    static constexpr int kPitchWrongFrames = 90;
 
     // Exact constants from skalitz/kinematics/calibration.py (SkeletonCalibrator) and config_manager.py defaults
     static constexpr double kTargetHeightM      = 1.75;
@@ -99,6 +100,8 @@ public:
         raw_torso_z_ = 0.0;
         pitch_rad_ = 0.0;
         pitch_n_ = 0;
+        pitch_from_torso_ = false;
+        pitch_wrong_n_ = 0;
         pitch_samples_.fill(0.0);
         pitch_seeded_ = false;
         pitch_drift_streak_ = 0;
@@ -414,7 +417,7 @@ private:
         }
 
         // Tier 1: full body
-        if (legs_visible && head.conf >= 0.25 && ank_l.conf >= 0.25 && ank_r.conf >= 0.25) {
+        if (legs_visible && head.conf >= 0.25 && ank_l.conf >= 0.25 && ank_r.conf >= 0.25 && legs_extended(j)) {
             const double raw = dist(head, avg(ank_l, ank_r));
             if (raw >= 1.05 && raw <= 2.8) {
                 accept(clamp_scale(raw, false), Tier::FullBody, hip);
@@ -453,7 +456,7 @@ private:
         const Joint& ank_l = j[kAnkleLeft];
         const Joint& ank_r = j[kAnkleRight];
         if ((std::min)({ head.conf, hip.conf, sh_l.conf, sh_r.conf, ank_l.conf, ank_r.conf }) < 0.50) return;
-        if (std::fabs(sh_l.y - sh_r.y) > 0.12 || (head.y - hip.y) < 0.45) return;
+        if (std::fabs(sh_l.y - sh_r.y) > 0.12 || (head.y - hip.y) < 0.45 || !legs_extended(j)) return;
         const double raw = dist(head, avg(ank_l, ank_r));
         if (raw >= 1.25 && raw <= 2.35) {
             scale_ = 0.90 * scale_ + 0.10 * std::clamp(target_height_m_ / raw, kScaleMin, kScaleMax);
@@ -508,7 +511,10 @@ private:
         // Level shoulders and a frontal stance only
         if (std::fabs(sh_l.y - sh_r.y) > 0.10 || std::fabs(sh_r.x - sh_l.x) < 0.18) return;
 
-        const bool full = ank_l.conf >= 0.55 && ank_r.conf >= 0.55 && std::fabs(ank_l.y - ank_r.y) <= 0.12;
+        const bool ankles = ank_l.conf >= 0.55 && ank_r.conf >= 0.55;
+        // Seated, squatting or knees up: shoulders over ankles says nothing about the camera
+        if (ankles && !legs_extended(j)) return;
+        const bool full = ankles && std::fabs(ank_l.y - ank_r.y) <= 0.12;
         double dy = 0.0, dz = 0.0;
         if (!(full && stereo_tilt(stereo, dy, dz))) {
             // The network depth is weighed by depth_gain here even while the depth switch is off
@@ -526,6 +532,14 @@ private:
         const double raw = std::atan2(dz, dy);
         if (std::fabs(raw) > kRejectPitchRad) return;
         const double pitch = std::clamp(raw, -kMaxPitchRad, kMaxPitchRad);
+
+        // The torso alone leans with the dancer (chair, sofa, bending to the PC): only until the legs are seen once
+        if (full && pitch_from_torso_) {
+            pitch_from_torso_ = false;
+            pitch_n_ = 0;
+        } else if (!full && pitch_n_ == 0) {
+            pitch_from_torso_ = true;
+        }
 
         // A seeded tilt is dropped when the camera was moved (> 4 deg for 10 clean frames in a row)
         if (pitch_seeded_) {
@@ -554,7 +568,37 @@ private:
             return;
         }
         const double target = std::fabs(pitch) < kPitchDeadbandRad ? 0.0 : pitch;
-        if (std::fabs(target - pitch_rad_) <= 0.18) pitch_rad_ = 0.99 * pitch_rad_ + 0.01 * target;
+        if (!whole_body_leans_alike(j)) {
+            pitch_wrong_n_ = 0;                       // a bow or a lunge, not the camera
+        } else if (std::fabs(target - pitch_rad_) <= 0.18) {
+            pitch_rad_ = 0.99 * pitch_rad_ + 0.01 * target;
+            pitch_wrong_n_ = 0;
+        } else if (pitch_wrong_n_ > 0 && std::fabs(pitch - pitch_wrong_mean_) <= 3.0 * kPi / 180.0) {
+            pitch_wrong_mean_ += (pitch - pitch_wrong_mean_) / ++pitch_wrong_n_;
+            if (pitch_wrong_n_ >= kPitchWrongFrames) {   // far off and steady for about 3 s: learned wrong, or the camera moved
+                pitch_samples_[0] = pitch_rad_ = pitch_wrong_mean_;
+                pitch_n_ = 1;
+                pitch_wrong_n_ = 0;
+            }
+        } else {
+            pitch_wrong_mean_ = pitch;
+            pitch_wrong_n_ = 1;
+        }
+    }
+
+    /* Hips-to-ankles at least 1.4 x shoulders-to-hips (about 1.7 standing): not seated, not in a squat. */
+    static bool legs_extended(const Joints25& j) {
+        const double torso = j[kSpineShoulder].y - j[kSpineBase].y;
+        return torso > 0.0 && j[kSpineBase].y - (j[kAnkleLeft].y + j[kAnkleRight].y) * 0.5 >= 1.4 * torso;
+    }
+
+    /* A tilted camera leans the torso and the legs by the same angle; a bow leans only one of them. */
+    static bool whole_body_leans_alike(const Joints25& j) {
+        const Joint& hip = j[kSpineBase];
+        const double torso = std::atan2((j[kSpineShoulder].z - hip.z) * kDepthGain, j[kSpineShoulder].y - hip.y);
+        const double legs = std::atan2((hip.z - (j[kAnkleLeft].z + j[kAnkleRight].z) * 0.5) * kDepthGain,
+                                       hip.y - (j[kAnkleLeft].y + j[kAnkleRight].y) * 0.5);
+        return std::fabs(torso - legs) <= 0.17;
     }
 
     /* Shoulders-minus-ankles tilt measured by stereo; needs both ankles and at least one shoulder point. */
@@ -631,6 +675,9 @@ private:
     double pitch_rad_ = 0.0;
     std::array<double, kPitchSamples> pitch_samples_{};
     int    pitch_n_ = 0;
+    bool   pitch_from_torso_ = false;   // samples of a body whose legs were not seen
+    int    pitch_wrong_n_ = 0;          // frames in a row that agree with each other and not with pitch_rad_
+    double pitch_wrong_mean_ = 0.0;
     bool   pitch_seeded_ = false;
     int    pitch_drift_streak_ = 0;
 

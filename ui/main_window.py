@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -76,6 +76,9 @@ _PAGE_INDEX = {
 _BODY_PAGES = frozenset({"body", "room"})  # pages that run body tracking
 _CAMERA_PAGES = _BODY_PAGES | {"preview"}  # pages that keep the shared camera stream running
 
+_NO_DATA_AFTER_S = 2.0
+_RESTART_AFTER_S = 6.0
+
 
 class LPSCamSDKWindow(QMainWindow):
     """Primary window for LPSCam Preview (one page per component)."""
@@ -84,6 +87,7 @@ class LPSCamSDKWindow(QMainWindow):
     # (generation, ok, error, backend): the backend object is handed to the UI thread, which owns self._backend
     preview_start_done_signal = Signal(int, bool, str, object)
     body_start_done_signal = Signal(int, bool, str, object)
+    led_done_signal = Signal(bool, bool)  # asked for, accepted
 
     def __init__(
         self,
@@ -132,6 +136,10 @@ class LPSCamSDKWindow(QMainWindow):
         self._last_body_mask = None
         self._last_kinect_frame: Optional[dict] = None
         self._body_canvas_dirty = False
+        self._last_data_t = time.monotonic()  # last picture or body frame that arrived
+        self._no_data_shown = False
+        self._last_probe_state = ""
+        self._starting_backend: Optional[object] = None
         self._next_luma_t = 0.0
         self._depth_worker: Optional[StereoDepthWorker] = None
         self._fps_frames = 0
@@ -432,6 +440,7 @@ class LPSCamSDKWindow(QMainWindow):
         self.status_ready_signal.connect(self._on_status_ready)
         self.preview_start_done_signal.connect(self._on_preview_start_done)
         self.body_start_done_signal.connect(self._on_body_start_done)
+        self.led_done_signal.connect(self._on_led_done)
         self.diagnostics_page.camera_released.connect(self._maybe_auto_start_stream)
 
     # =========================================================================
@@ -462,15 +471,58 @@ class LPSCamSDKWindow(QMainWindow):
         self.root_stack.slide_to_index(0)
         if self._is_closing:
             return
+        self._resume_polling()
+
+    def _reset_fps(self) -> None:
+        now = time.monotonic()
+        self._fps_frames = self._body_fps_frames = 0
+        self._fps_t0 = self._body_fps_t0 = now
+        self._last_data_t = now
+        self._no_data_shown = False
+
+    def _note_data(self, arrived: bool) -> None:
+        """
+        A stream that goes quiet must not keep saying "Live": after 2 s the page says so, and after 6 s the session is
+        opened again (what docs/C_API.md tells every app to do).
+        """
+        now = time.monotonic()
+        if arrived:
+            self._last_data_t = now
+            self._no_data_shown = False
+        elif now - self._last_data_t > _RESTART_AFTER_S:
+            self.stop_preview()
+            self.start_preview()
+        elif now - self._last_data_t > _NO_DATA_AFTER_S and not self._no_data_shown:
+            self._no_data_shown = True
+            text = ("No Picture From the Camera", "Trying again. If this stays, use another USB 3.0 port or open Diagnostics.")
+            if self._active_page == "preview":
+                self.preview_page.pill_stream.set_tone("warn", "No picture")
+                self.preview_page.canvas.clear_frame(*text)
+            else:
+                self._last_body_frame = self._last_body_mask = self._last_kinect_frame = None
+                self._body_view.set_starting_state(text[1])
+
+    def _resume_polling(self) -> None:
         if self._backend is not None and not self.timer_preview.isActive():
-            now = time.monotonic()
-            self._fps_frames = 0
-            self._fps_t0 = now
-            self._body_fps_frames = 0
-            self._body_fps_t0 = now
+            self._reset_fps()
             self._body_canvas_dirty = True
             self.timer_preview.start(16)
         self._sync_depth_view()
+
+    def changeEvent(self, event) -> None:
+        """Minimized: nothing to draw, and no body tracking for a window nobody sees (the camera stays open)."""
+        super().changeEvent(event)
+        if event.type() != QEvent.Type.WindowStateChange or self._is_closing:
+            return
+        if self.isMinimized():
+            self.timer_preview.stop()
+            self._stop_depth_view()
+            if self._body_tracking_active:
+                self._disable_body_tracking()
+                self._body_view.set_starting_state()
+        elif not self._settings_open:
+            self._resume_polling()
+            self._maybe_enable_body_tracking()
 
     # =========================================================================
     # NAVIGATION
@@ -514,6 +566,7 @@ class LPSCamSDKWindow(QMainWindow):
                     self._backend.set_eye(self.preview_page.current_eye())  # type: ignore[attr-defined]
                 except Exception:
                     pass
+                self._reset_fps()
                 self._sync_depth_view()
             else:
                 self._maybe_auto_start_stream()
@@ -565,6 +618,11 @@ class LPSCamSDKWindow(QMainWindow):
         self._hw_status = dict(hw_status or {})
         self._drv_info = dict(drv_info or {})
         state = str(self._hw_status.get("state") or "DISCONNECTED")
+        # Plugging in: the camera goes away and comes back once its firmware is loaded. While a start is waiting for it,
+        # only a second probe in a row makes it a problem.
+        seen_before, self._last_probe_state = self._last_probe_state == state, state
+        if self._is_starting_preview and state in ("DISCONNECTED", "DRIVER_MISSING") and not seen_before:
+            return
 
         self.settings_page.update_status(self._hw_status, self._drv_info)
         for page in (self.preview_page, self.body_page, self.room_page):
@@ -603,6 +661,9 @@ class LPSCamSDKWindow(QMainWindow):
         self._body_failed_once = False
         if self._backend is None:
             self.start_preview()
+        elif not getattr(self._backend, "via_service", True):  # opened without the service: only a new session finds it
+            self.stop_preview()
+            self.start_preview()
         else:
             self._maybe_enable_body_tracking()
 
@@ -619,7 +680,13 @@ class LPSCamSDKWindow(QMainWindow):
         if self._active_page in _BODY_PAGES:
             self._body_view.set_starting_state("Connecting to PlayStation 4 Camera...")
 
+        previous = self._preview_worker
+
         def _worker():
+            if previous is not None and previous.is_alive():
+                previous.join(20.0)  # two quick changes of quality: one start at a time, the last one wins
+            if gen != self._preview_generation:
+                return
             backend = self._backend_factory(
                 target_w=w,
                 target_h=h,
@@ -628,12 +695,14 @@ class LPSCamSDKWindow(QMainWindow):
                 auto_reconnect=True,
                 anti_motion_blur=True,
             )
+            self._starting_backend = backend
             ok = False
             err = ""
             try:
                 ok = bool(backend.start())  # type: ignore[attr-defined]
                 if not ok:
-                    err = (
+                    why = str(getattr(backend, "last_error", "") or "")
+                    err = (f"{why[0].upper()}{why[1:]}. " if why else "") + (
                         "Make sure your PlayStation 4 Camera is plugged into a USB 3.0 port and not in use by "
                         "another application."
                     )
@@ -699,16 +768,15 @@ class LPSCamSDKWindow(QMainWindow):
         except Exception:
             pass
 
-        self._fps_frames = 0
-        self._fps_t0 = time.monotonic()
+        self._reset_fps()
         self._fps_display = 0.0
         usb_dev = getattr(self._backend, "usb_dev", None)
         self.preview_page.chk_led.blockSignals(True)
         self.preview_page.chk_led.setChecked(bool(getattr(usb_dev, "led_on", True)))
         self.preview_page.chk_led.blockSignals(False)
         self.preview_page.set_streaming_state(True, status_text="Live")
-        if not self._settings_open:
-            self.timer_preview.start(16)  # otherwise _close_settings_page starts it
+        if not self._settings_open and not self.isMinimized():
+            self.timer_preview.start(16)  # otherwise _close_settings_page / changeEvent starts it
 
         if self._active_page in _BODY_PAGES:
             self._maybe_enable_body_tracking()
@@ -717,6 +785,7 @@ class LPSCamSDKWindow(QMainWindow):
     def _maybe_enable_body_tracking(self) -> None:
         if (
             self._is_closing
+            or self.isMinimized()
             or self._active_page not in _BODY_PAGES
             or self._backend is None
             or self._body_tracking_active
@@ -798,7 +867,7 @@ class LPSCamSDKWindow(QMainWindow):
             # refcount), and a newer enable may be in flight, so leave _is_starting_body alone.
             return
         self._is_starting_body = False
-        if self._is_closing or self._active_page not in _BODY_PAGES:
+        if self._is_closing or self._active_page not in _BODY_PAGES or self.isMinimized():
             if ok and not self._is_closing and backend is not None and backend is self._backend:
                 self._request_body_tracking_off(backend)
             return
@@ -808,10 +877,9 @@ class LPSCamSDKWindow(QMainWindow):
             self._body_view.set_active_state(False, error_text=err)
             return
         self._body_tracking_active = True
+        self._reset_fps()
         self._last_body_frame = None
         self._last_body_mask = None
-        self._body_fps_frames = 0
-        self._body_fps_t0 = time.monotonic()
         self._body_fps_display = 0.0
         self._body_canvas_dirty = True
         self._body_view.set_active_state(True)
@@ -883,6 +951,9 @@ class LPSCamSDKWindow(QMainWindow):
         self.timer_preview.stop()
         self._stop_depth_view()
         self._is_starting_preview = False
+        starting, self._starting_backend = self._starting_backend, None
+        if starting is not None and starting is not self._backend and hasattr(starting, "cancel_start"):
+            starting.cancel_start()  # it may be waiting for the service
         # backend.stop() (LPSCam_Close) already releases the service-side body refcount, so no extra
         # ENABLE_BODY(0) pipe call is queued here.
         self._disable_body_tracking(closing=closing, notify_backend=False)
@@ -917,6 +988,7 @@ class LPSCamSDKWindow(QMainWindow):
             backend is not None
             and not self._is_closing
             and not self._settings_open
+            and not self.isMinimized()
             and self._active_page == "preview"
             and self.preview_page.is_depth_view()
             and hasattr(backend, "read_stereo_frames")
@@ -930,6 +1002,7 @@ class LPSCamSDKWindow(QMainWindow):
         worker, self._depth_worker = self._depth_worker, None
         if worker is not None:
             worker.stop()
+            self._reset_fps()
 
     def _show_depth(self, result: dict) -> None:
         page = self.preview_page
@@ -949,11 +1022,24 @@ class LPSCamSDKWindow(QMainWindow):
         usb_dev = getattr(backend, "usb_dev", None) if backend is not None else None
         if usb_dev is None:
             return
-        threading.Thread(
-            target=lambda: usb_dev.set_led(bool(enabled)),
-            name="LPSCamLedToggle",
-            daemon=True,
-        ).start()
+        def _job() -> None:
+            ok = bool(usb_dev.set_led(bool(enabled)))
+            if not self._is_closing:
+                try:
+                    self.led_done_signal.emit(bool(enabled), ok)
+                except RuntimeError:
+                    pass  # the window is gone
+
+        threading.Thread(target=_job, name="LPSCamLedToggle", daemon=True).start()
+
+    @Slot(bool, bool)
+    def _on_led_done(self, enabled: bool, ok: bool) -> None:
+        """The camera refused: the switch goes back to what the light really does."""
+        chk = self.preview_page.chk_led
+        if not ok and chk.isChecked() == enabled:
+            chk.blockSignals(True)
+            chk.setChecked(not enabled)
+            chk.blockSignals(False)
 
     def _poll_preview_frame(self) -> None:
         backend = self._backend
@@ -970,6 +1056,11 @@ class LPSCamSDKWindow(QMainWindow):
                 return
             updated = False
             bf = backend.read_body_frame(only_new=True)  # type: ignore[attr-defined]
+            if bf is not None and self._no_data_shown:
+                self.body_page.set_active_state(True)
+            self._note_data(bf is not None)
+            if not self._body_tracking_active:  # the session was just opened again
+                return
             if bf is not None:
                 self._last_body_frame = bf
                 self.body_page.update_body_metrics(bf)
@@ -999,6 +1090,7 @@ class LPSCamSDKWindow(QMainWindow):
             return
 
         frame = backend.read_frame(only_new=True)  # type: ignore[attr-defined]
+        self._note_data(frame is not None)
         if frame is None:
             return
 
@@ -1047,6 +1139,11 @@ class LPSCamSDKWindow(QMainWindow):
         if not self._body_tracking_active or not hasattr(backend, "read_body_frame"):
             return
         bf = backend.read_body_frame(only_new=True)  # type: ignore[attr-defined]
+        if bf is not None and self._no_data_shown:
+            self.room_page.set_active_state(True)
+        self._note_data(bf is not None)
+        if not self._body_tracking_active:  # the session was just opened again
+            return
         if bf is not None:
             self._last_body_frame = bf
             self.room_page.update_bodies(bf)
