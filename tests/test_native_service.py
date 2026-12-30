@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import tempfile
 import sys
 import time
 import unittest
@@ -401,6 +402,53 @@ class TestNativeServiceAndDll(unittest.TestCase):
                 svc_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 svc_proc.kill()
+
+    def test_onnx_thread_spin_modes(self):
+        """LPSCAM_ORT_SPIN: every mode opens both models and infers; the default is run (landmarks) / off (detector)."""
+        ort = ROOT_DIR / "build" / "onnx_runtime"
+        models = [ort / "models" / n for n in ("pose_landmark_full.onnx", "pose_detection.onnx")]
+        if not (ort / "onnxruntime.dll").is_file() or not all(m.is_file() for m in models):
+            self.skipTest("Staged ONNX Runtime / BlazePose models not present in build/onnx_runtime/")
+
+        from lpscam_sdk import LPSCamServiceBackend, query_service_status
+
+        for value, landmarks, detector in (("", "run", "off"), ("on", "on", "on"), ("run", "run", "run"),
+                                           ("off", "off", "off"), ("fast", "run", "off")):
+            with self.subTest(LPSCAM_ORT_SPIN=value):
+                ns = f"spin_{secrets.token_hex(4)}"
+                env = dict(os.environ, LPSCAM_IPC_NAMESPACE=ns, LPSCAM_DLL_PATH=str(self.native_dir / "PSCamera10.dll"),
+                           LPSCAM_ORT_DLL=str(ort / "onnxruntime.dll"), LPSCAM_POSE_MODEL=str(models[0]),
+                           LPSCAM_DETECTOR_MODEL=str(models[1]), LPSCAM_ORT_PROVIDER="cpu", LPSCAM_ORT_SPIN=value)
+                with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as err:
+                    svc = subprocess.Popen(
+                        [str(self.native_dir / "LPSCamService.exe"), "--console", "--test-synthetic", "--test-real-onnx"],
+                        env=env, stdout=subprocess.DEVNULL, stderr=err,
+                    )
+                    try:
+                        with mock.patch.dict(os.environ, {"LPSCAM_IPC_NAMESPACE": ns, "LPSCAM_DLL_PATH": env["LPSCAM_DLL_PATH"]}):
+                            deadline = time.monotonic() + 5.0
+                            while time.monotonic() < deadline and query_service_status() is None:
+                                time.sleep(0.05)
+                            cam = LPSCamServiceBackend(target_w=640, target_h=400, target_fps=60)
+                            self.assertTrue(cam.start())
+                            try:
+                                self.assertTrue(cam.enable_body_tracking(True))
+                                bf, deadline = None, time.monotonic() + 8.0
+                                while bf is None and time.monotonic() < deadline:
+                                    bf = cam.read_body_frame(only_new=True)
+                                    time.sleep(0.01)
+                                self.assertIsNotNone(bf)
+                                self.assertGreater(bf["inference_ms"], 0.0)
+                            finally:
+                                cam.stop()
+                    finally:
+                        svc.terminate()
+                        svc.wait(timeout=5)
+                    err.seek(0)
+                    log = err.read()
+                self.assertIn(f"[LPSCamBody] CPU thread spin: {landmarks}", log)
+                self.assertIn(f"[LPSCamDetector] CPU thread spin: {detector}", log)
+                self.assertEqual("ignoring LPSCAM_ORT_SPIN" in log, value == "fast")
 
     def test_real_onnx_cpu_ep_and_concurrent_close_safety(self):
         """Verifies Session-0-safe CPU EP inference latency and concurrent LPSCam_Close safety."""

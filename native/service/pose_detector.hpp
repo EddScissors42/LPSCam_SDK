@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "../common/ipc_win32.hpp"
+#include "ort_threading.hpp"
 #include "pose_detector_math.hpp"
 
 namespace lpscam {
@@ -256,6 +257,7 @@ private:
             ort_->EnableCpuMemArena(opts);
             ort_->SetIntraOpNumThreads(opts, threads);
             ort_->SetInterOpNumThreads(opts, 1);
+            apply_ort_spin(ort_, opts, ort_spin_from_env(OrtSpin::Off), "[LPSCamDetector]");
         }
 
         OrtSession* sess = nullptr;
