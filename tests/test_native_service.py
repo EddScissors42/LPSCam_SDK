@@ -8,6 +8,7 @@ End-to-end native C++20 runtime tests for LPSCamMonitor.exe, LPSCamService.exe, 
 from __future__ import annotations
 
 import importlib.util
+import ctypes
 import os
 from pathlib import Path
 import secrets
@@ -402,6 +403,30 @@ class TestNativeServiceAndDll(unittest.TestCase):
                 svc_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 svc_proc.kill()
+
+    def test_service_programs_carry_the_camera_icon(self):
+        """Both executables embed every size of assets/pscam_service_icon.ico (RT_GROUP_ICON 1)."""
+        ico = (ROOT_DIR / "assets" / "pscam_service_icon.ico").read_bytes()
+        count = int.from_bytes(ico[4:6], "little")
+        entries = [ico[6 + i * 16 : 22 + i * 16] for i in range(count)]
+        images = [ico[int.from_bytes(e[12:16], "little") :][: int.from_bytes(e[8:12], "little")] for e in entries]
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.LoadLibraryExW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_uint32]
+        k32.LoadLibraryExW.restype = ctypes.c_void_p
+        k32.FindResourceW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        k32.FindResourceW.restype = ctypes.c_void_p
+        k32.FreeLibrary.argtypes = [ctypes.c_void_p]
+        for name in ("LPSCamService.exe", "LPSCamMonitor.exe"):
+            with self.subTest(exe=name):
+                path = self.native_dir / name
+                module = k32.LoadLibraryExW(str(path), None, 0x2)  # LOAD_LIBRARY_AS_DATAFILE
+                self.assertTrue(module)
+                try:
+                    self.assertTrue(k32.FindResourceW(module, 1, 14), "RT_GROUP_ICON 1")
+                finally:
+                    k32.FreeLibrary(module)
+                data = path.read_bytes()
+                self.assertTrue(all(img in data for img in images), "an icon size is missing")
 
     def test_onnx_thread_spin_modes(self):
         """LPSCAM_ORT_SPIN: every mode opens both models and infers; the default is run (landmarks) / off (detector)."""

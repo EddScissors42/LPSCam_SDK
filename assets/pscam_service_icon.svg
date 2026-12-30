@@ -1,0 +1,227 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="chassisGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#24272D"/>
+      <stop offset="100%" stop-color="#121418"/>
+    </linearGradient>
+    <linearGradient id="grilleGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#30343A"/>
+      <stop offset="100%" stop-color="#22252A"/>
+    </linearGradient>
+    <linearGradient id="standGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2A2E34"/>
+      <stop offset="100%" stop-color="#14161A"/>
+    </linearGradient>
+    <clipPath id="bodyClip">
+      <rect x="5.1" y="74.2" width="245.8" height="69.1" rx="3.1"/>
+    </clipPath>
+    <clipPath id="standClip">
+      <rect x="20.5" y="160.0" width="215.0" height="20.5" rx="3.1"/>
+    </clipPath>
+  </defs>
+
+  <!-- CUH-ZEY1 sharp rectangular monolith housing -->
+  <rect x="5.1" y="74.2" width="245.8" height="69.1" rx="3.1" fill="url(#chassisGrad)"/>
+  <rect x="5.1" y="74.2" width="245.8" height="4.1" fill="#BEC6D2" fill-opacity="0.33" clip-path="url(#bodyClip)"/>
+  <rect x="5.1" y="74.2" width="3.1" height="69.1" fill="#A5ACB8" fill-opacity="0.27" clip-path="url(#bodyClip)"/>
+
+  <!-- Recessed matte-charcoal center microphone grille block -->
+  <rect x="76.8" y="77.3" width="102.4" height="63.0" fill="url(#grilleGrad)"/>
+  <g fill="#121418" fill-opacity="0.60">
+    <circle cx="85.8" cy="83.5" r="1.2"/>
+    <circle cx="91.4" cy="83.5" r="1.2"/>
+    <circle cx="97.0" cy="83.5" r="1.2"/>
+    <circle cx="102.7" cy="83.5" r="1.2"/>
+    <circle cx="108.3" cy="83.5" r="1.2"/>
+    <circle cx="113.9" cy="83.5" r="1.2"/>
+    <circle cx="119.6" cy="83.5" r="1.2"/>
+    <circle cx="125.2" cy="83.5" r="1.2"/>
+    <circle cx="130.8" cy="83.5" r="1.2"/>
+    <circle cx="136.4" cy="83.5" r="1.2"/>
+    <circle cx="142.1" cy="83.5" r="1.2"/>
+    <circle cx="147.7" cy="83.5" r="1.2"/>
+    <circle cx="153.3" cy="83.5" r="1.2"/>
+    <circle cx="159.0" cy="83.5" r="1.2"/>
+    <circle cx="164.6" cy="83.5" r="1.2"/>
+    <circle cx="170.2" cy="83.5" r="1.2"/>
+    <circle cx="85.8" cy="89.1" r="1.2"/>
+    <circle cx="91.4" cy="89.1" r="1.2"/>
+    <circle cx="97.0" cy="89.1" r="1.2"/>
+    <circle cx="102.7" cy="89.1" r="1.2"/>
+    <circle cx="108.3" cy="89.1" r="1.2"/>
+    <circle cx="113.9" cy="89.1" r="1.2"/>
+    <circle cx="119.6" cy="89.1" r="1.2"/>
+    <circle cx="125.2" cy="89.1" r="1.2"/>
+    <circle cx="130.8" cy="89.1" r="1.2"/>
+    <circle cx="136.4" cy="89.1" r="1.2"/>
+    <circle cx="142.1" cy="89.1" r="1.2"/>
+    <circle cx="147.7" cy="89.1" r="1.2"/>
+    <circle cx="153.3" cy="89.1" r="1.2"/>
+    <circle cx="159.0" cy="89.1" r="1.2"/>
+    <circle cx="164.6" cy="89.1" r="1.2"/>
+    <circle cx="170.2" cy="89.1" r="1.2"/>
+    <circle cx="85.8" cy="94.7" r="1.2"/>
+    <circle cx="91.4" cy="94.7" r="1.2"/>
+    <circle cx="97.0" cy="94.7" r="1.2"/>
+    <circle cx="102.7" cy="94.7" r="1.2"/>
+    <circle cx="108.3" cy="94.7" r="1.2"/>
+    <circle cx="113.9" cy="94.7" r="1.2"/>
+    <circle cx="119.6" cy="94.7" r="1.2"/>
+    <circle cx="125.2" cy="94.7" r="1.2"/>
+    <circle cx="130.8" cy="94.7" r="1.2"/>
+    <circle cx="136.4" cy="94.7" r="1.2"/>
+    <circle cx="142.1" cy="94.7" r="1.2"/>
+    <circle cx="147.7" cy="94.7" r="1.2"/>
+    <circle cx="153.3" cy="94.7" r="1.2"/>
+    <circle cx="159.0" cy="94.7" r="1.2"/>
+    <circle cx="164.6" cy="94.7" r="1.2"/>
+    <circle cx="170.2" cy="94.7" r="1.2"/>
+    <circle cx="85.8" cy="100.4" r="1.2"/>
+    <circle cx="91.4" cy="100.4" r="1.2"/>
+    <circle cx="97.0" cy="100.4" r="1.2"/>
+    <circle cx="102.7" cy="100.4" r="1.2"/>
+    <circle cx="108.3" cy="100.4" r="1.2"/>
+    <circle cx="113.9" cy="100.4" r="1.2"/>
+    <circle cx="119.6" cy="100.4" r="1.2"/>
+    <circle cx="125.2" cy="100.4" r="1.2"/>
+    <circle cx="130.8" cy="100.4" r="1.2"/>
+    <circle cx="136.4" cy="100.4" r="1.2"/>
+    <circle cx="142.1" cy="100.4" r="1.2"/>
+    <circle cx="147.7" cy="100.4" r="1.2"/>
+    <circle cx="153.3" cy="100.4" r="1.2"/>
+    <circle cx="159.0" cy="100.4" r="1.2"/>
+    <circle cx="164.6" cy="100.4" r="1.2"/>
+    <circle cx="170.2" cy="100.4" r="1.2"/>
+    <circle cx="85.8" cy="106.0" r="1.2"/>
+    <circle cx="91.4" cy="106.0" r="1.2"/>
+    <circle cx="97.0" cy="106.0" r="1.2"/>
+    <circle cx="102.7" cy="106.0" r="1.2"/>
+    <circle cx="108.3" cy="106.0" r="1.2"/>
+    <circle cx="113.9" cy="106.0" r="1.2"/>
+    <circle cx="119.6" cy="106.0" r="1.2"/>
+    <circle cx="125.2" cy="106.0" r="1.2"/>
+    <circle cx="130.8" cy="106.0" r="1.2"/>
+    <circle cx="136.4" cy="106.0" r="1.2"/>
+    <circle cx="142.1" cy="106.0" r="1.2"/>
+    <circle cx="147.7" cy="106.0" r="1.2"/>
+    <circle cx="153.3" cy="106.0" r="1.2"/>
+    <circle cx="159.0" cy="106.0" r="1.2"/>
+    <circle cx="164.6" cy="106.0" r="1.2"/>
+    <circle cx="170.2" cy="106.0" r="1.2"/>
+    <circle cx="85.8" cy="111.6" r="1.2"/>
+    <circle cx="91.4" cy="111.6" r="1.2"/>
+    <circle cx="97.0" cy="111.6" r="1.2"/>
+    <circle cx="102.7" cy="111.6" r="1.2"/>
+    <circle cx="108.3" cy="111.6" r="1.2"/>
+    <circle cx="113.9" cy="111.6" r="1.2"/>
+    <circle cx="119.6" cy="111.6" r="1.2"/>
+    <circle cx="125.2" cy="111.6" r="1.2"/>
+    <circle cx="130.8" cy="111.6" r="1.2"/>
+    <circle cx="136.4" cy="111.6" r="1.2"/>
+    <circle cx="142.1" cy="111.6" r="1.2"/>
+    <circle cx="147.7" cy="111.6" r="1.2"/>
+    <circle cx="153.3" cy="111.6" r="1.2"/>
+    <circle cx="159.0" cy="111.6" r="1.2"/>
+    <circle cx="164.6" cy="111.6" r="1.2"/>
+    <circle cx="170.2" cy="111.6" r="1.2"/>
+    <circle cx="85.8" cy="117.2" r="1.2"/>
+    <circle cx="91.4" cy="117.2" r="1.2"/>
+    <circle cx="97.0" cy="117.2" r="1.2"/>
+    <circle cx="102.7" cy="117.2" r="1.2"/>
+    <circle cx="108.3" cy="117.2" r="1.2"/>
+    <circle cx="113.9" cy="117.2" r="1.2"/>
+    <circle cx="119.6" cy="117.2" r="1.2"/>
+    <circle cx="125.2" cy="117.2" r="1.2"/>
+    <circle cx="130.8" cy="117.2" r="1.2"/>
+    <circle cx="136.4" cy="117.2" r="1.2"/>
+    <circle cx="142.1" cy="117.2" r="1.2"/>
+    <circle cx="147.7" cy="117.2" r="1.2"/>
+    <circle cx="153.3" cy="117.2" r="1.2"/>
+    <circle cx="159.0" cy="117.2" r="1.2"/>
+    <circle cx="164.6" cy="117.2" r="1.2"/>
+    <circle cx="170.2" cy="117.2" r="1.2"/>
+    <circle cx="85.8" cy="122.9" r="1.2"/>
+    <circle cx="91.4" cy="122.9" r="1.2"/>
+    <circle cx="97.0" cy="122.9" r="1.2"/>
+    <circle cx="102.7" cy="122.9" r="1.2"/>
+    <circle cx="108.3" cy="122.9" r="1.2"/>
+    <circle cx="113.9" cy="122.9" r="1.2"/>
+    <circle cx="119.6" cy="122.9" r="1.2"/>
+    <circle cx="125.2" cy="122.9" r="1.2"/>
+    <circle cx="130.8" cy="122.9" r="1.2"/>
+    <circle cx="136.4" cy="122.9" r="1.2"/>
+    <circle cx="142.1" cy="122.9" r="1.2"/>
+    <circle cx="147.7" cy="122.9" r="1.2"/>
+    <circle cx="153.3" cy="122.9" r="1.2"/>
+    <circle cx="159.0" cy="122.9" r="1.2"/>
+    <circle cx="164.6" cy="122.9" r="1.2"/>
+    <circle cx="170.2" cy="122.9" r="1.2"/>
+    <circle cx="85.8" cy="128.5" r="1.2"/>
+    <circle cx="91.4" cy="128.5" r="1.2"/>
+    <circle cx="97.0" cy="128.5" r="1.2"/>
+    <circle cx="102.7" cy="128.5" r="1.2"/>
+    <circle cx="108.3" cy="128.5" r="1.2"/>
+    <circle cx="113.9" cy="128.5" r="1.2"/>
+    <circle cx="119.6" cy="128.5" r="1.2"/>
+    <circle cx="125.2" cy="128.5" r="1.2"/>
+    <circle cx="130.8" cy="128.5" r="1.2"/>
+    <circle cx="136.4" cy="128.5" r="1.2"/>
+    <circle cx="142.1" cy="128.5" r="1.2"/>
+    <circle cx="147.7" cy="128.5" r="1.2"/>
+    <circle cx="153.3" cy="128.5" r="1.2"/>
+    <circle cx="159.0" cy="128.5" r="1.2"/>
+    <circle cx="164.6" cy="128.5" r="1.2"/>
+    <circle cx="170.2" cy="128.5" r="1.2"/>
+    <circle cx="85.8" cy="134.1" r="1.2"/>
+    <circle cx="91.4" cy="134.1" r="1.2"/>
+    <circle cx="97.0" cy="134.1" r="1.2"/>
+    <circle cx="102.7" cy="134.1" r="1.2"/>
+    <circle cx="108.3" cy="134.1" r="1.2"/>
+    <circle cx="113.9" cy="134.1" r="1.2"/>
+    <circle cx="119.6" cy="134.1" r="1.2"/>
+    <circle cx="125.2" cy="134.1" r="1.2"/>
+    <circle cx="130.8" cy="134.1" r="1.2"/>
+    <circle cx="136.4" cy="134.1" r="1.2"/>
+    <circle cx="142.1" cy="134.1" r="1.2"/>
+    <circle cx="147.7" cy="134.1" r="1.2"/>
+    <circle cx="153.3" cy="134.1" r="1.2"/>
+    <circle cx="159.0" cy="134.1" r="1.2"/>
+    <circle cx="164.6" cy="134.1" r="1.2"/>
+    <circle cx="170.2" cy="134.1" r="1.2"/>
+  </g>
+
+  <!-- Subtle glossy top sheen on left & right lens blocks -->
+  <rect x="7.7" y="78.3" width="66.8" height="30.5" fill="#FFFFFF" fill-opacity="0.05"/>
+  <rect x="181.5" y="78.3" width="66.8" height="30.5" fill="#FFFFFF" fill-opacity="0.05"/>
+
+  <!-- Vertical seam dividers -->
+  <line x1="76.8" y1="78.3" x2="76.8" y2="139.3" stroke="#0C0D10" stroke-width="2.3"/>
+  <line x1="79.1" y1="78.3" x2="79.1" y2="139.3" stroke="#6C737E" stroke-opacity="0.51" stroke-width="1.2"/>
+  <line x1="179.2" y1="78.3" x2="179.2" y2="139.3" stroke="#0C0D10" stroke-width="2.3"/>
+  <line x1="181.5" y1="78.3" x2="181.5" y2="139.3" stroke="#6C737E" stroke-opacity="0.51" stroke-width="1.2"/>
+
+  <!-- Left stereo lens -->
+  <circle cx="41.0" cy="108.8" r="22.5" fill="#0A0B0E"/>
+  <circle cx="41.0" cy="108.8" r="18.9" fill="#E2E8F0"/>
+  <circle cx="41.0" cy="108.8" r="14.3" fill="#0E264C"/>
+  <circle cx="41.0" cy="108.8" r="7.7" fill="#070A10"/>
+  <circle cx="35.8" cy="103.7" r="3.6" fill="#9BD7FF" fill-opacity="0.94"/>
+  <circle cx="45.6" cy="113.4" r="1.8" fill="#4896FF" fill-opacity="0.63"/>
+
+  <!-- Right stereo lens -->
+  <circle cx="215.0" cy="108.8" r="22.5" fill="#0A0B0E"/>
+  <circle cx="215.0" cy="108.8" r="18.9" fill="#E2E8F0"/>
+  <circle cx="215.0" cy="108.8" r="14.3" fill="#0E264C"/>
+  <circle cx="215.0" cy="108.8" r="7.7" fill="#070A10"/>
+  <circle cx="209.9" cy="103.7" r="3.6" fill="#9BD7FF" fill-opacity="0.94"/>
+  <circle cx="219.6" cy="113.4" r="1.8" fill="#4896FF" fill-opacity="0.63"/>
+
+  <!-- Crisp metallic outer hairline border -->
+  <rect x="5.1" y="74.2" width="245.8" height="69.1" rx="3.1" fill="none" stroke="#8A929E" stroke-opacity="0.71" stroke-width="2.6"/>
+
+  <!-- Sharp flat horizontal stand bar with bright silver top bevel -->
+  <rect x="20.5" y="160.0" width="215.0" height="20.5" rx="3.1" fill="url(#standGrad)"/>
+  <rect x="20.5" y="160.0" width="215.0" height="5.1" fill="#E0E6F0" fill-opacity="0.86" clip-path="url(#standClip)"/>
+  <rect x="20.5" y="160.0" width="3.1" height="20.5" fill="#AFB6C2" fill-opacity="0.43" clip-path="url(#standClip)"/>
+  <rect x="20.5" y="160.0" width="215.0" height="20.5" rx="3.1" fill="none" stroke="#8A929E" stroke-opacity="0.67" stroke-width="2.6"/>
+</svg>

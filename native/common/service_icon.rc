@@ -1,0 +1,6 @@
+/*
+ * Icon of LPSCamService.exe and LPSCamMonitor.exe (Task Manager, Explorer). The path is relative to the
+ * repository root, where native/build_native.py runs the compiler.
+ * SPDX-License-Identifier: MIT
+ */
+1 ICON "assets/pscam_service_icon.ico"

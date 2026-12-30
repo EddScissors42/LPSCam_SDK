@@ -27,6 +27,8 @@ import tempfile
 NATIVE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = NATIVE_DIR.parent
 
+SERVICE_ICON_RC = NATIVE_DIR / "common" / "service_icon.rc"  # assets/pscam_service_icon.ico
+
 DLL_NAME = "PSCamera10.dll"
 LIB_NAME = "PSCamera10.lib"
 
@@ -149,6 +151,7 @@ def build_all(out_dir: Path) -> dict[str, Path]:
         "c++",
         *common_flags,
         str(NATIVE_DIR / "service" / "main.cpp"),
+        str(SERVICE_ICON_RC),
         "-o", str(svc_exe),
         "-ladvapi32",
     ])
@@ -159,6 +162,7 @@ def build_all(out_dir: Path) -> dict[str, Path]:
         "c++",
         *common_flags,
         str(NATIVE_DIR / "monitor" / "main.cpp"),
+        str(SERVICE_ICON_RC),
         "-o", str(mon_exe),
         "-ladvapi32",
     ])
