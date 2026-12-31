@@ -1628,8 +1628,11 @@ private:
 
     /*
      * Old slot when the re-entry signature matches (cost < neutral, `known`), else the lowest free slot under the
-     * limit. Somebody new does not take the place of a dancer who left a moment ago while another one is free, or
-     * player 1 would come back as player 2.
+     * limit. While somebody is still dancing, an unknown body does not take the place of a dancer who left a moment
+     * ago if another one is free, or player 1 would come back as player 2.
+     * With nobody left in view, whoever appears is that dancer coming back, however different they look (closer,
+     * turned, other light): they get the most similar of the places left a moment ago. A lone dancer moved to slot 1
+     * would stay there, and the game, which ties player 1 to slot 0, would score nothing more.
      */
     int choose_slot(const LPSCamBodySlot& slot, const FrameView& f, bool* known = nullptr) const {
         double cx, cy, shw;
@@ -1640,19 +1643,23 @@ private:
         }
         int best = -1;
         double best_cost = kReentryNeutralCost;
-        int lowest = -1, open = -1;
+        int lowest = -1, open = -1, just_left = -1;
+        double just_left_cost = std::numeric_limits<double>::infinity();
         for (int s = 0; s < kMaxBodies; ++s) {
             if (tracks_[static_cast<size_t>(s)].occupied) continue;
             if (lowest < 0) lowest = s;
             if (open < 0 && !reserved(s, f.timestamp_s)) open = s;
             const ReentryMemory& m = memory_[static_cast<size_t>(s)];
-            if (!m.valid || !m.sig.valid || !sig.valid) continue;
-            const double cost = reentry_cost(cx, cy, shw, m.cx, m.cy, m.sh_w, m.sig.similarity(sig));
-            if (cost < best_cost) { best_cost = cost; best = s; }
+            if (!m.valid) continue;
+            const bool comparable = m.sig.valid && sig.valid;
+            const double cost = reentry_cost(cx, cy, shw, m.cx, m.cy, m.sh_w, comparable ? m.sig.similarity(sig) : 0.0);
+            if (reserved(s, f.timestamp_s) && cost < just_left_cost) { just_left_cost = cost; just_left = s; }
+            if (comparable && cost < best_cost) { best_cost = cost; best = s; }
         }
         if (known) *known = best >= 0;
         if (best >= 0) return best;
-        return phase_limit_ > 1 && open >= 0 ? open : lowest;
+        if (occupied_count() == 0) return just_left >= 0 ? just_left : lowest;
+        return phase_limit_ > 1 && open >= 0 && open < phase_limit_ ? open : lowest;
     }
 
     void lose_track(int s) {

@@ -977,6 +977,27 @@ static skalitz::PipelineFeaturesCpp load_skalitz_features() {
 
 static double monotonic_s() { return static_cast<double>(monotonic_us()) * 1e-6; }
 
+// Logs which player places have somebody in them when that changes (at most one line per second). Games tie player 1 to
+// the first place, so this line answers "the game stopped scoring me".
+class PlacesLog {
+public:
+    void frame(uint32_t mask) {
+        const uint64_t now = monotonic_us();
+        if (mask == logged_ || (last_us_ != 0u && now - last_us_ < 1000000u)) return;
+        logged_ = mask;
+        last_us_ = now;
+        std::string who;
+        for (uint32_t i = 0; i < LPSCAM_MAX_BODIES; ++i) {
+            if (mask & (1u << i)) who += (who.empty() ? "" : ", ") + std::to_string(i + 1u);
+        }
+        service_log("[LPSCamBody] players in view: %s", who.empty() ? "nobody" : who.c_str());
+    }
+
+private:
+    uint32_t logged_ = 0u;
+    uint64_t last_us_ = 0u;
+};
+
 // Sheds secondary work while a frame costs more than the PC can give (quality_governor.hpp). LPSCAM_QUALITY_GOVERNOR=0
 // keeps everything on.
 class QualityControl {
@@ -1139,6 +1160,7 @@ static void run_body_tracking_loop() {
     uint64_t ts_us = 0;
     BodyTimingLog timing;
     QualityControl quality;
+    PlacesLog places;
 
     while (!g_body_stop.load() && !g_shutdown.load()) {
         const uint64_t work_t0 = monotonic_us();
@@ -1163,6 +1185,7 @@ static void run_body_tracking_loop() {
         }
         const double work_ms = static_cast<double>(monotonic_us() - work_t0) * 1e-3;
         quality.frame(*tracker, work_ms);
+        places.frame(out.tracked_mask);
         timing.tick(*tracker, work_ms);
     }
 

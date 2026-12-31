@@ -1315,6 +1315,61 @@ static int quality_levels() {
 }
 
 /*
+ * Which place a dancer gets when they come back (the game ties player 1 to slot 0). Per scene: the slots tracked before
+ * they leave and one second after they are back. "other" = the camera sees another shirt colour than before.
+ *   same / other / moved   one dancer, away for `gap` s; back with the same look, another look, another look and place
+ *   duo_*                  two dancers; both leave, then only player 2 comes back (same look, another look)
+ *   left_2nd               player 1 leaves for good, then player 2 leaves too and is back with another look
+ *   guest                  player 2 stays, player 1 leaves and somebody else comes in
+ */
+static int return_places() {
+    namespace mbt = lpscam::mbt;
+    (void)read_numbers();
+    struct Scene { const char* name; bool two; double gap; bool other; bool moved; int kind; };
+    const Scene scenes[] = {
+        { "same", false, 1.0, false, false, 0 },      { "other", false, 1.0, true, false, 0 },
+        { "other_long", false, 5.0, true, false, 0 }, { "moved", false, 1.0, true, true, 0 },
+        { "duo_same", true, 1.0, false, false, 0 },   { "duo_other", true, 1.0, true, false, 0 },
+        { "left_2nd", true, 1.0, true, false, 1 },    { "guest", true, 1.0, true, false, 2 },
+    };
+    const uint32_t W = 320, H = 200;
+    std::printf("{");
+    for (size_t sc = 0; sc < std::size(scenes); ++sc) {
+        const Scene& c = scenes[sc];
+        ScriptedBackend be;
+        be.people[0] = { true, 0.30f, 0.95f, 60, 200 };
+        be.people[1] = { c.two, 0.70f, 0.90f, 200, 60 };
+        auto tracker = std::make_unique<mbt::MultiBodyTracker>(2);
+        std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u), mask(LPSCAM_MASK_BYTES, 0u);
+        const int leave = 90, back = leave + static_cast<int>(c.gap * 30.0);
+        uint32_t before = 0u, after = 0u, later = 0u;
+        for (int k = 0; k < back + 60; ++k) {
+            auto& P = be.people;
+            const size_t who = c.two && c.kind != 2 ? 1u : 0u;   // the one who comes back
+            const bool away = k >= leave && k < back;
+            P[who].visible = !away;
+            if (c.kind == 0 && c.two) P[0].visible = k < leave;
+            if (c.kind == 1) P[0].visible = k < 30;   // away for 2 s when player 2 leaves
+            if (k == back && c.other) { P[who].u = 128; P[who].v = 30; }
+            if (k == back && c.moved) P[who].cx = 0.62f;
+            be.render(frame, W, H);
+            mbt::FrameView fv;
+            fv.left = frame.data(); fv.right = frame.data(); fv.width = W; fv.height = H;
+            fv.timestamp_s = 30.0 + k / 30.0;
+            fv.synthetic = true;
+            mbt::TrackerOutput out;
+            tracker->process(be, fv, out, mask.data());
+            if (k == 25) before = out.tracked_mask;
+            if (k == back + 30) after = out.tracked_mask;
+            if (k == back + 59) later = out.tracked_mask;
+        }
+        std::printf("%s\"%s\":[%u,%u,%u]", sc ? "," : "", c.name, before, after, later);
+    }
+    std::printf("}\n");
+    return 0;
+}
+
+/*
  * The tracker keeps the raw visibility for its own consumers (mask ownership, duplicate release, re-entry) and
  * publishes the held one: one person, left wrist raw 0.2 on frames 40-45 (a 200 ms dip at 30 FPS).
  * Prints per dip frame the published and the tracker-internal (t.slot / last_live) left-wrist visibility.
@@ -1949,6 +2004,7 @@ int main(int argc, char** argv) {
     if (mode == "--feed-body-pacer") return feed_body_pacer();
     if (mode == "--feed-quality-governor") return feed_quality_governor();
     if (mode == "--test-quality-levels") return feed::quality_levels();
+    if (mode == "--test-return-places") return feed::return_places();
     if (mode == "--test-background-detector") return feed::background_detector();
     if (mode == "--test-turned-crop") return run_turned_crop();
     if (mode == "--test-pipeline-live") return pipeline_checks::run();

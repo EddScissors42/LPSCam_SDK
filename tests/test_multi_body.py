@@ -661,6 +661,19 @@ class TestMultiBodyParity(unittest.TestCase):
         self.assertLess(lost[1]["detector_runs"], lost[0]["detector_runs"] / 2)
         self.assertGreater(lost[1]["detector_runs"], 0, "a lost body is still searched for")
 
+    def test_returning_dancer_gets_their_place_back(self):
+        """
+        parity_cli --test-return-places: [slots before leaving, 1 s after the return, 2 s after] per scene. The game ties
+        player 1 to slot 0: a lone dancer who came back looking different used to land in slot 1 and scored nothing.
+        """
+        res = _run_feed(self.cli, "--test-return-places", [0])
+        for scene in ("same", "other", "other_long", "moved"):
+            self.assertEqual(res[scene], [1, 1, 1], scene)
+        for scene in ("duo_same", "duo_other", "left_2nd"):   # player 2 comes back as player 2, never 1 or 3
+            self.assertEqual(res[scene], [3, 2, 2], scene)
+        # Player 1 left while player 2 dances on: the place waits kReserveS before somebody unknown gets it
+        self.assertEqual(res["guest"][:2], [3, 2])
+
     def test_tracker_consumers_see_raw_confidence(self):
         """
         The published confidence hold must not leak into the tracker: during a 200 ms wrist dip (raw 0.2) the
