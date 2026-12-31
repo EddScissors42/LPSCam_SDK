@@ -860,20 +860,20 @@ private:
 };
 
 // ----------------------------------------------------------------------------------------------------------------
-// Limb energy shaping profile ("open range"): every SkalitzPipelineCpp the service runs gets it.
-// Slow limb swing (<= 0.6 m/s chain speed) is scaled x0.5 around its 0.8 s mean direction, easing smoothly to
-// x1.0 (untouched) at >= 2.0 m/s (fast_keep 0). Hypothesis to be confirmed in game: the camera inflates slow hand
-// motion ~2x and the only Just Sweat data came out compressed (light read high, strong read low); cutting only the
-// slow swing lowers the stillness / light energy floor without taking force from strong moves.
+// Limb energy shaping: OFF by default since 2026-12-31, still available through LPSCAM_ENERGY_*.
+// With LPSCAM_ENERGY_SCALE=0.5 a slow limb swing (<= 0.6 m/s chain speed) is scaled x0.5 around its 0.8 s mean
+// direction, easing to x1.0 at >= 2.0 m/s (fast_keep 0). That was the default until a match showed what it costs:
+// a slow arm swing reached the game at 60-73 % of its size and up to 0.2 s late, an arm raised in 0.4-2 s and held was still
+// 17-48 degrees off half a second later, and the slow moves scored worst. Too much energy never costs points there.
 // ----------------------------------------------------------------------------------------------------------------
 struct EnergyShapingProfile {
     double scale = 1.0;        // slow-swing scale (1.0 = shaping off)
-    double fast_keep = 0.4;    // 0 = fast limbs untouched; 0.4 = Python FAST_KEEP
+    double fast_keep = 0.4;    // only with scale < 1: 0 = fast limbs untouched; 0.4 = Python FAST_KEEP
     double z_scale = 1.0;      // extra scale of the swing's Z part
     double deadzone_deg = 0.0; // angular step deadzone
     bool   from_env = false;
 };
-constexpr EnergyShapingProfile kEnergyOpenRange{ 0.5, 0.0, 1.0, 0.0, false };
+constexpr EnergyShapingProfile kEnergyDefault{ 1.0, 0.0, 1.0, 0.0, false };
 
 // Reads one LPSCAM_ENERGY_* override: true + `out` when set, finite and in [lo, hi]; logs and ignores otherwise.
 static bool read_energy_env(const wchar_t* name, double lo, double hi, double& out) {
@@ -895,9 +895,9 @@ static bool read_energy_env(const wchar_t* name, double lo, double hi, double& o
     return true;
 }
 
-// The active profile: kEnergyOpenRange plus valid env overrides, read once per body-tracking start and logged.
+// The active profile: kEnergyDefault plus valid env overrides, read once per body-tracking start and logged.
 static EnergyShapingProfile load_energy_shaping_profile() {
-    EnergyShapingProfile p = kEnergyOpenRange;
+    EnergyShapingProfile p = kEnergyDefault;
     double v = 0.0;
     if (read_energy_env(L"LPSCAM_ENERGY_SCALE", 0.3, 1.0, v))       { p.scale = v;        p.from_env = true; }
     if (read_energy_env(L"LPSCAM_ENERGY_FAST_KEEP", 0.0, 1.0, v))   { p.fast_keep = v;    p.from_env = true; }

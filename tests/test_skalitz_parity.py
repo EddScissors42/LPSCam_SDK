@@ -581,7 +581,7 @@ class TestSkalitzCppParity(unittest.TestCase):
                 for k in range(3):
                     self.assertAlmostEqual(cpp[t][lm_id][k], want[k], places=9, msg=f"t={t} kinect {k_id} -> lm {lm_id}")
 
-    # ---------------------------------------------------------------------------- service energy profile (open range)
+    # ---------------------------------------------------------------------------- optional energy shaping (open range)
 
     def test_adaptive_scale_two_arg_matches_python_and_fast_keep_variant(self):
         speeds = [0.0, 0.3, 0.6, 0.9, 1.3, 1.7, 2.0, 2.5, 3.0]
@@ -633,7 +633,7 @@ class TestSkalitzCppParity(unittest.TestCase):
 
     def _open_range_swing_ratio(self, mean_speed: float) -> float:
         seq, dt = self._right_arm_oscillation(mean_speed)
-        nums = [len(seq), 0.5, 1.0, 0.0, 0.0]       # service profile kEnergyOpenRange
+        nums = [len(seq), 0.5, 1.0, 0.0, 0.0]       # LPSCAM_ENERGY_SCALE=0.5, the default until 2026-12-31
         for pose in seq:
             nums += [dt] + _pose_numbers(pose)
         out = _run_cli_feed(self.cli, "--feed-limb-scaler-fk", nums)["frames"]

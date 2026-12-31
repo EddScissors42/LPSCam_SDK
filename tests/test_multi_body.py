@@ -327,18 +327,18 @@ class TestSyntheticMultiBodyService(unittest.TestCase):
         self.assertIn("automatic quality: off", svc.stderr)
 
     def test_energy_shaping_default_profile_logged(self):
-        """Every service pipeline gets the open-range profile (x0.5 slow -> x1.0 fast) unless env overrides it."""
+        """Limbs reach the game as measured: shaping made slow moves small and late, so it is off unless env asks."""
         with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=2"]) as svc:
             self._steady(svc.frames(3.0, until=lambda bf: bf["tracked_mask"] == 0b11), 0b11, n_min=1)
         lines = [ln for ln in svc.stderr.splitlines() if "energy shaping:" in ln]
         self.assertEqual(len(lines), 1, svc.stderr)
-        self.assertIn("[LPSCamBody] energy shaping: scale=0.5 fast_keep=0 z=1 deadzone=0deg (default)", lines[0])
+        self.assertIn("[LPSCamBody] energy shaping: scale=1 fast_keep=0 z=1 deadzone=0deg (default)", lines[0])
 
     def test_energy_shaping_env_override_logged(self):
-        env = {"LPSCAM_ENERGY_SCALE": "1.0", "LPSCAM_ENERGY_Z_SCALE": "7", "LPSCAM_ENERGY_DEADZONE_DEG": "abc"}
+        env = {"LPSCAM_ENERGY_SCALE": "0.5", "LPSCAM_ENERGY_Z_SCALE": "7", "LPSCAM_ENERGY_DEADZONE_DEG": "abc"}
         with _SyntheticService(self.native_dir, ["--test-synthetic"], extra_env=env) as svc:
             self._steady(svc.frames(3.0, until=lambda bf: bf["tracked_mask"] == 0b1), 0b1, n_min=1)
-        self.assertIn("[LPSCamBody] energy shaping: scale=1 fast_keep=0 z=1 deadzone=0deg (env)", svc.stderr)
+        self.assertIn("[LPSCamBody] energy shaping: scale=0.5 fast_keep=0 z=1 deadzone=0deg (env)", svc.stderr)
         self.assertIn("ignoring LPSCAM_ENERGY_Z_SCALE='7'", svc.stderr)
         self.assertIn("ignoring LPSCAM_ENERGY_DEADZONE_DEG='abc'", svc.stderr)
 
