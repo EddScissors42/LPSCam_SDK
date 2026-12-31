@@ -863,6 +863,12 @@ class TestPSCamera10FakeService(unittest.TestCase):
             want[:, 0::2], want[:, 1::2] = s[..., 0:1] + off, s[..., 2:3] + off
             np.testing.assert_array_equal(out, np.clip(want, 0, 255).astype(np.uint8))
 
+    def test_cpu_checks_can_say_yes(self):
+        """__builtin_cpu_supports() is always 0 with this toolchain: the fast colour conversion was never used."""
+        users = [p.name for p in (ROOT_DIR / "native").rglob("*.[ch]pp")
+                 if "= __builtin_cpu_supports(" in p.read_text(encoding="utf-8", errors="replace")]
+        self.assertEqual(users, [])
+
     def test_reads_are_all_or_nothing(self):
         svc = self._service()
         h = self._open(svc)

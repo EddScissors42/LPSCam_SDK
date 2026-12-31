@@ -37,6 +37,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <cpuid.h>
 #include <tmmintrin.h>
 #include <windows.h>
 
@@ -221,8 +222,14 @@ static uint32_t yuy2_row_to_bgr24_ssse3(const uint8_t* s, uint8_t* d, uint32_t w
     return x;
 }
 
+// Not __builtin_cpu_supports(): in this toolchain nothing fills the table it reads, so it always said no.
+static bool cpu_has_ssse3() {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    return __get_cpuid(1, &a, &b, &c, &d) != 0 && (c & bit_SSSE3) != 0;
+}
+
 static void yuy2_to_bgr24_plane(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h, uint32_t dst_stride) {
-    static const bool has_ssse3 = __builtin_cpu_supports("ssse3");
+    static const bool has_ssse3 = cpu_has_ssse3();
     const uint32_t src_row_bytes = w * 2u;
     for (uint32_t y = 0; y < h; ++y) {
         const uint8_t* s = src + static_cast<size_t>(y) * src_row_bytes;

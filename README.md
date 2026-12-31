@@ -45,6 +45,6 @@ Command-line flags of the Viewer (`main.py`): `--version`, `--preview` (default 
 - [`docs/C_API.md`](docs/C_API.md) — `lpscam.h` / `PSCamera10.dll` reference.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — milestones, the Skalitz C++20 engine and multi-body tracking (Marco 3.1).
 
-Stereo eye names follow the PS4 Camera's own labels: the **RIGHT** plane is the **geometric LEFT** camera of the pair, so disparity is `d = u_right - u_left >= 0` and `Z = f · B / d`. The values used for `f` (815 px at 1280×800) and `B` (80.4 mm) are nominal and not yet verified on hardware.
+Stereo eye names follow the PS4 Camera's own labels: the **RIGHT** plane is the **geometric LEFT** camera of the pair, so disparity is `d = u_right - u_left >= 0` and `Z = f · B / d`. The values used for `f` (815 px at 1280×800) and `B` (80.4 mm) were measured on one CUH-ZEY2 on 2026-12-20, with a 200×275 mm target at 1.10, 1.59 and 2.29 m (distance error under 2 %).
 
 MIT License — see [`LICENSE`](LICENSE).

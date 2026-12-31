@@ -175,8 +175,8 @@ typedef struct LPSCamBodySlot {
  *   - tracked_mask bit i == bodies[i].tracked.
  *   - Bodies are published at 30 Hz like a Kinect v2 (timestamp_us at least 29 ms apart), whatever the video
  *     rate. A body blended to that rate carries the time of its 1/30 s step, not of source_video_seq.
- *   - inference_ms is the sum of every ONNX run of that frame (one landmark run per tracked body, the runs
- *     that check new candidates, and the person detector when it ran); it is not a per-body time.
+ *   - inference_ms is the sum of the landmark runs of that frame (one per tracked body, plus the runs that check
+ *     new candidates). The person detector runs in the background and is not in it. It is not a per-body time.
  *   - The silhouette mask uses value i + 1 for slot i (0 = background); where bodies overlap the nearer one
  *     (smaller depth_m) wins.
  *   - LPSCam_ReadBodyFrame and LPSCam_ReadSilhouetteMask keep separate "already read" cursors per handle,

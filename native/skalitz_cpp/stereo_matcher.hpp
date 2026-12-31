@@ -1,11 +1,11 @@
 /*
  * Skalitz C++20 Engine — PS4 Camera Dual-OV9713 Sparse Stereo Triangulator
  *
- * Nominal (unverified) optical geometry for CUH-ZEY1 / CUH-ZEY2 (OV580 + Dual OV9713):
- *   - Baseline B = 0.0804 m (80.4 mm), nominal, not yet measured on hardware
- *   - Focal length f = 815.0 px at 1280x800 (f * B = 65.526 px*m), nominal, not yet measured
- *   These match the Python app (skalitz/vision/stereo_matcher.py). Both still need a static-target
- *   calibration (fit d = f*B/Z + d0 at known distances) and must be updated together.
+ * Optical geometry for CUH-ZEY1 / CUH-ZEY2 (OV580 + Dual OV9713), measured on one CUH-ZEY2 on 2026-12-20
+ * (200x275 mm target at 1.10, 1.59 and 2.29 m, distance error under 2 %, d0 ~ 0):
+ *   - Baseline B = 0.0804 m (80.4 mm)
+ *   - Focal length f = 815.0 px at 1280x800 (f * B = 65.526 px*m)
+ *   These match the Python app (skalitz/vision/stereo_matcher.py) and must be updated together.
  *
  * Eye order: the PS4 Camera names its eyes from the point of view of the person facing it, so its
  * "right" band (the BlazePose eye) is the geometric LEFT camera of the stereo pair. Measured on
