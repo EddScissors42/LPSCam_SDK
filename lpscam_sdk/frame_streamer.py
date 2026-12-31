@@ -731,6 +731,7 @@ class PS4CameraBackend:
         last_fid = -1
         frame_pts = 0
         frame_done = False  # the frame in progress was published
+        whole_t = time.perf_counter()  # last whole frame
         consecutive_timeouts = 0
         consecutive_gen_errors = 0
         urb_submitted = [False] * num_urb
@@ -861,10 +862,16 @@ class PS4CameraBackend:
                             # Published with its last byte, not when the next frame starts (up to 4 ms later)
                             if not frame_done and write_pos >= frame_bytes and last_fid >= 0:
                                 frame_done = True
+                                whole_t = time.perf_counter()
                                 try:
                                     self._publish_raw_frame(accum_np, geom, frame_pts)
                                 except Exception as e:
                                     ps4_log("ERROR", f"[PS4-STREAM] Frame latch error: {e}", key="frame_latch")
+
+                # Transfers that complete without ever making a frame look healthy one by one: open the camera again
+                if time.perf_counter() - whole_t > 3.0:
+                    ps4_log("WARN", "[PS4-STREAM] No whole frame for 3 s: opening the camera again.", key="no_frame")
+                    break
 
                 # Re-submit this URB to keep the ring full
                 api.kernel32.ResetEvent(events[urb_idx])

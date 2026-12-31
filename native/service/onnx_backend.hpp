@@ -188,8 +188,8 @@ public:
     /*
      * Runs BlazePose Full inference for ONE body on a single-eye YUY2 frame (w x h) and fills `out_slot` + the
      * body's private 320x240 mask (value 1). The crop comes from, in order:
-     *   - `seed_roi` (cx, cy, side in source pixels, e.g. from the person detector), when given;
-     *   - the body's smoothed bbox in `roi` when it was tracked last frame;
+     *   - `seed_roi` (cx, cy, side in source pixels and the turn in radians, e.g. from the person detector), when given;
+     *   - the body's crop points in `roi` when it was tracked last frame (roi_from_axis; its smoothed bbox without them);
      *   - the full frame.
      * `roi` is updated in place. Returns false only on an ORT failure (`out_slot` is then untouched);
      * `out_inference_ms` is the ORT Run time. No per-body state apart from `roi`: one backend serves every body (calls
@@ -212,6 +212,7 @@ public:
         float roi_cx = static_cast<float>(src_w) * 0.5f;
         float roi_cy = static_cast<float>(src_h) * 0.5f;
         float roi_side = static_cast<float>((std::max)(src_w, src_h));
+        float roi_rot = 0.0f;
 
         if (seed_roi && std::isfinite(seed_roi[0]) && std::isfinite(seed_roi[1]) && std::isfinite(seed_roi[2]) &&
             seed_roi[2] > 1.0f) {
@@ -219,9 +220,13 @@ public:
             roi_cx = seed_roi[0];
             roi_cy = seed_roi[1];
             roi_side = std::clamp(seed_roi[2], (std::max)(32.0f, static_cast<float>(src_h) * 0.20f), max_dim * 1.5f);
+            roi_rot = std::isfinite(seed_roi[3]) ? seed_roi[3] : 0.0f;
             roi.prev_tracked = false;   // a new / re-anchored crop: no motion energy against the old landmarks
         } else if (roi.prev_tracked) {
-            const RoiSquare r = roi_from_bbox(roi.prev_bbox, static_cast<float>(src_w), static_cast<float>(src_h));
+            const float fw = static_cast<float>(src_w), fh = static_cast<float>(src_h);
+            RoiSquare r;
+            if (!roi.has_axis || !roi_from_axis(roi.axis, fw, fh, r)) r = roi_from_bbox(roi.prev_bbox, fw, fh);
+            roi_rot = r.rot;
             roi_side = r.side;
             roi_cx = r.cx;
             roi_cy = r.cy;
@@ -231,7 +236,10 @@ public:
         const float roi_y0 = roi_cy - roi_side * 0.5f;
 
         // Reused input tensor (sized in initialize): every track runs on the single body thread, one at a time.
-        preprocess_yuy2_crop(yuy2, src_w, src_h, roi_x0, roi_y0, roi_side, input_tensor_buf_);
+        const bool turned = roi_rot != 0.0f;
+        const float rot_c = std::cos(roi_rot), rot_s = std::sin(roi_rot);
+        if (turned) preprocess_turned_crop(yuy2, src_w, src_h, roi_cx, roi_cy, roi_side, rot_c, rot_s, input_tensor_buf_);
+        else preprocess_yuy2_crop(yuy2, src_w, src_h, roi_x0, roi_y0, roi_side, input_tensor_buf_);
 
         int64_t dims[4];
         if (input_nchw_) {
@@ -309,6 +317,18 @@ public:
                 const float inv_src_w = 1.0f / static_cast<float>(src_w);
                 const float inv_src_h = 1.0f / static_cast<float>(src_h);
 
+                // Crop pixels -> source pixels
+                const auto to_source = [&](float px, float py, float& sx, float& sy) {
+                    if (!turned) {
+                        sx = roi_x0 + (px * inv_in_w) * roi_side;
+                        sy = roi_y0 + (py * inv_in_h) * roi_side;
+                        return;
+                    }
+                    const float u = (px * inv_in_w - 0.5f) * roi_side, v = (py * inv_in_h - 0.5f) * roi_side;
+                    sx = roi_cx + rot_c * u - rot_s * v;
+                    sy = roi_cy + rot_s * u + rot_c * v;
+                };
+
                 for (uint32_t i = 0; i < LPSCAM_LANDMARK_COUNT; ++i) {
                     const float lx = lm_ptr[i * 5u + 0u];
                     const float ly = lm_ptr[i * 5u + 1u];
@@ -317,8 +337,10 @@ public:
                     const float pres = sigmoid(lm_ptr[i * 5u + 4u]);
 
                     // Project [0..256] crop px -> source normalized [0..1]
-                    const float nx = (roi_x0 + (lx * inv_in_w) * roi_side) * inv_src_w;
-                    const float ny = (roi_y0 + (ly * inv_in_h) * roi_side) * inv_src_h;
+                    float nx = 0.0f, ny = 0.0f;
+                    to_source(lx, ly, nx, ny);
+                    nx *= inv_src_w;
+                    ny *= inv_src_h;
                     const float nz = (lz * inv_in_w) * (roi_side * inv_src_w);
 
                     out_slot.landmarks[i].x = nx;
@@ -356,8 +378,9 @@ public:
                     float* w_ptr = nullptr;
                     if (check_ok(ort_->GetTensorMutableData(outs[idx_world_], reinterpret_cast<void**>(&w_ptr))) && w_ptr) {
                         for (uint32_t i = 0; i < LPSCAM_LANDMARK_COUNT; ++i) {
-                            out_slot.world_landmarks[i].x = w_ptr[i * 3u + 0u];
-                            out_slot.world_landmarks[i].y = -w_ptr[i * 3u + 1u]; // +Y up
+                            const float wx = w_ptr[i * 3u + 0u], wy = w_ptr[i * 3u + 1u];   // upright in the crop
+                            out_slot.world_landmarks[i].x = turned ? rot_c * wx - rot_s * wy : wx;
+                            out_slot.world_landmarks[i].y = -(turned ? rot_s * wx + rot_c * wy : wy); // +Y up
                             out_slot.world_landmarks[i].z = w_ptr[i * 3u + 2u];
                         }
                     }
@@ -384,10 +407,17 @@ public:
                             mask_sigmoid(m_ptr, 65536u);
                         }
                         skalitz::crop_probability_to_grid(m_ptr, 256, src_w, src_h, roi_x0, roi_y0,
-                                                          roi_side, mask_grid_.data(), out_mask_320x240);
+                                                          roi_side, mask_grid_.data(), out_mask_320x240, roi_rot);
                         mask_grid_valid_ = true;
                     }
                 }
+
+                // Points 33 and 34: where the next crop goes and how it turns
+                float hx = 0.0f, hy = 0.0f, tx = 0.0f, ty = 0.0f;
+                to_source(lm_ptr[33 * 5], lm_ptr[33 * 5 + 1], hx, hy);
+                to_source(lm_ptr[34 * 5], lm_ptr[34 * 5 + 1], tx, ty);
+                const float axis[4] = { hx, hy, tx - hx, ty - hy };
+                follow_axis(roi, axis, /*fresh=*/!roi.prev_tracked);
 
                 if (roi.prev_tracked) {
                     for (int k = 0; k < 4; ++k) {
@@ -828,12 +858,6 @@ private:
         const float step_x = roi_side / static_cast<float>(input_w_);
         const float step_y = roi_side / static_cast<float>(input_h_);
         const size_t plane_sz = static_cast<size_t>(input_w_) * input_h_;
-        // value + 384 -> clamped to 0..255, divided by 255 (the colour terms stay within -361..616)
-        static const auto kUnit = [] {
-            std::array<float, 1024> t{};
-            for (int i = 0; i < 1024; ++i) t[static_cast<size_t>(i)] = static_cast<float>(std::clamp(i - 384, 0, 255)) * (1.0f / 255.0f);
-            return t;
-        }();
         const auto source = [](float origin, uint32_t d, float step) {
             return static_cast<int>(std::floor(origin + (static_cast<float>(d) + 0.5f) * step));
         };
@@ -854,13 +878,45 @@ private:
                     out[0] = out[g_off] = out[b_off] = 0.0f;
                     continue;
                 }
-                const uint8_t* p = row + static_cast<size_t>(sx & ~1) * 2u;
-                const int y = p[(sx & 1) * 2] + 384, u = static_cast<int>(p[1]) - 128, v = static_cast<int>(p[3]) - 128;
-                out[0]     = kUnit[static_cast<size_t>(y + ((359 * v) >> 8))];
-                out[g_off] = kUnit[static_cast<size_t>(y + ((-88 * u - 183 * v) >> 8))];
-                out[b_off] = kUnit[static_cast<size_t>(y + ((454 * u) >> 8))];
+                yuy2_to_rgb(row, sx, out, g_off, b_off);
             }
         }
+    }
+
+    /// The same crop, turned: (rot_c, rot_s) is the direction of its x axis in the picture.
+    void preprocess_turned_crop(const uint8_t* yuy2, uint32_t src_w, uint32_t src_h, float cx, float cy, float side,
+                                float rot_c, float rot_s, std::vector<float>& input_tensor_buf) const {
+        const size_t plane_sz = static_cast<size_t>(input_w_) * input_h_;
+        const size_t step = input_nchw_ ? 1u : 3u, g_off = input_nchw_ ? plane_sz : 1u, b_off = 2u * g_off;
+        const float du = side / static_cast<float>(input_w_), dv = side / static_cast<float>(input_h_);
+        for (uint32_t dy = 0; dy < input_h_; ++dy) {
+            const float v = (static_cast<float>(dy) + 0.5f) * dv - 0.5f * side, u0 = 0.5f * du - 0.5f * side;
+            const float x0 = cx + rot_c * u0 - rot_s * v, y0 = cy + rot_s * u0 + rot_c * v;
+            float* out = input_tensor_buf.data() + static_cast<size_t>(dy) * input_w_ * step;
+            for (uint32_t dx = 0; dx < input_w_; ++dx, out += step) {
+                const float k = static_cast<float>(static_cast<int>(dx)), sx = x0 + k * (rot_c * du), sy = y0 + k * (rot_s * du);
+                if (!(sx >= 0.0f && sy >= 0.0f && sx < static_cast<float>(src_w) && sy < static_cast<float>(src_h))) {
+                    out[0] = out[g_off] = out[b_off] = 0.0f;
+                    continue;
+                }
+                yuy2_to_rgb(yuy2 + static_cast<size_t>(sy) * src_w * 2u, static_cast<int>(sx), out, g_off, b_off);
+            }
+        }
+    }
+
+    /// Pixel `sx` of a YUY2 row as RGB in 0..1.
+    static void yuy2_to_rgb(const uint8_t* row, int sx, float* out, size_t g_off, size_t b_off) {
+        // value + 384 -> clamped to 0..255, divided by 255 (the colour terms stay within -361..616)
+        static const auto kUnit = [] {
+            std::array<float, 1024> t{};
+            for (int i = 0; i < 1024; ++i) t[static_cast<size_t>(i)] = static_cast<float>(std::clamp(i - 384, 0, 255)) * (1.0f / 255.0f);
+            return t;
+        }();
+        const uint8_t* p = row + static_cast<size_t>(sx & ~1) * 2u;
+        const int y = p[(sx & 1) * 2] + 384, u = static_cast<int>(p[1]) - 128, v = static_cast<int>(p[3]) - 128;
+        out[0]     = kUnit[static_cast<size_t>(y + ((359 * v) >> 8))];
+        out[g_off] = kUnit[static_cast<size_t>(y + ((-88 * u - 183 * v) >> 8))];
+        out[b_off] = kUnit[static_cast<size_t>(y + ((454 * u) >> 8))];
     }
 
     /* In-place sigmoid by table (step 1/128, linear interpolation, error < 1e-6): 65536 calls to exp() cost ~8 ms. */

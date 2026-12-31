@@ -151,7 +151,8 @@ public:
     static constexpr double kMaxJumpNorm      = 0.28;  // dancer_lock_max_jump_norm
     static constexpr double kColorThresh      = 0.70;  // Bhattacharyya analogue of dancer_lock_color_thresh 0.35
     static constexpr double kFloorColorThresh = 0.35;  // on the floor the torso patch is a poor one: only a clear mismatch
-    static constexpr int    kReleaseStreak    = 18;
+    static constexpr int    kReleaseStreak    = 18;    // rejected frames...
+    static constexpr double kReleaseS         = 0.60;  // ...and at least this long, so 60 fps does not halve the wait
     static constexpr float  kSignatureAlpha   = 0.05f; // cv2.addWeighted(ref, 0.95, cand, 0.05)
 
     struct Features {
@@ -170,12 +171,14 @@ public:
         locked_sh_w_ = 0.22;
         ref_sig_ = TorsoSignatureYuv{};
         rejected_streak_ = 0;
+        rejected_s_ = 0.0;
         stable_frames_ = 0;
         locked_in_floor_ = false;
     }
 
     bool locked() const { return locked_; }
     int rejected_streak() const { return rejected_streak_; }
+    int stable_frames() const { return stable_frames_; }   // 1 = it has just locked on this dancer
     double locked_cx() const { return locked_cx_; }
     const TorsoSignatureYuv& reference_signature() const { return ref_sig_; }
 
@@ -253,6 +256,7 @@ public:
             ref_sig_ = sig;
             locked_ = true;
             rejected_streak_ = 0;
+            rejected_s_ = 0.0;
             stable_frames_ = 1;
             locked_in_floor_ = f.floor;
             return true;
@@ -263,7 +267,8 @@ public:
         const double dist = std::hypot(dx, dy * 0.38);
         double dt_scale = 1.0;
         if (std::isfinite(dt) && dt > 0.036) dt_scale = (std::min)(1.55, dt / 0.036);
-        const double max_jump = kMaxJumpNorm * dt_scale * (1.0 + 0.06 * (std::min)(8, rejected_streak_));
+        const double first_jump = kMaxJumpNorm * dt_scale;
+        const double max_jump = first_jump * (1.0 + 0.06 * (std::min)(8, rejected_streak_));
         const double scale_ratio = (std::max)(f.sh_w, 1e-3) / (std::max)(locked_sh_w_, 1e-3);
         const double color_corr = (ref_sig_.valid && sig.valid) ? static_cast<double>(ref_sig_.similarity(sig)) : 1.0;
 
@@ -276,11 +281,14 @@ public:
         } else if (dist > max_jump) {
             if (color_corr < kColorThresh || scale_ratio > 2.2 || scale_ratio < 0.38) impostor = true;
             else if (dist > max_jump * 1.85) impostor = true;
+        } else if (dist > first_jump && color_corr < kColorThresh) {
+            impostor = true;  // the wider radius is for the dancer who leapt, not for somebody in another shirt
         }
 
         if (impostor) {
             ++rejected_streak_;
-            if (rejected_streak_ > kReleaseStreak) {
+            rejected_s_ += (std::isfinite(dt) && dt > 0.0) ? dt : 1.0 / 30.0;
+            if (rejected_streak_ > kReleaseStreak && rejected_s_ >= kReleaseS) {
                 reset();
                 return validate(slot, sig, dt);
             }
@@ -288,6 +296,7 @@ public:
         }
 
         rejected_streak_ = 0;
+        rejected_s_ = 0.0;
         ++stable_frames_;
         constexpr double kAlphaPos = 0.65;
         locked_cx_ = (1.0 - kAlphaPos) * locked_cx_ + kAlphaPos * f.cx;
@@ -312,6 +321,7 @@ private:
     double locked_sh_w_ = 0.22;
     TorsoSignatureYuv ref_sig_{};
     int    rejected_streak_ = 0;
+    double rejected_s_ = 0.0;
     int    stable_frames_ = 0;
     bool   locked_in_floor_ = false;
 };

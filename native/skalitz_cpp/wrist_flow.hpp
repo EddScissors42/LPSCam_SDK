@@ -851,7 +851,14 @@ public:
                     c_swapped < c_straight - 0.18) {
                     lim = 0.72;   // different sleeves / accessories back the exchange
                 }
-                if (straight >= 0.10 && swapped < straight * lim) {
+                // Arms that already fit their own shoulders clearly better than exchanged ones: the tracked points are
+                // on the wrong side (labels corrected after a crossing), and un-swapping would hold the error for good
+                auto d = [&](size_t a, size_t b) {
+                    const double x = joints[a][0] - joints[b][0], y = joints[a][1] - joints[b][1], z = joints[a][2] - joints[b][2];
+                    return std::sqrt(x * x + y * y + z * z);
+                };
+                const bool fits_shoulders = d(9, 4) + d(5, 8) > d(5, 4) + d(9, 8) + 0.10;
+                if (straight >= 0.10 && swapped < straight * lim && !fits_shoulders) {
                     std::swap(joints[5], joints[9]);
                     std::swap(joints[6], joints[10]);
                     std::swap(joints[7], joints[11]);

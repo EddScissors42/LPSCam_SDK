@@ -615,8 +615,8 @@ class TestMultiBodyParity(unittest.TestCase):
         self.assertTrue((out[small] == 1).all())     # < 60 px: the mask is left alone
 
     # ---- 1P regression guard: one person -> the single-body loop (rebuilt from the same components) ----
-    def _check_solo(self, res):
-        self.assertEqual(res["seeds"], 0)                     # full-frame / bbox crops only, never a seed
+    def _check_solo(self, res, seeds=0):
+        self.assertEqual(res["seeds"], seeds)                 # otherwise full-frame / bbox crops only
         self.assertEqual(res["equal_frames"], res["frames"])  # slots + mask byte-equal (body_id aside)
         ids = res["ids"]
         self.assertEqual(ids[0], 1)
@@ -643,7 +643,7 @@ class TestMultiBodyParity(unittest.TestCase):
         self.assertFalse(res["fallback"])
         self.assertEqual(res["phase_limit"], 2)
         self.assertGreater(res["detector_runs"], 0)
-        self._check_solo(res)
+        self._check_solo(res, seeds=1)   # the frame after the loss looks where the dancer was (kLookAgainS)
 
     def test_quality_level_never_touches_skeleton_or_silhouette(self):
         """parity_cli --test-quality-levels: the same scenes at level 0 and 1 (see quality_levels in parity_cli.cpp)."""

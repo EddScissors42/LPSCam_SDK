@@ -424,6 +424,7 @@ public:
     static constexpr double kGravity        = 9.81;
     static constexpr double kBaselineKeepS  = 3.0;   // a dropout shorter than this keeps the standing reference
     static constexpr double kStillStandS    = 1.5;   // standing still this long re-learns it
+    static constexpr double kMaxAirS        = 1.0;   // off the floor line for longer is not a jump
 
     double offset_m() const { return offset_; }
     bool   airborne() const { return was_airborne_; }
@@ -516,6 +517,10 @@ public:
             planted = std::fabs(0.5 * (al.y + ar.y) - floor_y) <= 0.035 && std::fabs(al.y - ar.y) <= 0.05;
         }
 
+        // A jump lasts well under a second: longer means the dancer moved and the floor line is not theirs any more
+        air_s_ = airborne ? air_s_ + dts : 0.0;
+        if (air_s_ > kMaxAirS) airborne = false;
+
         if (standing_still) {
             airborne = false;
             adapt_base(dt_adjusted_alpha(0.05, dts), hip_y, sh_y, torso_h);
@@ -583,6 +588,7 @@ private:
     double prev_target_ = 0.0;
     double vel_ = 0.0;
     bool   was_airborne_ = false;
+    double air_s_ = 0.0;
     double air_vy_ = 0.0;
     bool   has_lost_ts_ = false;
     double lost_ts_s_ = 0.0;

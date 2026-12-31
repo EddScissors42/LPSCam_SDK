@@ -26,7 +26,7 @@ namespace skalitz {
  * Person probability on the silhouette grid (80x60, row-major) from the landmark model's square crop: bilinear
  * samples at 320x240 (cv2.INTER_LINEAR geometry, 0 outside the crop), then 4x4 means (cv2.INTER_AREA), i.e. what
  * Python's fast mode reads from MediaPipe's full-picture mask. `crop` holds side x side probabilities.
- * `binary_320x240` (optional) gets 1 where the 320x240 sample is >= 0.38.
+ * `binary_320x240` (optional) gets 1 where the 320x240 sample is >= 0.38. `rot`: clockwise turn of the crop (radians).
  */
 struct SilhouetteGrid {
     static constexpr int kW = 80;
@@ -37,7 +37,7 @@ struct SilhouetteGrid {
 
 inline void crop_probability_to_grid(const float* crop, int side, uint32_t src_w, uint32_t src_h,
                                      float roi_x0, float roi_y0, float roi_side, float* grid_80x60,
-                                     uint8_t* binary_320x240 = nullptr) {
+                                     uint8_t* binary_320x240 = nullptr, float rot = 0.0f) {
     constexpr int W = static_cast<int>(LPSCAM_MASK_WIDTH), H = static_cast<int>(LPSCAM_MASK_HEIGHT);
     std::fill(grid_80x60, grid_80x60 + SilhouetteGrid::kN, 0.0f);
     if (binary_320x240) std::memset(binary_320x240, 0, LPSCAM_MASK_BYTES);
@@ -54,6 +54,40 @@ inline void crop_probability_to_grid(const float* crop, int side, uint32_t src_w
         if (t.i >= side - 1) { t.i = side - 2; t.f = 1.0f; }
         return t;
     };
+    if (rot != 0.0f && std::isfinite(rot)) {
+        const double c = std::cos(rot), s = std::sin(rot), half = 0.5 * side;
+        const double px = static_cast<double>(src_w) / W, dx0 = 0.5 * px - (roi_x0 + 0.5 * roi_side);
+        const double step_u = c * px * inv, step_v = -s * px * inv;   // crop position per mask column
+        const float last = static_cast<float>(side - 1);
+        for (int y = 0; y < H; ++y) {
+            const double dy = (y + 0.5) * src_h / H - (roi_y0 + 0.5 * roi_side);
+            const double u0 = (c * dx0 + s * dy) * inv + half, v0 = (c * dy - s * dx0) * inv + half;
+            // Columns of this row that fall inside the crop
+            double lo = 0.0, hi = W;
+            const auto within = [&](double start, double step) {
+                if (std::fabs(step) < 1e-9) { if (start < 0.0 || start >= side) hi = -1.0; return; }
+                const double a = -start / step, b = (side - start) / step;
+                lo = (std::max)(lo, (std::min)(a, b));
+                hi = (std::min)(hi, (std::max)(a, b));
+            };
+            within(u0, step_u);
+            within(v0, step_v);
+            float* g = grid_80x60 + static_cast<size_t>(y / 4) * SilhouetteGrid::kW;
+            uint8_t* b = binary_320x240 ? binary_320x240 + static_cast<size_t>(y) * W : nullptr;
+            for (int x = static_cast<int>(std::ceil(lo)); x < hi; ++x) {
+                const float u = std::clamp(static_cast<float>(u0 + step_u * x) - 0.5f, 0.0f, last);
+                const float v = std::clamp(static_cast<float>(v0 + step_v * x) - 0.5f, 0.0f, last);
+                const int ui = (std::min)(static_cast<int>(u), side - 2), vi = (std::min)(static_cast<int>(v), side - 2);
+                const float uf = u - static_cast<float>(ui), vf = v - static_cast<float>(vi);
+                const float* r0 = crop + static_cast<size_t>(vi) * side + ui;
+                const float* r1 = r0 + side;
+                const float p = (r0[0] * (1.0f - uf) + r0[1] * uf) * (1.0f - vf) + (r1[0] * (1.0f - uf) + r1[1] * uf) * vf;
+                g[x / 4] += p * 0.0625f;
+                if (b && p >= SilhouetteGrid::kThreshold) b[x] = 1u;
+            }
+        }
+        return;
+    }
     std::array<Tap, LPSCAM_MASK_WIDTH> tx;
     for (int x = 0; x < W; ++x) tx[static_cast<size_t>(x)] = tap(((x + 0.5) * src_w / W - roi_x0) * inv);
     for (int y = 0; y < H; ++y) {

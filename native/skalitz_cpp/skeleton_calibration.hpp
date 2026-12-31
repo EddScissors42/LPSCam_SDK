@@ -39,6 +39,8 @@ class SkeletonCalibrationCpp {
 public:
     static constexpr int kJoints = 25;
     static constexpr int kPitchSamples = 40;
+    static constexpr double kTorsoPitchStep = 1.0e-4;   // rad per frame while only the torso is seen (about 10 deg/min)
+    static constexpr int kPartialScaleFrames = 60;
     static constexpr int kPitchWrongFrames = 90;
 
     // Exact constants from skalitz/kinematics/calibration.py (SkeletonCalibrator) and config_manager.py defaults
@@ -102,6 +104,7 @@ public:
         pitch_n_ = 0;
         pitch_from_torso_ = false;
         pitch_wrong_n_ = 0;
+        partial_n_ = 0;
         pitch_samples_.fill(0.0);
         pitch_seeded_ = false;
         pitch_drift_streak_ = 0;
@@ -115,6 +118,7 @@ public:
         tier_ = Tier::None;
         scale_ = kDefaultScale;
         scale_samples_ = 0;
+        partial_n_ = 0;
     }
 
     // --------------------------------------------------------------------------------------------- switches
@@ -181,7 +185,7 @@ public:
      */
     void calibrate_frame(const Joints25& joints, bool ankles_in_frame, bool hips_visible) {
         const Joints25 j = sanitized(joints);
-        if (!calibrated_ || (tier_ != Tier::FullBody && ankles_in_frame)) {
+        if (!calibrated_ || (tier_ != Tier::FullBody && (ankles_in_frame || partial_n_ < kPartialScaleFrames))) {
             calibrate(j, ankles_in_frame, hips_visible);
         } else if (ankles_in_frame) {
             refine_full_body(j);
@@ -403,6 +407,13 @@ private:
         calibrated_ = true;
     }
 
+    /* A body seen without extended legs: the first frame counts at once, the next ones are averaged in, then it stays. */
+    double partial_scale(double scale) {
+        if (partial_n_ >= kPartialScaleFrames) return scale_;
+        ++partial_n_;
+        return partial_n_ == 1 ? scale : scale_ + (scale - scale_) / partial_n_;
+    }
+
     void calibrate(const Joints25& j, bool legs_visible, bool hips_visible) {
         const Joint& head = j[kHead];
         const Joint& hip = j[kSpineBase];
@@ -428,7 +439,7 @@ private:
         if (hips_visible && head.conf >= 0.25 && hip.conf >= 0.25) {
             const double raw = (std::max)(dist(sh_c, hip) * 3.05, dist(head, hip) * 1.95);
             if (raw >= 0.5 && raw <= 3.0) {
-                accept(clamp_scale(raw, true), Tier::FlexibleTorso, hip);
+                accept(partial_scale(clamp_scale(raw, true)), Tier::FlexibleTorso, hip);
                 return;
             }
         }
@@ -436,7 +447,7 @@ private:
         if (head.conf >= 0.25 && sh_l.conf >= 0.25 && sh_r.conf >= 0.25) {
             const double raw = (std::max)(dist(sh_r, sh_l) * 4.6, dist(head, sh_c) * 4.0);
             if (raw >= 0.4 && raw <= 3.2) {
-                const double s = clamp_scale(raw, true);
+                const double s = partial_scale(clamp_scale(raw, true));
                 Joint o = hip;
                 if (!(hips_visible && hip.conf >= 0.25)) {
                     o = sh_c;
@@ -523,7 +534,7 @@ private:
                 if (dy < 0.85) return;
                 dz = (sh_c.z - (ank_l.z + ank_r.z) * 0.5) * kDepthGain;
             } else {
-                if (pitch_n_ >= kPitchSamples) return;
+                if (pitch_n_ >= kPitchSamples && !pitch_from_torso_) return;
                 dy = sh_c.y - hip.y;
                 if (dy < 0.35) return;
                 dz = (sh_c.z - hip.z) * kDepthGain;
@@ -544,7 +555,8 @@ private:
         // A seeded tilt is dropped when the camera was moved (> 4 deg for 10 clean frames in a row)
         if (pitch_seeded_) {
             if (std::fabs(pitch - pitch_rad_) > 4.0 * kPi / 180.0) {
-                if (++pitch_drift_streak_ >= 10) {
+                if (!full || whole_body_leans_alike(j)) ++pitch_drift_streak_;   // else a bow, not the camera
+                if (pitch_drift_streak_ >= 10) {
                     pitch_seeded_ = false;
                     pitch_drift_streak_ = 0;
                     pitch_samples_[0] = pitch;
@@ -568,6 +580,11 @@ private:
             return;
         }
         const double target = std::fabs(pitch) < kPitchDeadbandRad ? 0.0 : pitch;
+        if (pitch_from_torso_) {
+            // Legs never seen: a constant crawl settles on the usual posture (a median), whatever the size of a bow
+            pitch_rad_ += std::clamp(target - pitch_rad_, -kTorsoPitchStep, kTorsoPitchStep);
+            return;
+        }
         if (!whole_body_leans_alike(j)) {
             pitch_wrong_n_ = 0;                       // a bow or a lunge, not the camera
         } else if (std::fabs(target - pitch_rad_) <= 0.18) {
@@ -675,6 +692,7 @@ private:
     double pitch_rad_ = 0.0;
     std::array<double, kPitchSamples> pitch_samples_{};
     int    pitch_n_ = 0;
+    int    partial_n_ = 0;              // frames the size of a body without extended legs was averaged over
     bool   pitch_from_torso_ = false;   // samples of a body whose legs were not seen
     int    pitch_wrong_n_ = 0;          // frames in a row that agree with each other and not with pitch_rad_
     double pitch_wrong_mean_ = 0.0;

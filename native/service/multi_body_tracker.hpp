@@ -78,6 +78,8 @@ inline constexpr float  kPendingMatchDist   = 0.10f;  // normalized hip-centre d
 inline constexpr float  kSuppressIou        = 0.30f;
 inline constexpr float  kSuppressShoulderDx = 0.20f;  // _probe_newcomers: abs(c - x) >= 0.20
 inline constexpr double kReentryTtlS        = 15.0;   // LongTermIdentityProfile.REENTRY_MEMORY_TTL_S
+inline constexpr double kReserveS          = 3.0;    // the place of a dancer just lost waits this long for them
+inline constexpr double kLookAgainS        = 0.10;   // a lone dancer just missed is looked for in the same place first
 inline constexpr double kReentryNeutralCost = 0.65;   // pair_cost of a slot without memory
 inline constexpr double kDupReach           = 0.6;    // DUP_REACH (shoulder widths)
 inline constexpr double kDupMinReach        = 0.06;
@@ -1348,17 +1350,20 @@ private:
             Candidate& c = cand_[static_cast<size_t>(s)];
             c.valid = false;
             if (!t.occupied || !((run >> s) & 1u)) continue;
-            float seed[3];
+            float seed[4];
             const float* seed_ptr = nullptr;
             if (reseed[static_cast<size_t>(s)] >= 0) {
                 const auto& d = dets[static_cast<size_t>(reseed[static_cast<size_t>(s)])];
-                seed[0] = d.roi_cx; seed[1] = d.roi_cy; seed[2] = d.roi_side;
+                seed[0] = d.roi_cx; seed[1] = d.roi_cy; seed[2] = d.roi_side; seed[3] = d.roi_rot;
                 seed_ptr = seed;
-            } else if (!t.roi.prev_tracked && t.has_live && n_tracks >= 2) {
+            } else if (!t.roi.prev_tracked && t.has_live && (n_tracks >= 2 || now - t.last_seen_s < kLookAgainS)) {
                 // Lost among 2+: keep looking where the body was (the whole frame would find the partner).
-                // A lone lost track gets the full-frame search (nullptr seed), as the single-body service did.
-                const RoiSquare r = roi_from_bbox(t.last_live.bbox, static_cast<float>(f.width), static_cast<float>(f.height));
-                seed[0] = r.cx; seed[1] = r.cy; seed[2] = r.side;
+                // A lone lost track does so for a moment: after one missed frame the whole frame could hand the
+                // slot to somebody else in view. Then it gets the full-frame search (nullptr seed).
+                const float fw = static_cast<float>(f.width), fh = static_cast<float>(f.height);
+                RoiSquare r;
+                if (!t.roi.has_axis || !roi_from_axis(t.roi.axis, fw, fh, r)) r = roi_from_bbox(t.last_live.bbox, fw, fh);
+                seed[0] = r.cx; seed[1] = r.cy; seed[2] = r.side; seed[3] = r.rot;
                 seed_ptr = seed;
             }
             infer_candidate(be, f, t.roi, seed_ptr, c, out);
@@ -1552,20 +1557,22 @@ private:
             if (occupied_count() >= phase_limit_) { keep.push_back(p); continue; }
             if (suppressed_by_tracks(p.det, f, false)) continue;   // an earlier acquisition this frame took it
 
-            const float seed[3] = { p.det.roi_cx, p.det.roi_cy, p.det.roi_side };
+            const float seed[4] = { p.det.roi_cx, p.det.roi_cy, p.det.roi_side, p.det.roi_rot };
             Candidate& c = cand_[0];   // this frame's track results were already handed out
             infer_candidate(be, f, TrackRoiState{}, seed, c, out);
             if (!c.valid || !candidate_acceptable(c, f)) continue;
 
             const LPSCamBodySlot slot = c.slot;
-            const int s = choose_slot(slot, f);
-            if (s < 0) { keep.push_back(p); continue; }
+            bool known = false;
+            const int s = choose_slot(slot, f, &known);
+            // The place of a dancer who was here a moment ago is not for whoever passes by
+            if (s < 0 || (!known && occupied_count() + reserved_count(f.timestamp_s) >= phase_limit_)) { keep.push_back(p); continue; }
             Track& t = tracks_[static_cast<size_t>(s)];
             free_track(t);
             t.occupied = true;
             t.body_id = ++id_counter_;
             t.acquired_s = f.timestamp_s;
-            t.pipeline->reset();
+            if (known) t.pipeline->welcome_back(); else t.pipeline->reset();
             t.pipeline->set_body_id(t.body_id);
             memory_[static_cast<size_t>(s)] = ReentryMemory{};
             dup_.forget_slot(s);
@@ -1608,8 +1615,23 @@ private:
         return true;
     }
 
-    /// Old slot when the re-entry signature matches (cost < neutral), else the lowest free slot under the limit.
-    int choose_slot(const LPSCamBodySlot& slot, const FrameView& f) const {
+    /// Free slots whose dancer left less than kReserveS ago.
+    int reserved_count(double now) const {
+        int n = 0;
+        for (int s = 0; s < kMaxBodies; ++s) n += reserved(s, now) ? 1 : 0;
+        return n;
+    }
+    bool reserved(int s, double now) const {
+        const ReentryMemory& m = memory_[static_cast<size_t>(s)];
+        return !tracks_[static_cast<size_t>(s)].occupied && m.valid && now - m.last_seen_s < kReserveS;
+    }
+
+    /*
+     * Old slot when the re-entry signature matches (cost < neutral, `known`), else the lowest free slot under the
+     * limit. Somebody new does not take the place of a dancer who left a moment ago while another one is free, or
+     * player 1 would come back as player 2.
+     */
+    int choose_slot(const LPSCamBodySlot& slot, const FrameView& f, bool* known = nullptr) const {
         double cx, cy, shw;
         torso_features(slot, cx, cy, shw);
         skalitz::TorsoSignatureYuv sig{};
@@ -1618,16 +1640,19 @@ private:
         }
         int best = -1;
         double best_cost = kReentryNeutralCost;
-        int lowest = -1;
+        int lowest = -1, open = -1;
         for (int s = 0; s < kMaxBodies; ++s) {
             if (tracks_[static_cast<size_t>(s)].occupied) continue;
             if (lowest < 0) lowest = s;
+            if (open < 0 && !reserved(s, f.timestamp_s)) open = s;
             const ReentryMemory& m = memory_[static_cast<size_t>(s)];
             if (!m.valid || !m.sig.valid || !sig.valid) continue;
             const double cost = reentry_cost(cx, cy, shw, m.cx, m.cy, m.sh_w, m.sig.similarity(sig));
             if (cost < best_cost) { best_cost = cost; best = s; }
         }
-        return best >= 0 ? best : lowest;
+        if (known) *known = best >= 0;
+        if (best >= 0) return best;
+        return phase_limit_ > 1 && open >= 0 ? open : lowest;
     }
 
     void lose_track(int s) {

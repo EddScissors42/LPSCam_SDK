@@ -169,6 +169,7 @@ def _swapped(j, pairs):
 WRISTS = ((6, 10), (7, 11))
 ARMS = ((5, 9), *WRISTS)
 UPPER = ((4, 8), *ARMS)
+WHOLE = (*UPPER, (12, 16), (13, 17), (14, 18), (15, 19))
 
 
 def _arm(side, ex, ey, ez, wx, wy, wz):
@@ -237,12 +238,12 @@ def _never_clean_glue():
     return out
 
 
-def _spin(n=60, flips=(range(4, 7), range(30, 42)), rate=0.13, arms_only=()):
+def _spin(n=60, flips=(range(4, 7), range(30, 42)), rate=0.13, arms_only=(), pairs=UPPER):
     frames = []
     for t in range(n):
         p = _pose(yaw=rate * t)
         if any(t in f for f in flips):
-            p = _swapped(p, UPPER)
+            p = _swapped(p, pairs)
         elif t in arms_only:
             p = _swapped(p, ARMS)
         frames.append(p)
@@ -357,6 +358,7 @@ def _scripts():
         "drift_glue": _timed(_drift_glue(0.45)),
         "drift_glue_confident": _timed(_drift_glue(0.80), 1 / 60),
         "spin": _timed(_spin()),
+        "whole_body_flip": _timed(_spin(n=30, flips=(range(8, 12),), rate=0.0, pairs=WHOLE)),
         "spin_arms_only": _timed(_spin(flips=(), arms_only=range(14, 17)), 1 / 30),
         "claps": _timed(claps),
         "claps_60": _timed(_claps(period=30), 1 / 60),
@@ -463,6 +465,12 @@ class TestArmGuardsParity(unittest.TestCase):
         self.assertTrue(all(v > 0 for v in n.values()), n)
 
     # ---- behaviour of the scripted cases (C++ output)
+
+    def test_a_whole_body_flip_takes_the_legs_back_too(self):
+        for t in range(8, 12):
+            out = self._out("whole_body_flip", t)
+            for left, right in WHOLE:
+                self.assertLess(out[left][0], out[right][0], f"joints {left}/{right} at frame {t}")
 
     def _out(self, name, t):
         j = self.cpp[name][t]["joints"]

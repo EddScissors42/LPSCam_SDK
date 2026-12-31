@@ -103,6 +103,20 @@ public:
         pose_interval_ms_ = 0.0;
     }
 
+    /// The known dancer is back after a while: what was learned about the body stays, the motion before the gap does not.
+    void welcome_back() {
+        forget_motion(0.0);
+        body_.note_absence();
+        person_lock_.reset();
+        identity_.reset();
+        appearance_.reset();
+        energy_meter_.reset();
+        mask_refiner_.reset();
+        has_last_ts_ = false;
+        latency_ms_ = -1.0;
+        pose_interval_ms_ = 0.0;
+    }
+
     const StereoMatcherCpp& stereo() const { return stereo_; }
     const ArticulationEnergyMeterCpp& energy_meter() const { return energy_meter_; }
     const UnifiedSkeletonEstimatorCpp& estimator() const { return estimator_; }
@@ -217,7 +231,7 @@ public:
             if (!identity_.validate(slot, cand_sig, dt)) {
                 slot.tracked = 0u;
                 identity_rejected_ = true;
-            } else if (rejected >= DancerIdentityGateCpp::kReleaseStreak) {
+            } else if (rejected > 0 && identity_.rejected_streak() == 0 && identity_.stable_frames() == 1) {
                 body_.note_absence();    // the lock gave up on the known dancer: this may be another one
             }
         }
@@ -463,14 +477,16 @@ private:
     /* Moves per-landmark data along with the guards' left/right swaps (source = Kinect joint each one came from). */
     static void carry_sides(std::array<std::array<float, 5>, lm::COUNT>& v, const std::array<int, 25>& source) {
         const auto in = v;
-        for (int j = 4; j < 12; ++j) {
+        for (int j = 4; j < 20; ++j) {
             const int from = source[static_cast<size_t>(j)];
-            if (from == j || from < 4 || from >= 12) continue;
+            if (from == j || from < 4 || from >= 20) continue;
             const int a = kLmOfKinect[static_cast<size_t>(j)], b = kLmOfKinect[static_cast<size_t>(from)];
             v[a] = in[b];
             if (j == 7 || j == 11) {   // the hand carries pinky and thumb
                 v[a - 2] = in[b - 2];
                 v[a + 2] = in[b + 2];
+            } else if (j == 15 || j == 19) {   // the foot carries the heel
+                v[a - 2] = in[b - 2];
             }
         }
     }

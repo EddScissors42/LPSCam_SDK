@@ -35,6 +35,10 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+# Only these: a window tied to a terminal would close with it
+_PRINTING_OPTIONS = ("-h", "--help", "--version", "--status", "--diagnose", "--ensure-firmware")
+
+
 def _use_parent_console() -> None:
     """The installed LPSCamViewer.exe is a window program without a console: print to the terminal that started it."""
     if sys.stdout is not None or sys.platform != "win32":
@@ -66,6 +70,9 @@ def _run_diagnose() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    given = sys.argv[1:] if argv is None else argv
+    if any(a.split("=")[0] in _PRINTING_OPTIONS for a in given):
+        _use_parent_console()
     args = _build_parser().parse_args(argv)
 
     if args.version:

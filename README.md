@@ -28,7 +28,7 @@ The sidebar lists four **Components**:
 
 The **"..."** button next to the version label slides the whole window (sidebar included) to a full-window **Settings** page, like the one in Legacy PSCam Sensor. Its **General** tab shows a **read-only** PlayStation 4 Camera status (camera state, driver package and cached firmware, plus a Refresh button), and its **About** tab shows the app name and version. The **"<"** button (or Esc) slides back to the page you were on; the camera stays open while Settings is shown. The Viewer has no driver page and cannot install, repair or remove the driver. The WinUSB driver is installed by the **LPSCam SDK Setup** wizard. To repair it, run LPSCam SDK Setup again. The uninstaller asks whether to also remove the driver from Windows.
 
-Command-line flags of the Viewer (`main.py`): `--version`, `--preview` (default page), `--body`, `--room`, `--diagnostics`, `--diagnose` (full check without a window: prints the report and saves it to the logs folder), `--status` (JSON hardware/driver/firmware report), and the developer flags `--install-driver`, `--uninstall-driver` and `--ensure-firmware`.
+Command-line flags of the Viewer (`main.py`): `--version`, `--preview` (default page), `--body`, `--room`, `--diagnostics`, `--diagnose` (full check without a window: prints the report and saves it to the logs folder), `--status` (JSON hardware/driver/firmware report), and the developer flags `--install-driver`, `--uninstall-driver` and `--ensure-firmware`. The options that print work in a terminal from the installed `LPSCamViewer.exe` too.
 
 ## Installation and the Visual C++ runtime
 

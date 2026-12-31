@@ -46,6 +46,7 @@ public:
     /* What process() did to the arms this frame (all clear when the input went through untouched). */
     struct Result {
         bool shoulders_swapped = false;   // spin flip: joints 4..7 <-> 8..11
+        bool legs_swapped      = false;   // ... and 12..15 <-> 16..19 when the hip line turned too
         bool arms_swapped      = false;   // entanglement un-swap: 5..7 <-> 9..11
         bool wrists_swapped    = false;   // X-cross bounce: 6, 7 <-> 10, 11
         bool elbows_swapped    = false;   // ... and 5 <-> 9 with them (only together with wrists_swapped)
@@ -157,10 +158,14 @@ public:
 
     using Pose33 = std::array<Joint3D, lm::COUNT>;
 
-    /* Hip-centred C++ landmarks -> the joints the guards read (0, 4..11, 20); the other joints stay zero. */
+    /* Hip-centred C++ landmarks -> the joints the guards read (0, 4..20); the other joints stay zero. */
     static Skeleton from_blazepose_33(const Pose33& w) {
         Skeleton k{};
         for (int j = 4; j < 12; ++j) k[static_cast<size_t>(j)] = to_python(w[static_cast<size_t>(kArmLm[static_cast<size_t>(j - 4)])]);
+        for (int i = 0; i < 4; ++i) {
+            k[static_cast<size_t>(12 + i)] = to_python(w[static_cast<size_t>(kLegLm[static_cast<size_t>(i)])]);
+            k[static_cast<size_t>(16 + i)] = to_python(w[static_cast<size_t>(kLegLm[static_cast<size_t>(i)] + 1)]);
+        }
         k[0]  = midpoint(w[lm::LEFT_HIP], w[lm::RIGHT_HIP]);
         k[20] = midpoint(w[lm::LEFT_SHOULDER], w[lm::RIGHT_SHOULDER]);
         return k;
@@ -178,6 +183,9 @@ public:
         process(k, dt_sec);
         if (!last_.changed()) return last_;
         const Pose33 in = world;
+        if (last_.legs_swapped) {
+            for (int l = lm::LEFT_HIP; l < lm::RIGHT_FOOT_INDEX; l += 2) std::swap(world[static_cast<size_t>(l)], world[static_cast<size_t>(l + 1)]);
+        }
         for (int j = 4; j < 12; ++j) {
             const Joint& p = k[static_cast<size_t>(j)];
             world[static_cast<size_t>(kArmLm[static_cast<size_t>(j - 4)])] = { { -p[0], p[1], p[2] }, static_cast<float>(p[3]) };
@@ -207,6 +215,9 @@ private:
     static constexpr std::array<int, 8> kArmLm = {   // Kinect joints 4..11
         lm::LEFT_SHOULDER, lm::LEFT_ELBOW, lm::LEFT_WRIST, lm::LEFT_INDEX,
         lm::RIGHT_SHOULDER, lm::RIGHT_ELBOW, lm::RIGHT_WRIST, lm::RIGHT_INDEX
+    };
+    static constexpr std::array<int, 4> kLegLm = {   // Kinect joints 12..15; the right ones follow each
+        lm::LEFT_HIP, lm::LEFT_KNEE, lm::LEFT_ANKLE, lm::LEFT_FOOT_INDEX
     };
     using Offsets = std::array<Vec3, 3>;              // elbow, wrist, hand from the shoulder, in the torso frame
     struct Vec2 { double x = 0.0, y = 0.0; };
@@ -272,6 +283,14 @@ private:
             ++flip_streak_;
             for (size_t k = 4; k < 8; ++k) swap_joints(j, k, k + 4);
             last_.shoulders_swapped = true;
+            // The network may flip the whole body or the shoulders alone: the legs follow only if the hip line turned too
+            if (has_prev_) {
+                const Vec3 now = sub(j[16], j[12]), was = sub(prev_[16], prev_[12]);
+                if ((std::min)(now.norm(), was.norm()) >= 0.08 && dot(now, was) < 0.0) {
+                    for (size_t k = 12; k < 16; ++k) swap_joints(j, k, k + 4);
+                    last_.legs_swapped = true;
+                }
+            }
             return;
         }
         flip_streak_ = 0;

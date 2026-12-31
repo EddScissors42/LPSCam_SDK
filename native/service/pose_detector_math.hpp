@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "track_roi_state.hpp"
+
 namespace lpscam {
 
 /// One person found by the detector. Box and keypoints are normalized to the FULL source frame [0..1].
@@ -29,8 +31,8 @@ struct PersonDetection {
     float xmin = 0.0f, ymin = 0.0f, xmax = 0.0f, ymax = 0.0f;
     /// 0 = hip centre, 1 = full-body scale point, 2 = shoulder centre, 3 = upper-body scale point.
     float kp[4][2] = {};
-    /// Landmark ROI in source pixels: centre = kp0, side = 2 * |kp1 - kp0|px * 1.25, square, no rotation.
-    float roi_cx = 0.0f, roi_cy = 0.0f, roi_side = 0.0f;
+    /// Landmark ROI in source pixels: centre = kp0, side = 2 * |kp1 - kp0|px * 1.25, turned with a leaning body.
+    float roi_cx = 0.0f, roi_cy = 0.0f, roi_side = 0.0f, roi_rot = 0.0f;
 };
 
 namespace detector {
@@ -238,6 +240,7 @@ inline void detection_roi(PersonDetection& d, int src_w, int src_h) {
     d.roi_cx = x0;
     d.roi_cy = y0;
     d.roi_side = 2.0f * std::sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)) * kRoiScale;
+    d.roi_rot = axis_lean(x1 - x0, y1 - y0);
 }
 
 /// Maps detections from letterboxed-input normalized space to full-frame normalized space and fills the ROI.

@@ -1879,6 +1879,7 @@ static int run_ssd_anchors() {
 #include "parity/body_model_feed.hpp"
 #include "parity/calibration_feed.hpp"
 #include "parity/root_tracker_feed.hpp"
+#include "parity/turned_crop_feed.hpp"
 #include "parity/wrist_flow_feed.hpp"
 #include "parity/persistence_feed.hpp"
 #include "parity/pipeline_feed.hpp"
@@ -1949,6 +1950,7 @@ int main(int argc, char** argv) {
     if (mode == "--feed-quality-governor") return feed_quality_governor();
     if (mode == "--test-quality-levels") return feed::quality_levels();
     if (mode == "--test-background-detector") return feed::background_detector();
+    if (mode == "--test-turned-crop") return run_turned_crop();
     if (mode == "--test-pipeline-live") return pipeline_checks::run();
     return 2;
 }
