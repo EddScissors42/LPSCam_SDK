@@ -63,6 +63,7 @@ struct PipelineFeaturesCpp {
     bool depth_gain       = true;   // network depth gain, torso lean, head depth
     bool pitch_leveling   = true;   // camera tilt
     bool leg_depth        = true;   // new here: legs get back the depth depth_gain takes (off with depth_gain)
+    bool arm_hold_limit   = true;   // new here: arm_guards lets go of an arm that is seen or was held too long
     bool latency_lead     = true;   // needs set_pipeline_latency_ms()
     bool wrist_flow       = true;
     bool stereo_rescue    = true;
@@ -139,6 +140,7 @@ public:
         features_ = on;
         estimator_.set_arm_guards_enabled(on.arm_guards);
         estimator_.set_cross_trajectory_enabled(on.cross_trajectory);
+        estimator_.set_arm_hold_limit_enabled(on.arm_hold_limit);
         calib_.set_height_scale_enabled(on.height_scale);
         calib_.set_depth_gain_enabled(on.depth_gain);
         calib_.set_pitch_leveling_enabled(on.pitch_leveling);

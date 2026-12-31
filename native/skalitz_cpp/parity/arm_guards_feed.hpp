@@ -8,6 +8,7 @@
  *   3  start on BlazePose-33     33 x (x y z conf)
  *   4  process on BlazePose-33   dt, 33 x raw, 33 x previous filtered pose
  *   5  cross-trajectory guard switch: 0 or 1
+ *   6  hold limit switch: 0 or 1
  * A number >= 1e307 stands for NaN (scanf support for "nan" varies). Output: {"frames":[...]}, one entry per record.
  *
  * SPDX-License-Identifier: MIT
@@ -55,6 +56,8 @@ inline int feed_arm_guards() {
             g.reset();
         } else if (op == 5) {
             g.set_cross_trajectory_enabled(next() > 0.5);
+        } else if (op == 6) {
+            g.set_hold_limit_enabled(next() > 0.5);
         } else if (op == 1) {
             const auto s = read25();
             g.start(s);

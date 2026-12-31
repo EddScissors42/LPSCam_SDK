@@ -7,7 +7,8 @@
  *   2. _update_spin_state:           shoulder yaw velocity, side profile, 0.28 s spin hold
  *   3. _update_torso_frame:          smoothed (right, up, back) torso basis the arm anchors live in
  *   4. _guard_arm_entanglement:      un-swaps the arms; an occluded arm glued onto the visible one is held at its last
- *                                    clean pose (torso frame) until both arms are separated for 2 frames
+ *                                    clean pose (torso frame) until both arms are separated for 2 frames. Not in Python:
+ *                                    set_hold_limit_enabled() ends the hold early (arms seen, or held too long)
  *   5. _guard_cross_arm_trajectory:  wrists that bounce back at the apex of an X-cross are swapped (pass-through)
  *   6. _guard_arm_crossover_layers:  keeps the back wrist >= 6 cm behind the front one while they overlap in the image
  *
@@ -80,6 +81,8 @@ public:
         entangled_ = Side::None;
         anchor_ = {};
         unlock_streak_ = 0;
+        hold_s_ = 0.0;
+        hold_spent_ = false;
         has_clean_ = {};
         clean_ = {};
         has_yaw_ = false;
@@ -127,7 +130,7 @@ public:
         update_spin_state(joints, dt);
         update_torso_frame(joints, dt);
         if (!has_prev_) return last_;
-        guard_entanglement(joints);
+        guard_entanglement(joints, std::isfinite(dt_sec) ? (std::max)(0.0, dt_sec) : kRefDt);
         if (cross_trajectory_on_) guard_cross_trajectory(joints, dt);
         guard_crossover_layers(joints, dt);
         return last_;
@@ -140,6 +143,15 @@ public:
      * a brisk clap (wrists closing to about 10 cm or less, then rebounding) as an X-cross bounce and swaps the wrists.
      */
     void set_cross_trajectory_enabled(bool on) { cross_trajectory_on_ = on; if (!on) cross_window_s_ = 0.0; }
+
+    /*
+     * Limit of the hold in guard 4 (not in Python, off by default = Python behaviour, kept across reset()). Two arms
+     * swung to the same side overlap in the image without either being lost: the reference then held one of them for
+     * seconds, up to half a metre from where it was seen. With the limit an arm is let go when both elbows and both
+     * wrists are seen for two frames, or after kHoldLimitS of holding, and is not held again until both the elbows and
+     * the wrists come apart in the image. The time counts per overlap: holds of the same overlap share it.
+     */
+    void set_hold_limit_enabled(bool on) { hold_limit_on_ = on; if (!on) { hold_s_ = 0.0; hold_spent_ = false; } }
     bool   has_prev() const { return has_prev_; }
     Side   entangled() const { return entangled_; }
     int    unlock_streak() const { return unlock_streak_; }
@@ -212,6 +224,7 @@ public:
 
 private:
     static constexpr double kAnchorConf = 0.28;
+    static constexpr double kHoldLimitS = 0.70;       // longest hold per overlap with set_hold_limit_enabled()
     static constexpr std::array<int, 8> kArmLm = {   // Kinect joints 4..11
         lm::LEFT_SHOULDER, lm::LEFT_ELBOW, lm::LEFT_WRIST, lm::LEFT_INDEX,
         lm::RIGHT_SHOULDER, lm::RIGHT_ELBOW, lm::RIGHT_WRIST, lm::RIGHT_INDEX
@@ -411,7 +424,7 @@ private:
         return imp_l >= imp_r ? Side::Left : Side::Right;
     }
 
-    void guard_entanglement(Skeleton& out) {
+    void guard_entanglement(Skeleton& out, double dt_s) {   // dt_s not clamped: only the hold limit uses it
         // 1) Sudden left/right arm cross-assignment
         const double straight = d3(out[5], prev_[5]) + d3(out[6], prev_[6]) + d3(out[9], prev_[9]) + d3(out[10], prev_[10]);
         const double swapped  = d3(out[5], prev_[9]) + d3(out[6], prev_[10]) + d3(out[9], prev_[5]) + d3(out[10], prev_[6]);
@@ -453,12 +466,20 @@ private:
         }
         const bool low_conf = (std::min)(conf_l, conf_r) < 0.70;
 
+        // Hold limit: both arms seen, or this overlap was let go already or has used up its time
+        if (el_sep_xy >= 0.24 && wr_sep_xy >= 0.20) {
+            hold_s_ = 0.0;
+            hold_spent_ = false;
+        }
+        if (hold_limit_on_ && entangled_ != Side::None) hold_s_ += dt_s;
+        const bool let_go = hold_limit_on_ && (!low_conf || hold_spent_ || hold_s_ > kHoldLimitS);
+
         if (entangled_ != Side::None) {
             const double weak = entangled_ == Side::Left ? conf_l : conf_r;
             const bool collapsed = (el_sep < 0.16 && wr_sep < 0.16) || (el_sep_xy < 0.14 && wr_sep_xy < 0.14);
             const bool fused = wr_sep_xy < 0.14 && el_sep_xy < 0.18 && f_dot > 0.70 && (weak < 0.72 || stolen);
             const bool glued = (wr_sep < 0.16 || el_sep < 0.16 || wr_sep_xy < 0.14 || el_sep_xy < 0.14) && weak < 0.70;
-            if ((collapsed || fused || glued) && !frontal) {
+            if ((collapsed || fused || glued) && !frontal && !let_go) {
                 unlock_streak_ = 0;
                 apply_anchor(out, entangled_, 1.0);
                 return;
@@ -467,6 +488,7 @@ private:
                 apply_anchor(out, entangled_, 0.50);   // halfway release on the first clean frame
                 return;
             }
+            if (let_go) hold_spent_ = true;
             last_.just_unlocked = entangled_;
             entangled_ = Side::None;
             unlock_streak_ = 0;
@@ -504,7 +526,7 @@ private:
             }
         }
 
-        if (weak_side != Side::None) {
+        if (weak_side != Side::None && !let_go) {
             entangled_ = weak_side;
             anchor_ = make_anchor(weak_side);
             unlock_streak_ = 0;
@@ -631,6 +653,9 @@ private:
     Side     entangled_ = Side::None;
     Offsets  anchor_{};
     int      unlock_streak_ = 0;
+    bool     hold_limit_on_ = false;
+    bool     hold_spent_ = false;          // let go in this overlap: not held again before the arms come apart
+    double   hold_s_ = 0.0;                // time held in this overlap
     std::array<bool, 2>    has_clean_{};   // left, right
     std::array<Offsets, 2> clean_{};
 

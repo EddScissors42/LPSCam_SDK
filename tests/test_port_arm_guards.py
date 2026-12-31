@@ -533,6 +533,56 @@ class TestArmGuardsParity(unittest.TestCase):
             self.assertEqual(g["flags"][:6], [0] * 6)
             self.assertEqual(g["joints"], _flat(e["in"]))
 
+    def _hold_limit(self, frames, limit, dt=1 / 30):
+        """Runs one sequence with the hold limit (new in C++) on or off; the raw pose is the previous filtered pose."""
+        nums = [len(frames) + 1, 6, int(limit), 1, *_flat(frames[0])]
+        for prev, cur in zip(frames, frames[1:], strict=False):
+            nums += [2, dt, *_flat(cur), *_flat(prev)]
+        return [f["flags"][4] for f in _run_cli_feed(self.exe, FLAG, nums)["frames"][1:]]
+
+    def test_hold_limit_lets_go_of_arms_that_are_seen(self):
+        """Both arms swung to the left side by side: they overlap in the image, half a metre apart in depth."""
+        frames = [_pose()] * 3
+        for t in range(60):
+            y = 0.30 + 0.30 * math.sin(0.15 * t)
+            l_arm = ((-0.36, 0.40, 0.10), (-0.50, y, 0.05), (-0.53, y + 0.06, 0.03))
+            r_arm = ((-0.30, 0.38, -0.32), (-0.46, y, -0.33), (-0.50, y + 0.06, -0.34))
+            frames.append(_pose(l_arm, r_arm, conf_r=0.45 if t < 6 else 0.88))
+        off, on = self._hold_limit(frames, False), self._hold_limit(frames, True)
+        self.assertGreater(sum(f != 0 for f in off), 50, "the reference keeps an arm it sees well")
+        self.assertTrue(all(on[4:9]), "badly seen: held as before")
+        self.assertEqual(on[11:], [0] * len(on[11:]), "seen again: free after the two release frames")
+
+    def test_hold_limit_keeps_the_hidden_arm_held_for_a_moment(self):
+        self.assertEqual(self._hold_limit(_behind_back(), True), self._hold_limit(_behind_back(), False))
+        back, glued = _behind_back()[8:12], _behind_back()[12:24]
+        on = self._hold_limit(back + glued * 5 + back + glued, True)
+        held = [i for i, f in enumerate(on) if f]
+        self.assertEqual(held[0], 4)
+        self.assertAlmostEqual(on[4:64].index(0) / 30, 0.7, delta=0.08)
+        self.assertEqual(sum(f != 0 for f in on[4 + on[4:64].index(0):64]), 0, "not again within the same overlap")
+        self.assertTrue(all(on[69:]), "the arms came apart: the next overlap is held again")
+
+    def test_hold_limit_does_not_grab_the_same_overlap_again(self):
+        """The time counts per overlap: neither a flickering confidence nor one close pair of joints restarts it."""
+        l_arm = ((-0.36, 0.40, 0.10), (-0.50, 0.36, 0.05), (-0.53, 0.42, 0.03))
+        r_arm = ((-0.30, 0.38, -0.32), (-0.46, 0.36, -0.33), (-0.50, 0.42, -0.34))
+        flicker = [_pose()] * 3 + [_pose(l_arm, r_arm, conf_r=(0.66, 0.66, 0.72, 0.73)[t % 4]) for t in range(80)]
+        single = [_pose()] * 3 + [_pose(l_arm, r_arm, conf_r=0.74 if t % 6 == 5 else 0.55) for t in range(80)]
+        # Left wrist on the right one, elbows 0.30 m apart, forearms parallel (trigger C)
+        r_wide = ((0.24, 0.20, -0.05), (0.02, 0.42, -0.10), (-0.03, 0.47, -0.11))
+        l_wide = ((-0.06, 0.20, 0.02), (0.01, 0.42, -0.08), (-0.04, 0.47, -0.09))
+        wrists = [_pose()] * 3 + [_pose(l_wide, r_wide, conf_l=0.45)] * 80
+        for name, frames in (("flicker", flicker), ("single", single), ("wrists", wrists)):
+            with self.subTest(name):
+                off, on = self._hold_limit(frames, False), self._hold_limit(frames, True)
+                self.assertGreater(sum(f != 0 for f in off), 70)
+                held = [i for i, f in enumerate(on) if f]
+                self.assertGreater(len(held), 0)
+                self.assertLessEqual(held[-1] - held[0], 0.7 * 30 + 6, on)
+        sparse = self._hold_limit([_pose()] * 3 + [_pose(l_wide, r_wide, conf_l=0.45)] * 12, True, dt=0.2)
+        self.assertLessEqual(sum(f != 0 for f in sparse), 5, "0.7 s of real time, also when bodies come slowly")
+
     def test_non_finite_frame_changes_nothing(self):
         recs = _behind_back()
         good, expected = _run_reference(_timed(recs))

@@ -153,6 +153,28 @@ class TestPipelinePort(unittest.TestCase):
             for joint in range(25):
                 self.assertLess(math.dist(f["w"][joint], g["w"][joint]), 0.02, f"joint {joint} t={t}")
 
+    def test_arm_hold_limit_stage(self):
+        """arm_hold_limit (new here) reaches the guard: an arm seen in front of the other one follows the dancer."""
+        nums = [120, -1.0]
+        for t, (_tracked, _dt, p) in enumerate(_stream(120, 11)):
+            if t >= 30:                         # both arms to the dancer's left, the right one 0.35 m in front
+                y = 0.35 + 0.15 * math.sin(4.0 * t / 30)
+                for side, z, conf in ((0, 0.0, 0.95), (1, -0.35, 0.50 if t < 40 else 0.88)):
+                    for joint, xyz in ((13, (0.36, 0.38, z)), (15, (0.52, y, z)), (17, (0.58, y, z)),
+                                       (19, (0.60, y, z)), (21, (0.56, y, z))):
+                        p[joint + side] = [*xyz, conf]
+            nums += [1.0, 1 / 30]
+            for j in p:
+                nums += [*j[:3], *_norm(j), j[3]]
+        moved = {}
+        for name, env in (("off", {}), ("on", {"LPSCAM_FEED_ARM_HOLD_LIMIT": "1"})):
+            with mock.patch.dict(os.environ, env):
+                frames = _run_cli_feed(parity_exe(), "--feed-pipeline", nums)["frames"][60:]
+            y = [f["w"][16][1] - f["w"][12][1] for f in frames]
+            moved[name] = max(y) - min(y)
+        self.assertGreater(moved["on"], 0.15, moved)
+        self.assertLess(moved["off"], 0.5 * moved["on"], moved)
+
     def test_live_path(self):
         """What the parity stream cannot see (native/skalitz_cpp/parity/pipeline_checks.hpp)."""
         r = _run_cli(parity_exe(), "--test-pipeline-live")

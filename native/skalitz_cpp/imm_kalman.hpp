@@ -267,6 +267,7 @@ public:
     /* Left/right arm guards (arm_guards.hpp), run on every measurement. Settings are kept across reset(). */
     void set_arm_guards_enabled(bool on) { arm_guards_on_ = on; }
     void set_cross_trajectory_enabled(bool on) { arm_guards_.set_cross_trajectory_enabled(on); }
+    void set_arm_hold_limit_enabled(bool on) { arm_guards_.set_hold_limit_enabled(on); }
     const ArmGuardsCpp& arm_guards() const { return arm_guards_; }
 
     bool ready() const { return initialized_; }
