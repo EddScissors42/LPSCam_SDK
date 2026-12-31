@@ -937,7 +937,7 @@ static skalitz::PipelineFeaturesCpp load_skalitz_features() {
         { L"body_model", &on.body_model },     { L"height_scale", &on.height_scale },
         { L"depth_gain", &on.depth_gain },     { L"pitch_leveling", &on.pitch_leveling },
         { L"latency_lead", &on.latency_lead }, { L"wrist_flow", &on.wrist_flow },
-        { L"stereo_rescue", &on.stereo_rescue },
+        { L"stereo_rescue", &on.stereo_rescue }, { L"leg_depth", &on.leg_depth },
     };
     auto apply = [&](const wchar_t* var, bool value) {
         wchar_t buf[256] = {};

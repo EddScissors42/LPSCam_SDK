@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <vector>
@@ -25,6 +26,7 @@ inline int feed_pipeline() {
     auto pipe = std::make_unique<skalitz::SkalitzPipelineCpp>();
     skalitz::PipelineFeaturesCpp on;
     on.cross_trajectory = true;   // the Python default
+    on.leg_depth = std::getenv("LPSCAM_FEED_LEG_DEPTH") != nullptr;   // not in Python
     pipe->set_features(on);
     pipe->set_identity_lock_enabled(false);
     std::vector<uint8_t> mask(LPSCAM_MASK_BYTES, 0u);

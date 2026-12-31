@@ -1448,7 +1448,7 @@ static int run_pipeline_stereo_arm() {
         // rescues joints has its own tests.
         PipelineFeaturesCpp only;
         only.arm_guards = only.body_model = only.height_scale = only.depth_gain = only.pitch_leveling = false;
-        only.wrist_flow = only.stereo_rescue = false;
+        only.wrist_flow = only.stereo_rescue = only.leg_depth = false;
         pipe.set_features(only);
     }
     std::vector<uint8_t> mask(LPSCAM_MASK_BYTES, 0u);

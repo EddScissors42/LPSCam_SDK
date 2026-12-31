@@ -53,6 +53,10 @@ public:
     static constexpr double kUncalibratedRefM   = 1.55;
     static constexpr double kDepthGain          = 0.78;
     static constexpr double kTorsoDepthFactor   = 0.72;
+    // Not in Python. kDepthGain flattens the legs: in a squat the thigh came out with 17 cm of depth where its own
+    // length asks for 26, the shin with 14 for 23: x 1.5 too little. The filters after this take part of it back, so 2.0 here
+    // is about x 1.2-1.5 at the output. Arms stay as they are: more depth there helped one dancer and hurt the other.
+    static constexpr double kLegDepthFactor     = 2.0;
     static constexpr double kHeadDepthFactor    = 0.15;
     static constexpr double kLeanMix            = 0.30;
     static constexpr double kMaxPitchRad        = 0.384;   // applied tilt limit (~22 deg)
@@ -129,6 +133,9 @@ public:
         if (!on) has_head_dz_ = false;  // re-enabling starts from the live head, not from an old one
     }
     void set_pitch_leveling_enabled(bool on) { pitch_enabled_ = on; }
+    /* Leg depth given back after the depth gain (deepen_legs_33). Does nothing while the depth group is off. */
+    void set_leg_depth_enabled(bool on) { legs_enabled_ = on; }
+    bool leg_depth_enabled() const { return legs_enabled_; }
     bool height_scale_enabled() const { return height_enabled_; }
     bool depth_gain_enabled() const { return depth_enabled_; }
     bool pitch_leveling_enabled() const { return pitch_enabled_; }
@@ -269,6 +276,19 @@ public:
             const bool shoulder = i == lm::LEFT_SHOULDER || i == lm::RIGHT_SHOULDER;
             const bool torso = shoulder || i == lm::LEFT_HIP || i == lm::RIGHT_HIP;
             scale_point(p.x, p.y, p.z, torso, shoulder ? frame_.lean : 0.0);
+        }
+    }
+
+    /* After scale_and_gain_33(): knee, ankle and foot depth measured from the hip of their own side, x kLegDepthFactor. */
+    void deepen_legs_33(std::array<Joint3D, lm::COUNT>& world) const {
+        if (!depth_enabled_ || !legs_enabled_) return;
+        for (int side = 0; side < 2; ++side) {
+            const Vec3& hip = world[static_cast<size_t>(lm::LEFT_HIP + side)].pos;
+            if (!finite(hip)) continue;
+            for (int i : { lm::LEFT_KNEE, lm::LEFT_ANKLE, lm::LEFT_HEEL, lm::LEFT_FOOT_INDEX }) {
+                Vec3& p = world[static_cast<size_t>(i + side)].pos;
+                if (finite(p)) p.z = hip.z + (p.z - hip.z) * kLegDepthFactor;
+            }
         }
     }
 
@@ -667,6 +687,7 @@ private:
     bool   height_enabled_ = true;
     bool   depth_enabled_ = true;
     bool   pitch_enabled_ = true;
+    bool legs_enabled_ = true;
     double target_height_m_ = kTargetHeightM;
     bool   has_seed_ = false;
     double seed_rad_ = 0.0;

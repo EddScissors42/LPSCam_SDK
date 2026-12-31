@@ -62,6 +62,7 @@ struct PipelineFeaturesCpp {
     bool height_scale     = true;   // skeleton scaled to a 1.75 m dancer
     bool depth_gain       = true;   // network depth gain, torso lean, head depth
     bool pitch_leveling   = true;   // camera tilt
+    bool leg_depth        = true;   // new here: legs get back the depth depth_gain takes (off with depth_gain)
     bool latency_lead     = true;   // needs set_pipeline_latency_ms()
     bool wrist_flow       = true;
     bool stereo_rescue    = true;
@@ -141,6 +142,7 @@ public:
         calib_.set_height_scale_enabled(on.height_scale);
         calib_.set_depth_gain_enabled(on.depth_gain);
         calib_.set_pitch_leveling_enabled(on.pitch_leveling);
+        calib_.set_leg_depth_enabled(on.leg_depth);
     }
     const PipelineFeaturesCpp& features() const { return features_; }
 
@@ -324,6 +326,7 @@ public:
             body_.rescale_bones(calib_.published_scale() / old_scale);
         }
         calib_.scale_and_gain_33(world);
+        calib_.deepen_legs_33(world);
         std::array<double, lm::COUNT> depth_sigma{};
         depth_sigma.fill(0.0);
         const bool has_depth_sigma = limb_depth_.apply_blazepose_33(world, st_res, lm_xyc, width, dt_det, depth_sigma);

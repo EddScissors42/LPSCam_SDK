@@ -348,7 +348,7 @@ class TestSyntheticMultiBodyService(unittest.TestCase):
         with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=2"], extra_env=env) as svc:
             self._steady(svc.frames(3.0, until=lambda bf: bf["tracked_mask"] == 0b11), 0b11, n_min=1)
         self.assertIn("skalitz stages: arm_guards=1 cross_trajectory=1 body_model=1 height_scale=0 depth_gain=1 "
-                      "pitch_leveling=1 latency_lead=1 wrist_flow=0 stereo_rescue=1", svc.stderr)
+                      "pitch_leveling=1 latency_lead=1 wrist_flow=0 stereo_rescue=1 leg_depth=1", svc.stderr)
         self.assertIn("unknown name 'bogus' in LPSCAM_SKALITZ_OFF", svc.stderr)
 
     def test_body_leaving_frees_and_zeroes_its_slot(self):

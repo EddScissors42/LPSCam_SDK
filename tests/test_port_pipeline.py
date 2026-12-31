@@ -8,9 +8,11 @@ rest depth, jitter radius, coasting over a dropout and the blend back. Room plac
 from __future__ import annotations
 
 import math
+import os
 import random
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from tests.test_port_root_tracker import _legacy
 from tests.test_skalitz_parity import K2LM, _dancing_sequence, _run_cli, _run_cli_feed, parity_exe
@@ -126,6 +128,30 @@ class TestPipelinePort(unittest.TestCase):
 
     def test_waist_up_framing(self):
         self._compare(5, None, waist_up=True)
+
+    def test_leg_depth_stage(self):
+        """leg_depth (new here): deeper legs, everything above the hips untouched."""
+        nums = [240, -1.0]
+        for _tracked, dt, p in _stream(240, 11):
+            nums += [1.0, dt]
+            for j in p:
+                nums += [*j[:3], *_norm(j), j[3]]
+        off = _run_cli_feed(parity_exe(), "--feed-pipeline", nums)["frames"]
+        with mock.patch.dict(os.environ, {"LPSCAM_FEED_LEG_DEPTH": "1"}):
+            on = _run_cli_feed(parity_exe(), "--feed-pipeline", nums)["frames"]
+
+        def depth(frames, joint, hip):
+            return [f["w"][joint][2] - f["w"][hip][2] for f in frames[30:]]
+
+        for hip, leg in ((23, (25, 27, 31)), (24, (26, 28, 32))):
+            for joint in leg:
+                a, b = depth(off, joint, hip), depth(on, joint, hip)
+                gain = sum(x * y for x, y in zip(a, b, strict=True)) / sum(x * x for x in a)
+                self.assertGreater(gain, 1.25, f"joint {joint}")     # x 2 going in, the filters after it take part back
+                self.assertLess(gain, 2.05, f"joint {joint}")
+        for t, (f, g) in enumerate(zip(off, on, strict=True)):
+            for joint in range(25):
+                self.assertLess(math.dist(f["w"][joint], g["w"][joint]), 0.02, f"joint {joint} t={t}")
 
     def test_live_path(self):
         """What the parity stream cannot see (native/skalitz_cpp/parity/pipeline_checks.hpp)."""
