@@ -23,6 +23,8 @@ if str(ROOT_DIR) not in sys.path:
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from tests.test_sdk_ui import _FakePS4Backend, _pump_events_until  # noqa: E402
+from ui import orbit_view as ov  # noqa: E402
+from ui import room_cloud as rc  # noqa: E402
 from ui import room_view as rv  # noqa: E402
 from ui import stereo_view as sv  # noqa: E402
 
@@ -145,6 +147,145 @@ class TestDepth(unittest.TestCase):
             sv.draw_depth_legend(sv.colorize_depth(z, *size))
 
 
+class TestRoomCloud(unittest.TestCase):
+    WALL = np.full((rc.CLOUD_H, rc.CLOUD_W), 3.0, np.float32)
+
+    @staticmethod
+    def _mask() -> np.ndarray:
+        mask = np.zeros((240, 320), np.uint8)
+        mask[60:200, 140:180] = 1
+        return mask
+
+    def test_finer_grid_measures_the_same_distance(self):
+        right, left = stereo_pair(2.0)
+        cloud = rc.RoomCloud()
+        self.assertEqual(len(cloud.update(right, left, 0.0, None).room), 0, "one reading is not enough")
+        for _ in range(3):
+            pts = cloud.update(right, left, 0.0, None)
+        self.assertGreater(len(pts.room), 0.6 * rc.CLOUD_W * rc.CLOUD_H)
+        self.assertAlmostEqual(float(np.median(pts.room[:, 2])), 2.0, delta=0.06)
+
+    def test_points_are_in_kinect_space(self):
+        cloud = rc.RoomCloud()
+        for _ in range(4):
+            pts = cloud.add(self.WALL, None)
+        self.assertEqual(len(pts.room), self.WALL.size)
+        half_w, half_h = 640 / 815 * 3.0, 400 / 815 * 3.0
+        first, last = pts.room[0], pts.room[-1]      # top left and bottom right of the raw picture
+        np.testing.assert_allclose(first, (half_w, half_h, 3.0), atol=0.02)
+        np.testing.assert_allclose(last, (-half_w, -half_h, 3.0), atol=0.02)
+        self.assertEqual(pts.room.dtype, np.float32)
+
+    def test_player_is_live_and_never_learned(self):
+        cloud, mask = rc.RoomCloud(), self._mask()
+        for _ in range(6):
+            cloud.add(self.WALL, None)
+        z = self.WALL.copy()
+        player = cv2.resize(mask, (rc.CLOUD_W, rc.CLOUD_H), interpolation=cv2.INTER_NEAREST) > 0
+        z[player] = 2.0
+        z[60:70, 140:150] = 3.0                      # the wall, seen between an arm and the body
+        for _ in range(20):
+            pts = cloud.add(z, mask)
+        np.testing.assert_allclose(pts.person[:, 2], 2.0)
+        self.assertLess(len(pts.person), int(player.sum()))
+        self.assertEqual(len(pts.room), self.WALL.size, "the wall behind the player is remembered")
+        np.testing.assert_allclose(pts.room[:, 2], 3.0)
+        self.assertEqual(len(cloud.add(self.WALL, None).person), 0)
+
+    def test_touching_players_have_their_own_distance(self):
+        z, mask = self.WALL.copy(), np.zeros((240, 320), np.uint8)
+        mask[60:200, 100:140] = 1
+        mask[90:200, 140:170] = 2
+        big = cv2.resize(mask, (rc.CLOUD_W, rc.CLOUD_H), interpolation=cv2.INTER_NEAREST)
+        z[big == 1] = 1.6
+        z[big == 2] = 2.6
+        person = rc.RoomCloud().add(z, mask).person[:, 2]
+        self.assertEqual([int((np.abs(person - d) < 0.01).sum()) for d in (1.6, 2.6)], [int((big == n).sum()) for n in (1, 2)])
+
+    def test_near_dots_cover_far_ones(self):
+        z = self.WALL.copy()
+        z[70:130, 120:200] = 1.5                     # a board in front of the wall
+        cloud = rc.RoomCloud()
+        for _ in range(4):
+            pts = cloud.add(z, None)
+        near = pts.room[:, 2] < 2.0
+        colors = np.where(near, 0xFF0000FF, 0xFF00FF00).astype(np.uint32)
+        scene = ov.SkeletonScene()
+        scene.view.target[:] = (0.0, 0.0, 2.2)
+        scene.view.orbit(-60, 0)
+        both, alone = np.zeros((2, 600, 960, 4), np.uint8)
+        scene._draw_points(both, pts.room, colors)
+        scene._draw_points(alone, pts.room[near], colors[near])
+        board = alone.any(axis=2)
+        self.assertGreater(int(board.sum()), 5000)
+        np.testing.assert_array_equal(both[board], alone[board])
+
+    def test_view_follows_a_player_who_walks_far(self):
+        cloud, scene = rc.RoomCloud(), ov.SkeletonScene()
+        for _ in range(4):
+            pts = cloud.add(self.WALL, None)
+
+        def body(x, z):
+            joints = np.zeros((25, 3), np.float32)
+            joints[:] = (x, -0.1, z)
+            joints[3, 1], joints[list(ov.FEET), 1] = 0.75, -1.0
+            return {"slot": 0, "joints": joints, "tracking_state": np.full(25, 2), "orientations": np.zeros((25, 4))}
+
+        scene.render([body(1.2, 4.0)], cloud=pts)
+        start = scene.view.target.copy()
+        for _ in range(60):
+            scene.render([body(0.9, 3.8)], cloud=pts)
+        np.testing.assert_array_equal(scene.view.target, start)      # small moves leave the room still
+        for i in range(90):
+            k = min(1.0, i / 50)
+            scene.render([body(0.9 * (1 - k), 3.8 - 1.6 * k)], cloud=pts)
+        self.assertLess(float(np.linalg.norm(scene.view.target - (0.0, -0.1, 2.2))), 0.12)
+        at = scene.view.target.copy()
+        scene.render([body(0.4, 2.2)], cloud=pts)
+        np.testing.assert_array_equal(scene.view.target, at)
+        scene.set_preset("side")
+        scene.render([body(0.4, 2.2)], cloud=pts)
+        np.testing.assert_allclose(scene.view.target, (0.4, -0.1, 2.2), atol=1e-6)
+
+    def test_room_changes_and_is_forgotten(self):
+        cloud = rc.RoomCloud()
+        for _ in range(40):
+            cloud.add(self.WALL, None)
+        chair = self.WALL.copy()
+        chair[100:150, 50:100] = 2.0
+        for _ in range(25):
+            pts = cloud.add(chair, None)
+        self.assertAlmostEqual(float(np.sort(pts.room[:, 2])[1000]), 2.0, places=3)
+        for _ in range(cloud.MAX_HITS * cloud.FORGET_EVERY):
+            pts = cloud.add(np.zeros_like(self.WALL), None)
+        self.assertEqual(len(pts.room), 0)
+
+    def test_drawn_with_the_skeleton_and_kept_between_frames(self):
+        cloud, scene = rc.RoomCloud(), ov.SkeletonScene()
+        for _ in range(4):
+            pts = cloud.add(self.WALL, None)
+        plain = scene.render(())
+        first = scene.render((), cloud=pts)
+        self.assertGreater(int((first != plain).any(axis=2).sum()), 50_000)
+        with mock.patch.object(scene, "_draw_points") as draw:
+            np.testing.assert_array_equal(scene.render((), cloud=pts), first)
+            draw.assert_not_called()
+            scene.view.orbit(30, 0)
+            scene.render((), cloud=pts)
+            self.assertEqual(draw.call_count, 2)
+        np.testing.assert_array_equal(ov.SkeletonScene().render(()), plain)
+
+    def test_mirror_turns_the_room_with_the_skeleton(self):
+        cloud, z = rc.RoomCloud(), np.zeros_like(self.WALL)
+        z[80:120, 20:60] = 3.0                       # on the left of the raw picture = +X
+        for _ in range(4):
+            pts = cloud.add(z, None)
+        for mirror, right_side in ((True, True), (False, False)):
+            scene = ov.SkeletonScene()
+            diff = (scene.render((), cloud=pts, mirror=mirror) != scene.render((), mirror=mirror)).any(axis=2)
+            self.assertEqual(float(np.nonzero(diff)[1].mean()) > diff.shape[1] / 2, right_side)
+
+
 class _StereoFake(_FakePS4Backend):
     pair = None
     reads = 0
@@ -238,6 +379,139 @@ class TestWindow(unittest.TestCase):
         self.created[0].body_succeed = True
         win.room_page.btn_retry.click()
         self.assertTrue(_pump_events_until(lambda: win._body_tracking_active))
+
+    def test_room_points_run_only_in_the_3d_view(self):
+        win, fake = self.win, self.created[0]
+        page = win.body_page
+        win.switch_page("body", animate=False)
+        self.assertTrue(_pump_events_until(lambda: win._body_tracking_active))
+        page.chk_room.setChecked(True)
+        self.assertIsNone(win._depth_worker, "2D")
+        page.seg_view.setCurrentIndex(1, emit=True)
+        self.assertTrue(_pump_events_until(lambda: win._room_points is not None and len(win._room_points.room) > 1000, 6.0))
+
+        def stopped():
+            n = fake.reads
+            _pump_events_until(lambda: False, 0.3)
+            return fake.reads == n and win._room_points is None
+
+        page.chk_room.setChecked(False)
+        self.assertTrue(stopped())
+        page.chk_room.setChecked(True)
+        self.assertEqual(win._depth_kind, "room")
+        win.switch_page("room", animate=False)
+        self.assertTrue(stopped())
+        win.switch_page("body", animate=False)
+        self.assertEqual(win._depth_kind, "room")
+        win._open_settings_page()
+        self.assertTrue(stopped())
+        win._close_settings_page()
+        self.assertEqual(win._depth_kind, "room")
+        win.stop_preview()
+        self.assertTrue(stopped())
+
+    def test_camera_button(self):
+        win = self.win
+        ready = ({"state": "READY"}, {"installed": True})
+
+        def stays_off():
+            win._on_status_ready(*ready)             # what the probe does every 1.2 s
+            _pump_events_until(lambda: False, 0.15)
+            return win._backend is None and not win._is_starting_preview
+
+        self.assertEqual(win.btn_camera.text(), "Turn Camera Off")
+        win.btn_camera.click()
+        self.assertTrue(self.created[0].stopped)
+        self.assertEqual(win.btn_camera.text(), "Turn Camera On")
+        self.assertEqual(win.preview_page.pill_stream.text(), "Off")
+        self.assertTrue(stays_off())
+        self.assertEqual(win.preview_page.canvas._placeholder_title, "Camera Off")
+        for page_id in ("body", "room", "diagnostics", "preview"):
+            win.switch_page(page_id, animate=False)
+            self.assertTrue(stays_off(), page_id)
+        self.assertEqual(win.body_page.canvas._placeholder_title, "Camera Off")
+        self.assertEqual(win.room_page.map._title, "Camera Off")
+        win._on_retry_body()
+        win.preview_page.cb_preset.setCurrentIndex(1)
+        self.assertTrue(stays_off())
+        self.assertEqual(len(self.created), 1)
+
+        win.switch_page("body", animate=False)
+        win.btn_camera.click()
+        self.assertTrue(_pump_events_until(lambda: win._body_tracking_active))
+        self.assertEqual((len(self.created), win.btn_camera.text()), (2, "Turn Camera Off"))
+        win.switch_page("preview", animate=False)
+        self.assertTrue(_pump_events_until(lambda: "FPS" in win.preview_page.pill_stream.text()))
+
+    def test_camera_button_ends_a_full_check(self):
+        win, page = self.win, self.win.diagnostics_page
+        win.switch_page("diagnostics", animate=False)
+        page.warmup_s = page.measure_s = 5.0
+        page._probe = lambda: {"hardware": {"state": "READY"}}
+        page.btn_run.click()
+        self.assertTrue(_pump_events_until(page.is_camera_busy))
+        self.assertTrue(_pump_events_until(lambda: len(self.created) == 2))
+        win.btn_camera.click()
+        self.assertTrue(_pump_events_until(lambda: self.created[1].stopped and not page.is_camera_busy(), 1.5))
+        self.assertFalse(page.btn_run.isEnabled())
+        self.assertIsNone(win._backend)
+        win.btn_camera.click()
+        self.assertTrue(page.btn_run.isEnabled())
+
+    def test_no_body_data_keeps_the_message_and_forgets_the_points(self):
+        from ui import main_window as mw
+
+        win, fake = self.win, self.created[0]
+        win.switch_page("body", animate=False)
+        self.assertTrue(_pump_events_until(lambda: win._body_tracking_active))
+        win.body_page.chk_room.setChecked(True)
+        win.body_page.seg_view.setCurrentIndex(1, emit=True)
+        self.assertTrue(_pump_events_until(lambda: win._room_points is not None))
+        nothing = mock.Mock(return_value=None)
+        with mock.patch.object(mw, "_NO_DATA_AFTER_S", 0.2), mock.patch.multiple(
+                fake, read_body_frame=nothing, read_silhouette_mask=nothing):
+            self.assertTrue(_pump_events_until(lambda: win._no_data_shown))
+            reads = fake.reads
+            _pump_events_until(lambda: False, 0.5)
+            self.assertEqual(fake.reads, reads)
+            self.assertTrue(win.body_page.canvas._placeholder_title)
+            self.assertIsNone(win._room_points)
+        self.assertTrue(_pump_events_until(lambda: win._room_points is not None))
+        self.assertEqual(len(self.created), 1, "it came back by itself")
+
+    def test_depth_view_without_pictures_starts_the_camera_again(self):
+        from ui import main_window as mw
+        from ui.pages.preview_page import DEPTH_INDEX
+
+        win = self.win
+        win.preview_page.seg_eye.setCurrentIndex(DEPTH_INDEX, emit=True)
+        self.assertTrue(_pump_events_until(lambda: "Lenses match" in win.preview_page.pill_stream.text(), 4.0))
+        with mock.patch.object(mw, "_NO_DATA_AFTER_S", 0.3), mock.patch.object(mw, "_RESTART_AFTER_S", 0.8):
+            win._depth_worker._read = lambda: None
+            self.assertTrue(_pump_events_until(lambda: win.preview_page.pill_stream.text() == "No picture"))
+            self.assertTrue(_pump_events_until(lambda: len(self.created) == 2))
+        self.assertTrue(_pump_events_until(lambda: "Lenses match" in win.preview_page.pill_stream.text(), 4.0))
+
+    def test_camera_button_while_the_camera_is_starting(self):
+        win = self.win
+        win.stop_preview()
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        entered = threading.Event()
+
+        def start(_fake):
+            entered.set()
+            gate.wait(5)
+
+        with mock.patch.object(_StereoFake, "start", start):
+            win.start_preview()
+            self.assertTrue(_pump_events_until(entered.is_set))
+            win.btn_camera.click()
+            gate.set()
+            self.assertTrue(_pump_events_until(lambda: self.created[1].stopped))
+        self.assertEqual(len(self.created), 2)
+        self.assertIsNone(win._backend)
+        self.assertEqual(win.preview_page.canvas._placeholder_title, "Camera Off")
 
     def test_depth_view_lifecycle(self):
         from ui.pages.preview_page import DEPTH_INDEX

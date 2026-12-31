@@ -12,11 +12,12 @@
  *   5. BodyModelCpp::observe, then WristFlowTrackerCpp (image-based wrist un-swap and assist)
  *   6. UnifiedSkeletonEstimatorCpp: ArmGuardsCpp (left/right identity), 3-model IMM Kalman, latency prediction,
  *      body fit (hidden-arm limits, z-thrust, learned bone lengths, knees), rest depth, jitter radius
- *   7. LimbEnergyScalerCpp (identity at energy_scale 1.0, the pipeline default; LPSCamService sets x0.5 slow -> x1.0 fast) + ArticulationEnergyMeterCpp (8 articulations)
+ *   7. LimbEnergyScalerCpp (identity at energy_scale 1.0, the pipeline default; LPSCamService sets x0.5 slow -> x1.0 fast)
  *   8. InertialCoastingFilterCpp: Velocity-damped dropout bridging + YUY2 torso ID signature
  *   9. SilhouetteMaskRefinerCpp: 3x3 morph close/open + anatomical fallback
  *  10. ConfidenceHoldCpp: published per-joint confidence held across short dips (fast attack, 0.25 s hold,
  *      then decay; lost joints drop at once), also on coasted frames. Every stage above runs on the raw value.
+ *  11. ArticulationEnergyMeterCpp (8 articulations): counts the joints published as Tracked.
  *
  * Steps 2..6 follow PlayerSlotState.run_detection of the Python engine; each ported group can be turned off
  * (PipelineFeaturesCpp).
@@ -295,12 +296,12 @@ public:
             raw_world[static_cast<size_t>(i)] = { slot.world_landmarks[i].x, slot.world_landmarks[i].y,
                                                   slot.world_landmarks[i].z };
         }
-        double root_z = std::isfinite(slot.depth_m) ? static_cast<double>(slot.depth_m) : 2.0;
         if (!is_synthetic_video) {
+            const double depth_m = std::isfinite(slot.depth_m) ? static_cast<double>(slot.depth_m) : 2.0;
             // The size-based depth starts from the backend's estimate instead of an assumed distance
-            if (!root_.has_apparent_size()) root_.config().baseline_z_m = std::clamp(root_z, 1.20, 4.50);
-            root_z = root_.update(norm, raw_world, has_pair ? &st_res : nullptr, width, height, stereo_.baseline_m(),
-                                  last_ts_s_, dt_det_raw).room_z_m;
+            if (!root_.has_apparent_size()) root_.config().baseline_z_m = std::clamp(depth_m, 1.20, 4.50);
+            root_.update(norm, raw_world, has_pair ? &st_res : nullptr, width, height, stereo_.baseline_m(),
+                         last_ts_s_, dt_det_raw);
         }
 
         // 3. Pack 33 world landmarks (hip-centred BlazePose metric space), complete hidden legs, anchor the hands
@@ -326,7 +327,7 @@ public:
         std::array<double, lm::COUNT> depth_sigma{};
         depth_sigma.fill(0.0);
         const bool has_depth_sigma = limb_depth_.apply_blazepose_33(world, st_res, lm_xyc, width, dt_det, depth_sigma);
-        calib_.level_and_damp_head_33(world, root_z);
+        calib_.level_and_damp_head_33(world);
 
         // 5. Learn the body from the measured joints, then correct the wrists with image evidence
         if (features_.body_model) {
@@ -365,12 +366,9 @@ public:
         world = estimator_.apply_3d(world, dt_det, has_depth_sigma ? &depth_sigma : nullptr,
                                     prediction_horizon_s(dt_det_raw), features_.body_model ? &fit_fn : nullptr);
 
-        // 7. Energy shaping (identity at 1.0) + 8-Articulation Just Sweat / Camera Scoring Energy Meter
+        // 7. Energy shaping (identity at 1.0)
         limb_scaler_.apply_blazepose_33(world, dt_det, energy_scale_, energy_z_scale_, energy_deadzone_rad_,
                                         energy_fast_keep_);
-        const auto energy = energy_meter_.update_blazepose_33(world, dt_det);
-        slot.energy_raw  = static_cast<float>(energy.mean_rad_s);
-        slot.energy_norm = static_cast<float>(std::clamp(energy.energy_factor, 0.0, 1.0));
 
         // Smooth 2D+Z display landmarks (One-Euro + soft jitter deadzone)
         std::array<std::array<float, 5>, lm::COUNT> lm5{};
@@ -429,6 +427,13 @@ public:
         conf_hold_.apply(slot, dt, &observed_conf);
         for (int i = 0; i < lm::COUNT; ++i) completed_[static_cast<size_t>(i)] = completed[i];
         keep_completed_inferred(slot);
+
+        // 11. Energy meter, on the confidences a game gets: it counts Tracked joints, so a dip that the hold covers
+        // costs nothing and a completed leg adds nothing
+        for (int i = 0; i < lm::COUNT; ++i) world[i].conf = slot.landmarks[i].visibility;
+        const auto energy = energy_meter_.update_blazepose_33(world, dt_det);
+        slot.energy_raw  = static_cast<float>(energy.mean_rad_s);
+        slot.energy_norm = static_cast<float>(std::clamp(energy.energy_factor, 0.0, 1.0));
 
         const double own = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
         own_ms_ = 0.9 * own_ms_ + 0.1 * (std::min)(20.0, own);

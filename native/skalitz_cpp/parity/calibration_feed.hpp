@@ -2,11 +2,11 @@
  * Parity feed for skeleton_calibration.hpp (`skalitz_parity_cli.exe --feed-calibration`).
  *
  * stdin: mode height_on depth_on pitch_on has_seed seed_deg n, then n frames:
- *   mode 0 (Kinect-25 core):  reset ankles_in_frame hips_visible root_depth dt,
+ *   mode 0 (Kinect-25 core):  reset ankles_in_frame hips_visible dt,
  *                             25 x (x y z conf), 25 x (valid y_m z_m conf)
  *     The limb fusion runs between scale_and_gain() and level_and_damp_head() exactly as in the pipeline, with
  *     gain 1.0 on the already scaled skeleton and Python's raw torso depth as the reference.
- *   mode 1 (BlazePose-33):    root_depth, 33 x (x y z conf), 33 x (image x, image y),
+ *   mode 1 (BlazePose-33):    33 x (x y z conf), 33 x (image x, image y),
  *                             33 x (valid y_m z_m ncc)
  * A number written as `nan` / `inf` is read as such. SPDX-License-Identifier: MIT
  */
@@ -75,7 +75,6 @@ inline int feed_calibration() {
             }
             const bool ankles = r.flag();
             const bool hips = r.flag();
-            const double root = r.next();
             const double dt = r.next();
             Cal::Joints25 j{};
             for (auto& p : j) {
@@ -104,14 +103,13 @@ inline int feed_calibration() {
             j[7].z += fusion.bias(1);
             j[11].z += fusion.bias(3);
 
-            cal.level_and_damp_head(j, root);
+            cal.level_and_damp_head(j);
             for (size_t i = 0; i < j.size(); ++i) {
                 std::printf(i ? ",[" : "[");
                 num(j[i].x); std::printf(","); num(j[i].y); std::printf(","); num(j[i].z);
                 std::printf("]");
             }
         } else {
-            const double root = r.next();
             std::array<Joint3D, lm::COUNT> w{};
             std::array<std::array<float, 3>, lm::COUNT> xyc{};
             StereoFrameResult st{};
@@ -129,7 +127,7 @@ inline int feed_calibration() {
             }
             cal.observe_blazepose_33(w, xyc, st);
             cal.scale_and_gain_33(w);
-            cal.level_and_damp_head_33(w, root);
+            cal.level_and_damp_head_33(w);
             for (size_t i = 0; i < w.size(); ++i) {
                 std::printf(i ? ",[" : "[");
                 num(w[i].pos.x); std::printf(","); num(w[i].pos.y); std::printf(","); num(w[i].pos.z);

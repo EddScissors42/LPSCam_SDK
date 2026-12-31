@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 from lpscam_sdk.constants import EYE_BOTH_SBS, EYE_LEFT, EYE_RIGHT
 from ui.theme import PALETTE
 from ui.widgets import (
+    CAMERA_OFF_TEXT,
     CameraPreviewCanvas,
     CardSectionHeader,
     DRIVER_MISSING_TEXT,
@@ -260,7 +261,7 @@ class PreviewPage(QWidget):
 
     def set_hardware_state(self, state: str) -> None:
         self._hw_state = str(state or "DISCONNECTED")
-        if self._hw_state in ("DISCONNECTED", "DRIVER_MISSING"):
+        if self._hw_state in ("DISCONNECTED", "DRIVER_MISSING", "OFF"):
             self._error_text = ""  # why an earlier start failed says nothing about this
         self._sync_controls_state()
 
@@ -300,6 +301,9 @@ class PreviewPage(QWidget):
         if self._hw_state == "DRIVER_MISSING":
             self.pill_stream.set_tone("warn", "Driver Needed")
             self.canvas.clear_frame(*DRIVER_MISSING_TEXT)
+        elif self._hw_state == "OFF":
+            self.pill_stream.set_tone("neutral", "Off")
+            self.canvas.clear_frame(*CAMERA_OFF_TEXT)
         elif self._hw_state == "DISCONNECTED":
             self.pill_stream.set_tone("neutral", "Disconnected")
             self.canvas.clear_frame(

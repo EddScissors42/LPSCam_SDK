@@ -317,7 +317,7 @@ class TestSkalitzCppParity(unittest.TestCase):
         self.assertLess(abs(cpp["root_sway_x"]), 0.005)
         # Right shoulder swinging at 3.6 rad/s produces real arms energy & ~0 legs energy
         self.assertGreater(cpp["sr_rad_s"], 2.8)
-        self.assertGreater(cpp["arms_energy"], 0.15)
+        self.assertGreater(cpp["arms_energy"], 0.11)
         self.assertLess(cpp["legs_energy"], 0.01)
 
         if (LEGACY_SENSOR_DIR / "skalitz" / "kinematics" / "energy_scale.py").is_file():
@@ -522,6 +522,11 @@ class TestSkalitzCppParity(unittest.TestCase):
                 dt = 0.21
             dts.append(dt)
         seq[30][15][3] = 0.10       # left wrist missing for one frame -> EL articulation reads 0
+        for t in range(36, 42):     # Inferred in both engines (completed legs are published at 0.25)
+            for j in (25, 26, 27, 28):
+                seq[t][j][3] = 0.29
+        for t in range(43, 48):     # Tracked in both
+            seq[t][16][3] = 0.39
         nums = [len(seq)]
         for dt, pose in zip(dts, seq, strict=True):
             nums += [dt] + _pose_numbers(pose)
@@ -531,6 +536,8 @@ class TestSkalitzCppParity(unittest.TestCase):
         self.assertLess(cpp[20]["energy_factor"], cpp[19]["energy_factor"])
         self.assertLess(cpp[21]["energy_factor"], cpp[20]["energy_factor"])
         self.assertLess(cpp[30]["rad_s"][1], cpp[29]["rad_s"][1])
+        for k in range(4, 8):       # six frames without that leg: only the smoothing is left (tau 0.22 s)
+            self.assertLess(cpp[41]["rad_s"][k], 0.45 * cpp[35]["rad_s"][k])
         if energy_meter is None:
             self.skipTest("LegacyPSCam_Sensor skalitz.kinematics.energy_meter not importable")
         meter = energy_meter.ArticulationEnergyMeter()

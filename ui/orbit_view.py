@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from ui.kinect_look import BONE_INFERRED_BGR, BONE_TRACKED_BGR, JOINT_TRACKED_BGR, KINECT_BONES
+from ui.room_cloud import PERSON_BGRA, RoomPoints
 
 STATE_NOT_TRACKED, STATE_INFERRED, STATE_TRACKED = 0, 1, 2
 AXIS_JOINTS = (4, 8, 6, 10, 7, 11)  # shoulders, wrists, hands
@@ -52,7 +53,9 @@ class OrbitView:
 
     def project(self, pts: np.ndarray, w: int, h: int) -> tuple[np.ndarray, np.ndarray]:
         """(N x 2 pixels, N view depths) of N x 3 points; depth <= 0.05 means behind the virtual camera."""
-        q = (np.asarray(pts, np.float64).reshape(-1, 3) - self.target) @ self.rotation().T
+        pts = np.asarray(pts).reshape(-1, 3)
+        kind = np.float32 if pts.dtype == np.float32 else np.float64   # room points are many, and good to a centimetre
+        q = (pts - self.target.astype(kind)) @ self.rotation().T.astype(kind)
         depth = q[:, 2] + self.dist
         f = 1.25 * h
         safe = np.where(depth > 0.05, depth, 1.0)
@@ -83,15 +86,24 @@ class SkeletonScene:
     def __init__(self):
         self.view = OrbitView()
         self._floor_y: Optional[float] = None
-        self._centred = False
+        self._grid_y = -1.0
+        self._centred = self._gliding = False
         self._blank: Optional[np.ndarray] = None
+        self._room: Optional[tuple] = None   # (what it was drawn for, picture)
 
     def reset(self) -> None:
         self.view.reset()
         self._centred = False
 
-    def _follow(self, bodies: Sequence[dict]) -> None:
-        """Keeps the bodies in the middle and the grid under the lowest foot, both slowly."""
+    def set_preset(self, name: str) -> None:
+        self.view.set_preset(name)
+        self._centred = False
+
+    def _follow(self, bodies: Sequence[dict], *, still: bool) -> None:
+        """
+        Keeps the bodies in the middle and the grid under the lowest foot, both slowly. `still`: the room is in view, so
+        it moves only when the bodies are 0.6 m off the middle, and the grid only when it is clearly wrong.
+        """
         centre = np.mean([b["joints"][0] for b in bodies], axis=0)  # hips: feet and raised hands both fit
         feet = min(float(b["joints"][list(FEET), 1].min()) for b in bodies)
         if not (np.isfinite(centre).all() and math.isfinite(feet)):
@@ -101,22 +113,30 @@ class SkeletonScene:
             self._floor_y = feet
             self._centred = True
         else:
-            self.view.target += 0.03 * (centre - self.view.target)
+            away = float(np.linalg.norm(centre - self.view.target))
+            self._gliding = still and away > (0.1 if self._gliding else 0.6)
+            if self._gliding or not still:
+                self.view.target += (0.08 if still else 0.03) * (centre - self.view.target)
             self._floor_y += (0.2 if feet < self._floor_y else 0.01) * (feet - self._floor_y)
+        if not still or abs(self._floor_y - self._grid_y) > 0.04:
+            self._grid_y = self._floor_y
 
     def render(self, bodies: Sequence[dict], *, width: int = 960, height: int = 600, axes: bool = False,
-               mirror: bool = True) -> np.ndarray:
+               mirror: bool = True, cloud: Optional[RoomPoints] = None) -> np.ndarray:
         if self._blank is None or self._blank.shape[:2] != (height, width):
             self._blank = np.full((height, width, 3), BACKGROUND_BGR, np.uint8)
         img = self._blank.copy()
         if bodies:
-            self._follow(bodies)
+            self._follow(bodies, still=cloud is not None)
         # Kinect +X is the left of the raw picture, so drawing it to the right already gives the mirrored view
-        flip = np.array((1.0 if mirror else -1.0, 1.0, 1.0))
+        flip = np.array((1.0 if mirror else -1.0, 1.0, 1.0), np.float32)
         keep = self.view.target.copy()
         self.view.target *= flip
         try:
-            self._draw_room(img, flip)
+            if cloud is None:
+                self._draw_room(img, flip)
+            else:
+                img = self._room_picture(img, flip, cloud)
             for body in sorted(bodies, key=lambda b: -float(b["joints"][1][2])):
                 self._draw_body(img, body, flip, axes, label=len(bodies) > 1)
         finally:
@@ -134,8 +154,32 @@ class SkeletonScene:
             if ok[i] and ok[n + i]:
                 cv2.line(img, pts[i], pts[n + i], colors[i % len(colors)], thick, cv2.LINE_AA)
 
+    def _room_picture(self, blank: np.ndarray, flip: np.ndarray, cloud: RoomPoints) -> np.ndarray:
+        """Grid and dots. New points come a few times per second and the skeleton 30 times, so the picture is kept."""
+        v = self.view
+        drawn_for = (id(cloud), blank.shape, v.yaw, v.pitch, v.dist, *v.target.tolist(), self._grid_y)
+        if self._room is None or self._room[0] != drawn_for:
+            self._draw_room(blank, flip)
+            bgra = cv2.cvtColor(blank, cv2.COLOR_BGR2BGRA)
+            self._draw_points(bgra, cloud.room * flip, cloud.room_bgra)
+            self._draw_points(bgra, cloud.person * flip, PERSON_BGRA)   # last: from the side a wall would hide them
+            self._room = (drawn_for, cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR), cloud)   # `cloud` kept: its id stays unique
+        return self._room[1].copy()
+
+    def _draw_points(self, img: np.ndarray, pts: np.ndarray, colors: np.ndarray) -> None:
+        """Dots of 2 x 2 pixels, far to near, on a BGRA picture. `colors`: BGRA as uint32, one for each point or one."""
+        h, w = img.shape[:2]
+        px, depth = self.view.project(pts, w, h)
+        ok = np.flatnonzero((depth > 0.15) & (px[:, 0] >= 0) & (px[:, 0] < w - 1) & (px[:, 1] >= 0) & (px[:, 1] < h - 1))
+        # Whole centimetres in 16 bits: numpy sorts those many times faster than floats
+        order = ok[np.argsort((-100.0 * np.minimum(depth[ok], 300.0)).astype(np.int16), kind="stable")]
+        at = px[order, 1].astype(np.int32) * w + px[order, 0].astype(np.int32)
+        # All four pixels of a dot before the next dot: a far one must not write over a near one
+        four = (at[:, None] + np.array((0, 1, w, w + 1), np.int32)).reshape(-1)
+        img.view(np.uint32).reshape(-1)[four] = np.repeat(colors[order], 4) if len(colors) > 1 else colors
+
     def _draw_room(self, img: np.ndarray, flip: np.ndarray) -> None:
-        y = -1.0 if self._floor_y is None else self._floor_y
+        y = self._grid_y
         xs, zs = np.arange(-2.0, 2.01, 0.5), np.arange(0.0, 4.51, 0.5)
         a = [(x, y, zs[0]) for x in xs] + [(xs[0], y, z) for z in zs]
         b = [(x, y, zs[-1]) for x in xs] + [(xs[-1], y, z) for z in zs]

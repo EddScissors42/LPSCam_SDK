@@ -230,7 +230,7 @@ class _Reference:
         )
 
     def run(self, f):
-        """Returns (hip-relative joints, root depth, ankles_in_frame)."""
+        """Returns (hip-relative joints, ankles_in_frame)."""
         cal = self.cal
         if f.reset:
             cal.reset()
@@ -249,7 +249,7 @@ class _Reference:
         cal.scale, cal.is_calibrated, cal.origin = saved
         root = cal.stereo_baseline_z if cal.stereo_baseline_z is not None else (mono if mono is not None else 2.2)
         ankles = legs and min(raw[14][3], raw[18][3]) >= 0.50 and max(f.ankle_y) <= 0.96
-        return [(p[0], p[1] - 1.0, p[2] - root) for p in out], root, ankles
+        return [(p[0], p[1] - 1.0, p[2] - root) for p in out], ankles
 
 
 class _LineTrace:
@@ -282,8 +282,8 @@ class _LineTrace:
 
 def _numbers(frames, refs, switches=(1, 1, 1), seed=None):
     nums = [0, *switches, 0 if seed is None else 1, seed or 0.0, len(frames)]
-    for f, (_out, root, ankles) in zip(frames, refs, strict=True):
-        nums += [f.reset, ankles, f.hips, root, f.dt]
+    for f, (_out, ankles) in zip(frames, refs, strict=True):
+        nums += [f.reset, ankles, f.hips, f.dt]
         for p in f.pose:
             nums += p
         for j in range(25):
@@ -316,7 +316,7 @@ class CalibrationPortTests(unittest.TestCase):
                            int(c._pitch_seeded_from_room), -1.0 if c._last_raw_torso_z is None else c._last_raw_torso_z))
         cpp = _feed(_numbers(frames, refs, (height, 1, pitch), seed))
         self.assertEqual(len(cpp), len(frames))
-        for t, (got, (want, _root, _a), st) in enumerate(zip(cpp, refs, states, strict=True)):
+        for t, (got, (want, _a), st) in enumerate(zip(cpp, refs, states, strict=True)):
             where = f"{name} frame {t}"
             for key, v in zip(("scale", "tier", "samples", "pitch", "lean", "seeded", "torso_z"), st, strict=True):
                 self.assertAlmostEqual(got[key], v, delta=TOL, msg=f"{where} {key}")
@@ -387,7 +387,7 @@ class CalibrationPortTests(unittest.TestCase):
     def test_all_switches_off_is_identity_and_depth_switch_is_depth_only(self):
         rng = random.Random(9)
         frames = _scenario_tilt_mono(rng, n=60)
-        fake = [(None, 2.0, True)] * len(frames)
+        fake = [(None, True)] * len(frames)
         off = _feed(_numbers(frames, fake, (0, 0, 0)))
         no_depth = _feed(_numbers(frames, fake, (1, 0, 0)))
         on = _feed(_numbers(frames, fake, (1, 1, 0)))
@@ -447,10 +447,9 @@ class CalibrationPortTests(unittest.TestCase):
             frames25.append(_frame(k25, st25))
         return frames33, frames25
 
-    def _numbers33(self, frames33, roots, switches=(1, 1, 1)):
+    def _numbers33(self, frames33, switches=(1, 1, 1)):
         nums = [1, *switches, 0, 0.0, len(frames33)]
-        for (w, st), root in zip(frames33, roots, strict=True):
-            nums += [root]
+        for w, st in frames33:
             for p in w:
                 nums += p
             nums += [0.5, 0.9] * 33
@@ -466,9 +465,9 @@ class CalibrationPortTests(unittest.TestCase):
         for f in frames25:
             refs.append(ref.run(f))
             pitches.append(ref.cal.camera_pitch_rad)
-        cpp = _feed(self._numbers33(frames33, [r[1] for r in refs]))
+        cpp = _feed(self._numbers33(frames33))
         self.assertGreater(abs(pitches[-1]), 0.05)
-        for t, (got, (want, _r, _a)) in enumerate(zip(cpp, refs, strict=True)):
+        for t, (got, (want, _a)) in enumerate(zip(cpp, refs, strict=True)):
             self.assertAlmostEqual(got["pitch"], pitches[t], delta=TOL)
             head_z = ((got["j"][7][2] + got["j"][8][2]) * 0.5 + got["j"][0][2]) * 0.5
             self.assertAlmostEqual(head_z, want[3][2], delta=TOL, msg=f"head t={t}")
@@ -482,15 +481,13 @@ class CalibrationPortTests(unittest.TestCase):
 
     def test_non_finite_input_never_poisons_state(self):
         frames33, _ = self._pose33_frames(random.Random(8), 60)
-        roots = [2.2] * 60
         for t in range(20, 30):
             w, st = frames33[t]
             for lj in (0, 7, 11, 24, 27) if t % 2 else range(33):
                 w[lj][t % 4] = (math.nan, math.inf, -math.inf)[t % 3]
             for lj in list(st):
                 st[lj] = (math.nan, math.inf, math.nan)
-            roots[t] = math.nan
-        cpp = _feed(self._numbers33(frames33, roots))
+        cpp = _feed(self._numbers33(frames33))
         self.assertEqual(len(cpp), 60)
         for t, fr in enumerate(cpp):
             self.assertTrue(all(math.isfinite(fr[k]) for k in ("scale", "pitch", "lean", "torso_z", "gain")), msg=str(t))

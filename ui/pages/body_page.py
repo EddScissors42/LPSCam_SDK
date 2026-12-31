@@ -4,7 +4,8 @@ Automatically activates `LPSCam_EnableBodyTracking(True)` when entered and disab
 immediately when leaving the tab so AI/GPU/CPU AI usage is 0% outside this page.
 
 Renders a clean privacy-friendly view in the look of Kinect Studio's depth image: ONLY the player's silhouette
-and the 25 Kinect v2 joints a game gets from LPSCam_ReadKinectBodies (no raw RGB camera image behind it).
+and the 25 Kinect v2 joints a game gets from LPSCam_ReadKinectBodies, plus the measured room as dots in the 3D view
+(no raw RGB camera image behind it).
 """
 from __future__ import annotations
 
@@ -25,11 +26,12 @@ from PySide6.QtWidgets import (
 from ui.body_inspector import BodyInspector
 from ui.kinect_look import BONE_INFERRED_BGR, BONE_TRACKED_BGR, JOINT_TRACKED_BGR, KINECT_BONES
 from ui.orbit_view import SkeletonScene
+from ui.room_cloud import RoomPoints
 from ui.theme import PALETTE
 from ui.widgets import (
     CameraPreviewCanvas,
     CardSectionHeader,
-    DRIVER_MISSING_TEXT,
+    IDLE_TEXTS,
     SegmentedControl,
     SettingRow,
     StatusPill,
@@ -401,7 +403,7 @@ class BodyPage(QWidget):
         self._on_display_option_changed = on_display_option_changed
 
         self._active = False
-        self._driver_missing = False
+        self._idle_text: Optional[tuple[str, str]] = None
         self._starting = False
         self._error_text = ""
         self._theme_widgets = []
@@ -440,7 +442,8 @@ class BodyPage(QWidget):
         self.seg_view = SegmentedControl(
             ["2D", "3D"],
             tooltips=["Silhouette and skeleton from the front",
-                      "Drag to turn, wheel to zoom, double click to reset. Shows depth errors the front view hides."],
+                      "Drag to turn, wheel to zoom, double click to reset. Shows depth errors the front view hides.\n"
+                      "Room Points draws the room around the skeleton."],
             font_heading=self.font_heading,
             parent=self,
         )
@@ -530,6 +533,12 @@ class BodyPage(QWidget):
         row_overlays.control_layout.addWidget(self.lbl_radar_tag)
         row_overlays.control_layout.addWidget(self.chk_depth_radar)
 
+        self.lbl_room_tag = QLabel("Room Points", row_overlays)
+        self.chk_room = ToggleSwitch("", row_overlays)
+        self.chk_room.setToolTip("What both lenses measure around you, as dots. Plain walls stay empty: they give nothing to compare.")
+        row_overlays.control_layout.addWidget(self.lbl_room_tag)
+        row_overlays.control_layout.addWidget(self.chk_room)
+
         self.lbl_mirror_tag = QLabel("Mirror", row_overlays)
         self.chk_mirror = ToggleSwitch("", row_overlays)
         self.chk_mirror.setChecked(True)
@@ -541,10 +550,12 @@ class BodyPage(QWidget):
             self.chk_skeleton.toggled.connect(lambda _v: self._on_display_option_changed())
             self.chk_silhouette.toggled.connect(lambda _v: self._on_display_option_changed())
             self.chk_depth_radar.toggled.connect(lambda _v: self._on_display_option_changed())
+            self.chk_room.toggled.connect(lambda _v: self._on_display_option_changed())
             self.chk_mirror.toggled.connect(lambda _v: self._on_display_option_changed())
 
         self._theme_widgets.extend(
-            [self.seg_view, self.chk_inspector, row_overlays, self.chk_skeleton, self.chk_silhouette, self.chk_depth_radar, self.chk_mirror]
+            [self.seg_view, self.chk_inspector, row_overlays, self.chk_skeleton, self.chk_silhouette, self.chk_depth_radar, self.chk_room,
+             self.chk_mirror]
         )
         ctrl_lay.addWidget(row_overlays)
 
@@ -572,8 +583,9 @@ class BodyPage(QWidget):
         layout.addWidget(self.inspector)
 
         self.scene = SkeletonScene()
+        self._show_layers_of_view()
         for key in ("front", "side", "top"):
-            self.btn_views[key].clicked.connect(lambda _c=False, k=key: self._change_view(lambda: self.scene.view.set_preset(k)))
+            self.btn_views[key].clicked.connect(lambda _c=False, k=key: self._change_view(lambda: self.scene.set_preset(k)))
         self.btn_views["axes"].toggled.connect(lambda _on: self._notify_display())
         self.canvas.orbited.connect(lambda dx, dy: self._change_view(lambda: self.scene.view.orbit(dx, dy)))
         self.canvas.zoomed.connect(lambda steps: self._change_view(lambda: self.scene.view.zoom(steps)))
@@ -589,13 +601,17 @@ class BodyPage(QWidget):
     def needs_kinect_frames(self) -> bool:
         return self.is_3d() or self.inspector_enabled()
 
-    def render_3d(self, kinect_frame: Optional[dict]) -> np.ndarray:
+    def show_room_points(self) -> bool:
+        return self.is_3d() and self.chk_room.isChecked()
+
+    def render_3d(self, kinect_frame: Optional[dict], cloud: Optional[RoomPoints] = None) -> np.ndarray:
         aspect = self.canvas.width() / max(1, self.canvas.height())  # fill the canvas: no side bars
         return self.scene.render(
             (kinect_frame or {}).get("bodies") or (),
             width=int(min(1500, max(600, 600 * aspect))),
             axes=self.btn_views["axes"].isChecked(),
             mirror=self.is_mirror_enabled(),
+            cloud=cloud,
         )
 
     def _notify_display(self) -> None:
@@ -608,11 +624,16 @@ class BodyPage(QWidget):
 
     def _on_view_changed(self, _index: int) -> None:
         self.canvas.set_interactive(self.is_3d())
-        for w in (self.chk_skeleton, self.chk_silhouette, self.chk_depth_radar):
-            w.setEnabled(not self.is_3d())  # these layers belong to the 2D view
+        self._show_layers_of_view()
         self.view_bar.setVisible(self.is_3d())
         self._place_view_bar()
         self._notify_display()
+
+    def _show_layers_of_view(self) -> None:
+        for w in (self.lbl_skel_tag, self.chk_skeleton, self.lbl_sil_tag, self.chk_silhouette, self.lbl_radar_tag, self.chk_depth_radar):
+            w.setVisible(not self.is_3d())
+        for w in (self.lbl_room_tag, self.chk_room):
+            w.setVisible(self.is_3d())
 
     def _on_inspector_toggled(self, on: bool) -> None:
         self.controls_card.setVisible(not on)
@@ -670,8 +691,8 @@ class BodyPage(QWidget):
             self.pill_bodies.set_tone("neutral", "Bodies: 0")
             self.pill_depth.set_tone("neutral", "Distance: --")
             self.pill_energy.set_tone("neutral", "Energy: 0%")
-            if self._driver_missing:
-                self.canvas.clear_frame(*DRIVER_MISSING_TEXT)
+            if self._idle_text:
+                self.canvas.clear_frame(*self._idle_text)
             else:
                 self.canvas.clear_frame(
                     "Body Tracking Idle",
@@ -679,9 +700,9 @@ class BodyPage(QWidget):
                 )
 
     def set_hardware_state(self, state: str) -> None:
-        missing = state == "DRIVER_MISSING"
-        if missing != self._driver_missing:
-            self._driver_missing = missing
+        text = IDLE_TEXTS.get(state)
+        if text != self._idle_text:
+            self._idle_text = text
             if not (self._starting or self._active or self._error_text):
                 self.set_active_state(False)
 
@@ -713,7 +734,7 @@ class BodyPage(QWidget):
                 )
                 energy_txt = " · ".join(f"P{_slot_number(b)} {e}%" for b, e in zip(ordered, energy, strict=True))
             self.pill_depth.set_tone("ok" if n_stereo > 0 else "neutral", f"Distance: {depth_txt} · {d_tag}")
-            self.pill_energy.set_tone("ok" if max(energy) >= 35 else "neutral", f"Energy: {energy_txt}")
+            self.pill_energy.set_tone("ok" if max(energy) >= 26 else "neutral", f"Energy: {energy_txt}")
         else:
             self.pill_bodies.set_tone("neutral", "Bodies: 0")
             self.pill_depth.set_tone("neutral", "Distance: --")
@@ -735,6 +756,7 @@ class BodyPage(QWidget):
         self.lbl_skel_tag.setStyleSheet(tag_css)
         self.lbl_sil_tag.setStyleSheet(tag_css)
         self.lbl_radar_tag.setStyleSheet(tag_css)
+        self.lbl_room_tag.setStyleSheet(tag_css)
         self.lbl_mirror_tag.setStyleSheet(tag_css)
         self.lbl_inspector_tag.setStyleSheet(tag_css)
         self.view_bar.setStyleSheet(

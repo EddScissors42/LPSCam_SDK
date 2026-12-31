@@ -3,7 +3,7 @@
  *
  * Port of `skalitz.kinematics.calibration.SkeletonCalibrator` as PlayerSlot runs it (`_anchor_and_calibrate` then
  * `transform`), without the disk room profile. The stereo limb fusion that Python runs inside `transform` stays in
- * limb_depth_fusion.hpp and the room distance tracker is not here: the absolute root depth is an input.
+ * limb_depth_fusion.hpp and the room distance tracker is not here: everything, head depth included, is relative to the hips.
  *
  * Frame: metres, hip-relative, +Y up, +Z away from the camera. The sign of X does not matter (every use of X is a
  * distance or an absolute difference, and X is only scaled), so both the Kinect-25 Python frame (X mirrored) and
@@ -54,7 +54,6 @@ public:
     static constexpr double kDepthGain          = 0.78;
     static constexpr double kTorsoDepthFactor   = 0.72;
     static constexpr double kHeadDepthFactor    = 0.15;
-    static constexpr double kHeadZLeashM        = 0.12;
     static constexpr double kLeanMix            = 0.30;
     static constexpr double kMaxPitchRad        = 0.384;   // applied tilt limit (~22 deg)
     static constexpr double kRejectPitchRad     = 0.454;   // a larger reading is a bend, not a tilt (~26 deg)
@@ -95,8 +94,8 @@ public:
         scale_ = kDefaultScale;
         origin_ = {};
         scale_samples_ = 0;
-        has_head_z_ = false;
-        head_z_ = 0.0;
+        has_head_dz_ = false;
+        head_dz_ = 0.0;
         lean_ = 0.0;
         has_raw_torso_z_ = false;
         raw_torso_z_ = 0.0;
@@ -127,7 +126,7 @@ public:
     /* Depth gains, stereo torso lean and head depth damping together. */
     void set_depth_gain_enabled(bool on) {
         depth_enabled_ = on;
-        if (!on) has_head_z_ = false;   // re-enabling starts from the live head, not from an old one
+        if (!on) has_head_dz_ = false;  // re-enabling starts from the live head, not from an old one
     }
     void set_pitch_leveling_enabled(bool on) { pitch_enabled_ = on; }
     bool height_scale_enabled() const { return height_enabled_; }
@@ -230,13 +229,10 @@ public:
         }
     }
 
-    /*
-     * Last step, after the limb fusion. `root_depth_m` is the absolute hip depth published this frame (Python
-     * baseline_z): the damped head is an absolute depth, so a step of the whole body moves it under the leash.
-     */
-    void level_and_damp_head(Joints25& joints, double root_depth_m) {
+    /* Last step, after the limb fusion. */
+    void level_and_damp_head(Joints25& joints) {
         for (Joint& p : joints) level_point(p.y, p.z);
-        if (depth_enabled_) joints[kHead].z = damp_head(root_depth_m);
+        if (depth_enabled_) joints[kHead].z = damp_head();
     }
 
     // --------------------------------------------------------------------------------- BlazePose-33 adapters
@@ -280,13 +276,13 @@ public:
      * Step 4 on all 33 landmarks. The face (0..10) moves rigidly in depth so that the Kinect Head built from it
      * (mean of the ear centre and the nose) sits exactly at Python's damped head depth.
      */
-    void level_and_damp_head_33(std::array<Joint3D, lm::COUNT>& world, double root_depth_m) {
+    void level_and_damp_head_33(std::array<Joint3D, lm::COUNT>& world) {
         for (int i = 0; i < lm::COUNT; ++i) {
             Vec3& p = world[static_cast<size_t>(i)].pos;
             if (finite(p)) level_point(p.y, p.z);
         }
         if (!depth_enabled_) return;
-        const double target = damp_head(root_depth_m);
+        const double target = damp_head();
         const Vec3& nose = world[lm::NOSE].pos;
         const Vec3& el = world[lm::LEFT_EAR].pos;
         const Vec3& er = world[lm::RIGHT_EAR].pos;
@@ -653,20 +649,19 @@ private:
         z = -ry * frame_.sin_p + rz * frame_.cos_p;
     }
 
-    /* Damped head depth relative to the root. */
-    double damp_head(double root_depth_m) {
-        if (std::isfinite(root_depth_m)) last_root_z_ = root_depth_m;
-        const double base = last_root_z_;
-        const double target = base + frame_.head_dz;
-        if (!has_head_z_) {
-            head_z_ = target;
-            has_head_z_ = true;
+    /*
+     * Damped head depth relative to the hips. Held at an absolute depth, the head took the body's sway backwards once
+     * the root sway filter steadied the body (18 cm over the hips and back with only the arms moving).
+     */
+    double damp_head() {
+        if (!has_head_dz_) {
+            head_dz_ = frame_.head_dz;
+            has_head_dz_ = true;
         } else {
-            const double diff = target - head_z_;
-            if (std::fabs(diff) > 0.025) head_z_ += 0.08 * std::clamp(diff, -0.015, 0.015);
-            head_z_ = std::clamp(head_z_, base - kHeadZLeashM, base + kHeadZLeashM);
+            const double diff = frame_.head_dz - head_dz_;
+            if (std::fabs(diff) > 0.025) head_dz_ += 0.08 * std::clamp(diff, -0.015, 0.015);
         }
-        return head_z_ - base;
+        return head_dz_;
     }
 
     bool   height_enabled_ = true;
@@ -682,9 +677,8 @@ private:
     Vec3   origin_{};
     int    scale_samples_ = 0;
 
-    bool   has_head_z_ = false;
-    double head_z_ = 0.0;
-    double last_root_z_ = 2.0;
+    bool   has_head_dz_ = false;
+    double head_dz_ = 0.0;
     double lean_ = 0.0;
     bool   has_raw_torso_z_ = false;
     double raw_torso_z_ = 0.0;

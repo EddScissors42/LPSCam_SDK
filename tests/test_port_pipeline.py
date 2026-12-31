@@ -130,6 +130,11 @@ class TestPipelinePort(unittest.TestCase):
     def test_live_path(self):
         """What the parity stream cannot see (native/skalitz_cpp/parity/pipeline_checks.hpp)."""
         r = _run_cli(parity_exe(), "--test-pipeline-live")
+        # The energy meter counts what a game gets as Tracked: held through a blur, never the completed legs
+        self.assertGreater(r["energy_clean"], 0.5)
+        self.assertAlmostEqual(r["energy_dips"] / r["energy_clean"], 1.0, delta=0.08)
+        self.assertEqual(r["energy_hidden_legs"], 0.0)
+        self.assertGreater(r["energy_their_arms"], 0.5)
         # Nothing matches in the stereo pair: the depth still follows the dancer
         self.assertLess(r["flat_depth_rel_err"], 0.12)      # the backend's first estimate is 8 % off
         # Stereo lost on the way from 1.6 m to 2.6 m: followed by apparent size, no jump, and stereo takes over again

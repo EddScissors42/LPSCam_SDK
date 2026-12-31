@@ -56,21 +56,27 @@ def brightness_difference(right_bgr: np.ndarray, left_bgr: np.ndarray) -> float:
     return (l - r) / max(1.0, r)
 
 
-def compute_depth(right_bgr: np.ndarray, left_bgr: np.ndarray, v_offset_px: float = 0.0) -> np.ndarray:
-    """Distance in metres on a GRID_H x GRID_W grid of the right lens picture (0 = unknown)."""
-    r = _CLAHE.apply(_grey(right_bgr, GRID_W, GRID_H))
-    l = _CLAHE.apply(_grey(left_bgr, GRID_W, GRID_H))
+def compute_depth(right_bgr: np.ndarray, left_bgr: np.ndarray, v_offset_px: float = 0.0, *,
+                  width: int = GRID_W) -> np.ndarray:
+    """
+    Distance in metres on a grid of the right lens picture (0 = unknown), GRID_W x GRID_H unless `width` (a multiple of
+    GRID_W) asks for a finer one.
+    """
+    fine = width // GRID_W
+    height, max_disparity, min_disparity = GRID_H * fine, MAX_DISPARITY * fine, MIN_DISPARITY * fine
+    r = _CLAHE.apply(_grey(right_bgr, width, height))
+    l = _CLAHE.apply(_grey(left_bgr, width, height))
     if abs(v_offset_px) > 0.2:
-        shift = np.float32([[1, 0, 0], [0, 1, v_offset_px * GRID_H / 800.0]])
-        l = cv2.warpAffine(l, shift, (GRID_W, GRID_H), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+        shift = np.float32([[1, 0, 0], [0, 1, v_offset_px * height / 800.0]])
+        l = cv2.warpAffine(l, shift, (width, height), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                            borderMode=cv2.BORDER_REPLICATE)
     # Extra columns on the left: the matcher cannot answer for the first MAX_DISPARITY ones
-    r, l = (cv2.copyMakeBorder(g, 0, 0, MAX_DISPARITY, 0, cv2.BORDER_CONSTANT) for g in (r, l))
-    sgbm = cv2.StereoSGBM_create(0, MAX_DISPARITY, 5, 200, 800, uniquenessRatio=8, speckleWindowSize=60, speckleRange=2,
+    r, l = (cv2.copyMakeBorder(g, 0, 0, max_disparity, 0, cv2.BORDER_CONSTANT) for g in (r, l))
+    sgbm = cv2.StereoSGBM_create(0, max_disparity, 5, 200, 800, uniquenessRatio=8, speckleWindowSize=60, speckleRange=2,
                                  mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
-    disp = sgbm.compute(r, l)[:, MAX_DISPARITY:].astype(np.float32) / 16.0
-    fb = STEREO_FB_1280 * GRID_W / 1280.0
-    return np.where(disp >= MIN_DISPARITY, fb / np.maximum(disp, MIN_DISPARITY), 0.0).astype(np.float32)
+    disp = sgbm.compute(r, l)[:, max_disparity:].astype(np.float32) / 16.0
+    fb = STEREO_FB_1280 * width / 1280.0
+    return np.where(disp >= min_disparity, fb / np.maximum(disp, min_disparity), 0.0).astype(np.float32)
 
 
 def colorize_depth(depth_m: np.ndarray, width: int = 960, height: int = 600) -> np.ndarray:
@@ -113,15 +119,28 @@ def lens_verdict(v_offset: Optional[float], brightness: float, coverage: float) 
     return "ok", f"Lenses match ({abs(v_offset):.1f} px)"
 
 
-class StereoDepthWorker:
-    """Reads both lenses and computes the depth picture about `rate_hz` times per second, off the UI thread."""
+def depth_view(right_bgr: np.ndarray, left_bgr: np.ndarray, v_offset: Optional[float]) -> dict:
+    """What the Depth view of Camera Preview shows."""
+    depth = compute_depth(right_bgr, left_bgr, v_offset or 0.0)
+    return {
+        "depth_m": depth,
+        "coverage": float((depth > 0.0).mean()),
+        "v_offset_px": v_offset,
+        "brightness": brightness_difference(right_bgr, left_bgr),
+    }
 
-    def __init__(self, read_stereo: Callable[[], object], rate_hz: float = 10.0):
+
+class StereoDepthWorker:
+    """Reads both lenses and runs `compute` on them about `rate_hz` times per second, off the UI thread."""
+
+    def __init__(self, read_stereo: Callable[[], object], rate_hz: float = 10.0,
+                 compute: Callable[[np.ndarray, np.ndarray, Optional[float]], object] = depth_view):
         self._read = read_stereo
+        self._compute = compute
         self._period = 1.0 / rate_hz
         self._stop = threading.Event()
         self._lock = threading.Lock()
-        self._latest: Optional[dict] = None
+        self._latest: Optional[object] = None
         self._thread = threading.Thread(target=self._run, name="LPSCamDepthView", daemon=True)
         self._thread.start()
 
@@ -140,20 +159,14 @@ class StereoDepthWorker:
                         if new is not None:
                             v_offset = new if v_offset is None else 0.7 * v_offset + 0.3 * new
                         next_offset = t0 + 1.0
-                    depth = compute_depth(right, left, v_offset or 0.0)
-                    result = {
-                        "depth_m": depth,
-                        "coverage": float((depth > 0.0).mean()),
-                        "v_offset_px": v_offset,
-                        "brightness": brightness_difference(right, left),
-                    }
+                    result = self._compute(right, left, v_offset)
                     with self._lock:
                         self._latest = result
             except Exception:
                 pass  # a frame lost while the camera closes; the next one starts clean
             self._stop.wait(max(0.005, self._period - (time.monotonic() - t0)))
 
-    def take(self) -> Optional[dict]:
+    def take(self) -> Optional[object]:
         """The newest result, once."""
         with self._lock:
             result, self._latest = self._latest, None
@@ -169,6 +182,7 @@ __all__ = [
     "brightness_difference",
     "colorize_depth",
     "compute_depth",
+    "depth_view",
     "draw_depth_legend",
     "lens_verdict",
     "vertical_offset_px",

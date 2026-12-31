@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLay
 from lpscam_sdk.diagnostics import MIN_LUMA_OK
 from ui.room_view import AdviceHold, RoomMapWidget, room_advice
 from ui.theme import PALETTE
-from ui.widgets import DRIVER_MISSING_TEXT, SettingRow, StatusPill
+from ui.widgets import IDLE_TEXTS, SettingRow, StatusPill
 
 
 class RoomPage(QWidget):
@@ -35,7 +35,7 @@ class RoomPage(QWidget):
         self._luma: Optional[float] = None
         self._hold = AdviceHold()
         self._idle = True
-        self._driver_missing = False
+        self._idle_text: Optional[tuple[str, str]] = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 2, 4, 0)
@@ -110,15 +110,15 @@ class RoomPage(QWidget):
             self.map.set_message("Room Setup Unavailable", error_text)
         else:
             self.pill_state.set_tone("neutral", "Idle")
-            if self._driver_missing:
-                self.map.set_message(*DRIVER_MISSING_TEXT)
+            if self._idle_text:
+                self.map.set_message(*self._idle_text)
             else:
                 self.map.set_message("Room Setup", "Connect your PlayStation 4 Camera to start.")
 
     def set_hardware_state(self, state: str) -> None:
-        missing = state == "DRIVER_MISSING"
-        if missing != self._driver_missing:
-            self._driver_missing = missing
+        text = IDLE_TEXTS.get(state)
+        if text != self._idle_text:
+            self._idle_text = text
             if self._idle:
                 self.set_active_state(False)
 

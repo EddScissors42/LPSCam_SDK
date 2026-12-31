@@ -229,6 +229,13 @@ class DiagnosticsPage(QWidget):
         if not self._mode and time.monotonic() - self._full_at > 300.0:  # keeps the results of a recent full check
             self._start("quick")
 
+    def set_camera_allowed(self, on: bool) -> None:
+        """The camera button of the window: off also ends a full check, which has a camera session of its own."""
+        if not on and self._mode == "full":
+            self.cancel()
+        self.btn_run.setEnabled(on)
+        self.btn_run.setToolTip("" if on else "Turn the camera on to run the full check")
+
     def cancel(self) -> None:
         """Drops the current run. A stream test stops within some milliseconds and emits camera_released."""
         if self._mode:

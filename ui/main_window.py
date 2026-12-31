@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QPushButton,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -52,6 +53,7 @@ from ui.icons import (
 from ui.pages import BodyPage, DiagnosticsPage, PreviewPage, RoomPage, SettingsPage
 from ui.pages.body_page import render_body_canvas
 from ui.pages.preview_page import transform_preview_frame
+from ui.room_cloud import RoomCloud, RoomPoints
 from ui.stereo_view import StereoDepthWorker, colorize_depth, draw_depth_legend, lens_verdict
 from ui.styles import build_main_stylesheet
 from ui.theme import (
@@ -122,6 +124,7 @@ class LPSCamSDKWindow(QMainWindow):
         self._preview_generation = 0
         self._preview_failed_once = False
         self._body_failed_once = False
+        self._camera_on = True  # the button in the sidebar; off = this window never opens the camera
         self._active_page = initial_page if initial_page in _PAGE_INDEX else "preview"
         # True while the full-window Settings page is shown (root_stack index 1): frame polling is paused
         self._settings_open = False
@@ -142,6 +145,8 @@ class LPSCamSDKWindow(QMainWindow):
         self._starting_backend: Optional[object] = None
         self._next_luma_t = 0.0
         self._depth_worker: Optional[StereoDepthWorker] = None
+        self._depth_kind = ""  # what it computes: "map" (Camera Preview) or "room" (Body Tracking, 3D)
+        self._room_points: Optional[RoomPoints] = None
         self._fps_frames = 0
         self._fps_t0 = time.monotonic()
         self._fps_display = 0.0
@@ -380,6 +385,14 @@ class LPSCamSDKWindow(QMainWindow):
 
         lay.addStretch()
 
+        self.btn_camera = QPushButton("Turn Camera Off", self.sidebar_frame)
+        self.btn_camera.setProperty("class", "btn_secondary")
+        self.btn_camera.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_camera.setToolTip("Only for this window: a game that is using the camera keeps it")
+        self.btn_camera.clicked.connect(lambda: self.set_camera_on(not self._camera_on))
+        lay.addWidget(self.btn_camera)
+        lay.addSpacing(12)
+
         self.sidebar_footer_div = QFrame(self.sidebar_frame)
         self.sidebar_footer_div.setFrameShape(QFrame.Shape.HLine)
         lay.addWidget(self.sidebar_footer_div)
@@ -488,7 +501,9 @@ class LPSCamSDKWindow(QMainWindow):
         now = time.monotonic()
         if arrived:
             self._last_data_t = now
-            self._no_data_shown = False
+            if self._no_data_shown:
+                self._no_data_shown = False
+                self._sync_depth_view()
         elif now - self._last_data_t > _RESTART_AFTER_S:
             self.stop_preview()
             self.start_preview()
@@ -501,6 +516,7 @@ class LPSCamSDKWindow(QMainWindow):
             else:
                 self._last_body_frame = self._last_body_mask = self._last_kinect_frame = None
                 self._body_view.set_starting_state(text[1])
+                self._sync_depth_view()   # without the silhouette the room points would learn the player
 
     def _resume_polling(self) -> None:
         if self._backend is not None and not self.timer_preview.isActive():
@@ -549,8 +565,6 @@ class LPSCamSDKWindow(QMainWindow):
                 self._body_canvas_dirty = True
             elif self._is_starting_preview or self._is_starting_body:
                 self._body_view.set_starting_state()
-        if target != "preview":
-            self._stop_depth_view()
         if prev_page == "diagnostics" and target != "diagnostics":
             self.diagnostics_page.cancel()  # a running test gives the camera back through camera_released
 
@@ -567,7 +581,6 @@ class LPSCamSDKWindow(QMainWindow):
                 except Exception:
                     pass
                 self._reset_fps()
-                self._sync_depth_view()
             else:
                 self._maybe_auto_start_stream()
         else:  # Body Tracking or Room Setup
@@ -581,6 +594,7 @@ class LPSCamSDKWindow(QMainWindow):
                 self._maybe_enable_body_tracking()
             else:
                 self._maybe_auto_start_stream()
+        self._sync_depth_view()
 
     @property
     def _body_view(self):
@@ -625,8 +639,7 @@ class LPSCamSDKWindow(QMainWindow):
             return
 
         self.settings_page.update_status(self._hw_status, self._drv_info)
-        for page in (self.preview_page, self.body_page, self.room_page):
-            page.set_hardware_state(state)
+        self._show_hardware_state()
 
         if state == "DISCONNECTED":
             self._preview_failed_once = False
@@ -636,11 +649,32 @@ class LPSCamSDKWindow(QMainWindow):
         elif self._active_page in _CAMERA_PAGES:
             self._maybe_auto_start_stream()
 
+    def _show_hardware_state(self) -> None:
+        state = str(self._hw_status.get("state") or "DISCONNECTED")
+        for page in (self.preview_page, self.body_page, self.room_page):
+            page.set_hardware_state(state if self._camera_on else "OFF")
+
+    def set_camera_on(self, on: bool) -> None:
+        """
+        Off: this window closes the camera and does not open it again by itself, on any page. LPSCamService turns the
+        camera and its light off when no other program is using it.
+        """
+        if on == self._camera_on or self._is_closing:
+            return
+        self._camera_on = on
+        self.btn_camera.setText("Turn Camera Off" if on else "Turn Camera On")
+        self._preview_failed_once = self._body_failed_once = False
+        if not on:
+            self.stop_preview()
+        self.diagnostics_page.set_camera_allowed(on)
+        self._show_hardware_state()
+        self._maybe_auto_start_stream()
+
     # =========================================================================
     # INSTANT AUTO-STARTING STREAM & ON-DEMAND BODY TRACKING
     # =========================================================================
     def _maybe_auto_start_stream(self) -> None:
-        if self._is_closing or self._active_page not in _CAMERA_PAGES or self.diagnostics_page.is_camera_busy():
+        if not self._camera_on or self._is_closing or self._active_page not in _CAMERA_PAGES or self.diagnostics_page.is_camera_busy():
             return
         if self._backend is not None:
             if self._active_page in _BODY_PAGES:
@@ -668,7 +702,7 @@ class LPSCamSDKWindow(QMainWindow):
             self._maybe_enable_body_tracking()
 
     def start_preview(self) -> None:
-        if self._is_closing or self._is_starting_preview or self._backend is not None:
+        if not self._camera_on or self._is_closing or self._is_starting_preview or self._backend is not None:
             return
         self._is_starting_preview = True
         self._preview_generation += 1
@@ -885,9 +919,11 @@ class LPSCamSDKWindow(QMainWindow):
         self._body_view.set_active_state(True)
         if self._active_page == "body":
             self._render_body_view()
+        self._sync_depth_view()
 
     def _on_body_display_option_changed(self) -> None:
         if self._active_page == "body" and self._body_tracking_active:
+            self._sync_depth_view()
             self._body_canvas_dirty = True
             if not self.body_page.is_3d():  # a drag sends more events than frames: the timer draws the 3D view
                 self._render_body_view()
@@ -900,9 +936,11 @@ class LPSCamSDKWindow(QMainWindow):
             badge = "3D · step in front of the camera"
         else:
             badge = f"3D · {self._body_fps_display:.1f} FPS · drag to turn"
-        self.body_page.canvas.set_frame_bgr(self.body_page.render_3d(kf), badge_text=badge)
+        self.body_page.canvas.set_frame_bgr(self.body_page.render_3d(kf, self._room_points), badge_text=badge)
 
     def _render_body_view(self) -> None:
+        if self._no_data_shown:   # the message stays until a body frame arrives
+            return
         if self.body_page.is_3d():
             self._render_body_3d()
             return
@@ -981,28 +1019,45 @@ class LPSCamSDKWindow(QMainWindow):
                 pass
             self._sync_depth_view()
 
+    def _wanted_depth_view(self) -> str:
+        if self._is_closing or self._settings_open or self.isMinimized() or not hasattr(self._backend, "read_stereo_frames"):
+            return ""
+        if self._active_page == "preview" and self.preview_page.is_depth_view():
+            return "map"
+        if self._active_page == "body" and self._body_tracking_active and not self._no_data_shown and self.body_page.show_room_points():
+            return "room"
+        return ""
+
     def _sync_depth_view(self) -> None:
-        """Runs the depth worker only while Camera Preview shows the depth map."""
-        backend = self._backend
-        wanted = (
-            backend is not None
-            and not self._is_closing
-            and not self._settings_open
-            and not self.isMinimized()
-            and self._active_page == "preview"
-            and self.preview_page.is_depth_view()
-            and hasattr(backend, "read_stereo_frames")
-        )
-        if not wanted:
-            self._stop_depth_view()
-        elif self._depth_worker is None:
-            self._depth_worker = StereoDepthWorker(backend.read_stereo_frames)  # type: ignore[union-attr]
+        """Runs the depth worker only while a page shows what it computes."""
+        wanted = self._wanted_depth_view()
+        if wanted == self._depth_kind:
+            return
+        self._stop_depth_view()
+        self._depth_kind = wanted
+        if wanted == "map":
+            self._depth_worker = StereoDepthWorker(self._backend.read_stereo_frames)  # type: ignore[union-attr]
+        elif wanted == "room":
+            cloud = RoomCloud()
+
+            def _points(right, left, v_offset) -> Optional[RoomPoints]:
+                mask = self._last_body_mask   # None = not known yet who is in the picture
+                return None if mask is None else cloud.update(right, left, v_offset or 0.0, mask)
+
+            self._depth_worker = StereoDepthWorker(
+                self._backend.read_stereo_frames,  # type: ignore[union-attr]
+                rate_hz=5.0,
+                compute=_points,
+            )
 
     def _stop_depth_view(self) -> None:
         worker, self._depth_worker = self._depth_worker, None
+        kind, self._depth_kind = self._depth_kind, ""
+        self._room_points = None
         if worker is not None:
             worker.stop()
-            self._reset_fps()
+            if kind == "map":   # back to the video of one lens
+                self._reset_fps()
 
     def _show_depth(self, result: dict) -> None:
         page = self.preview_page
@@ -1078,6 +1133,10 @@ class LPSCamSDKWindow(QMainWindow):
             if mk is not None:
                 self._last_body_mask = mk
                 updated = True
+            points = self._depth_worker.take() if self._depth_worker is not None else None
+            if points is not None:
+                self._room_points = points
+                updated = True
             if updated or self._body_canvas_dirty:
                 self._body_canvas_dirty = False
                 self._render_body_view()
@@ -1085,6 +1144,7 @@ class LPSCamSDKWindow(QMainWindow):
 
         if self._depth_worker is not None:
             result = self._depth_worker.take()
+            self._note_data(result is not None)
             if result is not None:
                 self._show_depth(result)
             return

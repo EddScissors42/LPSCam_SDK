@@ -57,6 +57,12 @@ DRIVER_MISSING_TEXT = (
     "Camera Driver Missing",
     "Run LPSCam SDK Setup again to install the PlayStation 4 Camera driver.",
 )
+CAMERA_OFF_TEXT = (
+    "Camera Off",
+    "This window is not using the camera. Turn it on with the button at the bottom left.",
+)
+# Hardware states that say why a page is empty ("OFF" is the button of this window, the others come from the probe)
+IDLE_TEXTS = {"DRIVER_MISSING": DRIVER_MISSING_TEXT, "OFF": CAMERA_OFF_TEXT}
 
 
 class SlidingStackedWidget(QStackedWidget):

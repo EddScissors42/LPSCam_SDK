@@ -124,6 +124,35 @@ inline int run() {
         std::printf(",\"stereo\":[%.6f,%.6f],\"lost\":[%.6f,%.6f],\"back\":%.6f,\"back_source\":%u,\"max_step\":%.6f",
                     seen, seen_x, lost, lost_x, back, r.out.depth_source, step);
     }
+    {   // Energy: a wrist that blurs for 100 ms once per second stays Tracked for a game, so it costs no energy
+        double sum[2] = {};
+        for (const int dips : { 0, 1 }) {
+            Run r;
+            for (int i = 0; i < 240; ++i) {
+                Man m;
+                m.arms_up = 0.22 * std::sin(2.0 * 3.14159265358979 * 1.2 * i * DT);
+                LPSCamBodySlot s = slot_of(m);
+                if (dips && i % 30 < 3) s.landmarks[lm::LEFT_WRIST].visibility = s.landmarks[lm::RIGHT_WRIST].visibility = 0.22f;
+                r.step(s);
+                if (i >= 90) sum[dips] += r.out.energy_raw / 150.0;
+            }
+        }
+        std::printf(",\"energy_clean\":%.6f,\"energy_dips\":%.6f", sum[0], sum[1]);
+    }
+    {   // Energy: legs completed by the body model add nothing, whatever the body does
+        Run r;
+        double legs = 0.0, arms = 0.0;
+        for (int i = 0; i < 150; ++i) {
+            Man m;
+            m.waist_up = true;
+            m.arms_up = 0.22 * std::sin(2.0 * 3.14159265358979 * 1.2 * i * DT);
+            m.cx = 0.1 * std::sin(2.0 * 3.14159265358979 * 0.7 * i * DT);
+            r.step(slot_of(m));
+            const auto& w = r.p->energy_meter().snapshot().per_joint_rad_s;
+            for (int k = 0; k < 4; ++k) { arms = (std::max)(arms, w[static_cast<size_t>(k)]); legs = (std::max)(legs, w[static_cast<size_t>(4 + k)]); }
+        }
+        std::printf(",\"energy_hidden_legs\":%.6f,\"energy_their_arms\":%.6f", legs, arms);
+    }
     {   // Waist-up framing
         Run r;
         Man m;

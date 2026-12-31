@@ -35,11 +35,11 @@ struct EnergyMeterSnapshotCpp {
  */
 class ArticulationEnergyMeterCpp {
 public:
-    static constexpr double kRefOmegaRadS = 4.5;
+    static constexpr double kRefOmegaRadS = 6.0;     // 100 % = every articulation at 6 rad/s
     static constexpr double kSmoothTauS   = 0.22;
     static constexpr double kDecayTauS    = 0.25;
     static constexpr double kMaxOmegaRadS = 18.0;
-    static constexpr double kMinConf      = 0.25;
+    static constexpr double kMinConf      = LPSCAM_KINECT_TRACKED_MIN_CONF;   // Tracked for a game (Python: 0.38, its DLL's limit)
     static constexpr double kMinDtS       = 0.008;  // Python MIN_DT_S: shorter frames are skipped
     static constexpr double kMaxDtS       = 0.20;   // Python MAX_DT_S: longer gaps decay instead of measuring
 
