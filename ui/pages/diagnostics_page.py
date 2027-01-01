@@ -94,6 +94,7 @@ class DiagnosticsPage(QWidget):
     """Page with the check list, the full test and the report."""
 
     camera_released = Signal()  # the stream test closed its camera session
+    back_requested = Signal()
     _quick_done = Signal(int, dict)
     _full_done = Signal(int, dict, object)
     _progress = Signal(int, float, str)
@@ -131,6 +132,8 @@ class DiagnosticsPage(QWidget):
 
         self._quick_done.connect(self._on_quick_done)
         self._full_at = -1e9  # when the last full check ended
+        self._camera_state = ""   # what the window sees now (set_camera_state)
+        self._checked_state = ""  # and what it was when the last run started
         self._full_done.connect(self._on_full_done)
         self._progress.connect(self._on_progress)
         self._build_ui()
@@ -144,6 +147,16 @@ class DiagnosticsPage(QWidget):
 
         hdr = QHBoxLayout()
         hdr.setContentsMargins(2, 0, 2, 0)
+        hdr.setSpacing(12)
+        self.btn_back = QPushButton("<", self)  # shown while the sidebar is not (no camera, see ui/main_window.py)
+        self.btn_back.setProperty("class", "btn_secondary")
+        self.btn_back.setFixedSize(38, 38)
+        self.btn_back.setToolTip("Back")
+        self.btn_back.setAccessibleName("Back")
+        self.btn_back.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_back.clicked.connect(self.back_requested)
+        self.btn_back.hide()
+        hdr.addWidget(self.btn_back, alignment=Qt.AlignmentFlag.AlignVCenter)
         title_col = QVBoxLayout()
         title_col.setSpacing(1)
         self.lbl_title = QLabel("Diagnostics", self)
@@ -226,7 +239,17 @@ class DiagnosticsPage(QWidget):
 
     def enter(self) -> None:
         """Called when the page is opened: quick checks, camera off."""
-        if not self._mode and time.monotonic() - self._full_at > 300.0:  # keeps the results of a recent full check
+        recent = time.monotonic() - self._full_at <= 300.0 and self._checked_state == self._camera_state
+        if not self._mode and not recent:  # keeps the results of a recent full check
+            self._start("quick")
+
+    def set_camera_state(self, state: str, *, on_screen: bool) -> None:
+        """
+        The camera came, went or is ready now: a list from before that is wrong. With the page on the screen the quick
+        checks run again at once, or when the full check that is running has ended (the window calls this on every probe).
+        """
+        self._camera_state = state
+        if on_screen and self._mode != "full" and self._checked_state != state:
             self._start("quick")
 
     def set_camera_allowed(self, on: bool) -> None:
@@ -270,6 +293,7 @@ class DiagnosticsPage(QWidget):
             return
         self._run_id += 1
         run_id = self._run_id
+        self._checked_state = self._camera_state
         self._cancel = threading.Event()
         cancel = self._cancel
         previous = self._worker
@@ -351,6 +375,7 @@ class DiagnosticsPage(QWidget):
             f"font-family: '{self.font_body}'; font-size: 12px; "
             f"color: {PALETTE['text_muted']}; background: transparent; border: none;")
         self.list_host.setStyleSheet("QWidget#checkList { background: transparent; }")
+        self.btn_back.setStyleSheet("padding: 0px 0px 2px 0px; font-size: 16px; font-weight: 700;")
         self.progress.setStyleSheet(
             "QProgressBar { background: transparent; border: none; }"
             f"QProgressBar::chunk {{ background-color: {PALETTE['ps_blue']}; }}")

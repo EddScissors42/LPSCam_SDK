@@ -5,6 +5,7 @@ Features:
 - Tab 1: Body Tracking (on-demand ONNX Runtime skeleton & silhouette via LPSCamService)
 - Tab 2: Room Setup (top-down map and placement advice, same on-demand body tracking)
 - Tab 3: Diagnostics (one-click check; releases the camera and only opens it for its own test)
+- Without a camera none of them: a full-window page says so, with Diagnostics as its only button
 - Full-window Settings page ("..." next to the version label slides the whole window to it, sidebar
   included; "<" or Esc slides back): General (read-only PlayStation 4 Camera driver status) and About.
   Driver install / repair / removal happen only in LPSCam SDK Setup (the installer).
@@ -50,7 +51,7 @@ from ui.icons import (
     generate_status_icons_pil,
     get_dropdown_arrow_url,
 )
-from ui.pages import BodyPage, DiagnosticsPage, PreviewPage, RoomPage, SettingsPage
+from ui.pages import BodyPage, DiagnosticsPage, NoCameraPage, PreviewPage, RoomPage, SettingsPage
 from ui.pages.body_page import render_body_canvas
 from ui.pages.preview_page import transform_preview_frame
 from ui.room_cloud import RoomCloud, RoomPoints
@@ -78,8 +79,14 @@ _PAGE_INDEX = {
 _BODY_PAGES = frozenset({"body", "room"})  # pages that run body tracking
 _CAMERA_PAGES = _BODY_PAGES | {"preview"}  # pages that keep the shared camera stream running
 
+_ROOT_SHELL, _ROOT_SETTINGS, _ROOT_NO_CAMERA = range(3)  # root_stack
+
 _NO_DATA_AFTER_S = 2.0
 _RESTART_AFTER_S = 6.0
+# How long the camera has to be gone for the page that says so: one look can miss it, and a camera that was loading its
+# firmware leaves the USB port for a moment before it comes back as a camera
+_UNPLUGGED_S = 1.0
+_BOOT_GAP_S = 5.0
 
 
 class LPSCamSDKWindow(QMainWindow):
@@ -128,6 +135,9 @@ class LPSCamSDKWindow(QMainWindow):
         self._active_page = initial_page if initial_page in _PAGE_INDEX else "preview"
         # True while the full-window Settings page is shown (root_stack index 1): frame polling is paused
         self._settings_open = False
+        self._no_camera = False  # no camera plugged in: NoCameraPage, or Diagnostics without the sidebar
+        self._gone_at = 0.0  # when a camera that stopped answering counts as unplugged
+        self._last_component = "preview"  # the page to show after Diagnostics without a camera
         self._hw_status: dict = {"state": "DISCONNECTED"}
         self._drv_info: dict = {}
         self._backend: Optional[object] = None
@@ -168,6 +178,10 @@ class LPSCamSDKWindow(QMainWindow):
         self.timer_preview.timeout.connect(self._poll_preview_frame)
 
         self._connect_signals()
+        if auto_poll:
+            state = self._first_look()
+            self._no_camera = state == "DISCONNECTED"
+            self.diagnostics_page.set_camera_state(state, on_screen=False)
         self.switch_page(self._active_page, animate=False)
 
         if auto_poll:
@@ -199,6 +213,7 @@ class LPSCamSDKWindow(QMainWindow):
         self.pix_room_inact = pil_to_qpixmap(p_room_i, dpr=4.0)
         self.pix_diag_act = pil_to_qpixmap(p_diag_a, dpr=4.0)
         self.pix_diag_inact = pil_to_qpixmap(p_diag_i, dpr=4.0)
+        self.pix_diag_big = pil_to_qpixmap(generate_diagnostics_icons_pil(target_box=(38, 26), scale=8)[0], dpr=1.0)
         self.pix_status_err = pil_to_qpixmap(p_err, dpr=4.0)
         self.pix_status_ok = pil_to_qpixmap(p_ok, dpr=4.0)
         self.pix_status_warn = pil_to_qpixmap(p_warn, dpr=4.0)
@@ -236,7 +251,7 @@ class LPSCamSDKWindow(QMainWindow):
 
     # =========================================================================
     # UI LAYOUT
-    # root_stack: 0 = main shell (sidebar + components), 1 = full-window Settings page
+    # root_stack: 0 = main shell (sidebar + components), 1 = full-window Settings page, 2 = no camera plugged in
     # stacked_view (inside the shell): pages in _PAGE_INDEX order
     # =========================================================================
     def _build_ui(self) -> None:
@@ -335,7 +350,17 @@ class LPSCamSDKWindow(QMainWindow):
             pix_info_inact=self.pix_info_inact,
         )
         self.root_stack.addWidget(self.settings_page)
-        self.root_stack.setCurrentIndex(0)
+
+        # Root view 2: what fills the window while no camera is plugged in
+        self.no_camera_page = NoCameraPage(
+            self.root_stack,
+            pix_diagnostics=self.pix_diag_big,
+            font_title=self.font_title,
+            font_heading=self.font_heading,
+            font_body=self.font_body,
+        )
+        self.root_stack.addWidget(self.no_camera_page)
+        self.root_stack.setCurrentIndex(_ROOT_SHELL)
 
         self._refresh_combobox_views()
 
@@ -455,6 +480,77 @@ class LPSCamSDKWindow(QMainWindow):
         self.body_start_done_signal.connect(self._on_body_start_done)
         self.led_done_signal.connect(self._on_led_done)
         self.diagnostics_page.camera_released.connect(self._maybe_auto_start_stream)
+        self.diagnostics_page.back_requested.connect(self._leave_diagnostics)
+        self.no_camera_page.diagnostics_requested.connect(self._open_diagnostics_without_camera)
+
+    # =========================================================================
+    # NO CAMERA PLUGGED IN
+    # =========================================================================
+    @staticmethod
+    def _first_look() -> str:
+        """The state of the camera before the window is on the screen (some milliseconds), so it opens on the right page."""
+        try:
+            return str(PS4UsbDevice.probe_hardware_status().get("state") or "DISCONNECTED")
+        except Exception:
+            return "DISCONNECTED"
+
+    def _is_camera_gone(self, state: str, before: str) -> bool:
+        """`before` is the state of the previous probe ("" for the first one)."""
+        if state != "DISCONNECTED":
+            return False
+        now = time.monotonic()
+        if before and before != state:
+            self._gone_at = now + (_BOOT_GAP_S if before == "BOOTLOADER_UPLOADING" else _UNPLUGGED_S)
+        return self._no_camera or now >= self._gone_at
+
+    def _set_no_camera(self, no_camera: bool) -> None:
+        if no_camera == self._no_camera:
+            return
+        if not self._settings_open:
+            self.root_stack.fade_over()
+        self._no_camera = no_camera
+        self._sync_root_view()
+
+    def _open_diagnostics_without_camera(self) -> None:
+        self.root_stack.fade_over()
+        self.switch_page("diagnostics", animate=False)
+        self.diagnostics_page.setFocus(Qt.FocusReason.OtherFocusReason)  # Esc goes back
+
+    def _leave_diagnostics(self) -> None:
+        """Back to the page for a missing camera. With a camera the sidebar does this."""
+        if self._no_camera and self._active_page == "diagnostics" and not self._settings_open:
+            self.root_stack.fade_over()
+            self.switch_page(self._last_component, animate=False)
+
+    def _sync_root_view(self) -> None:
+        """Without a camera the window has no components to offer: NoCameraPage, or Diagnostics without the sidebar."""
+        diagnostics_alone = self._no_camera and self._active_page == "diagnostics"
+        self.sidebar_frame.setVisible(not diagnostics_alone)
+        self.diagnostics_page.btn_back.setVisible(diagnostics_alone)
+        self._allow_full_check()
+        if self._settings_open:
+            return  # decided when it closes
+        index = _ROOT_NO_CAMERA if self._no_camera and not diagnostics_alone else _ROOT_SHELL
+        if index == self.root_stack.currentIndex():
+            return
+        self.root_stack.setCurrentIndex(index)
+        if index == _ROOT_NO_CAMERA:
+            self.no_camera_page.setFocus(Qt.FocusReason.OtherFocusReason)
+        try:
+            apply_windows_titlebar_theme(int(self.winId()), index == _ROOT_NO_CAMERA)
+        except Exception:
+            pass
+
+    def _allow_full_check(self) -> None:
+        """Off: the full check would turn the camera on. Without one it opens nothing, and "Turn Camera On" is not there."""
+        self.diagnostics_page.set_camera_allowed(self._camera_on or self._no_camera)
+        self.no_camera_page.set_opens_by_itself(self._camera_on)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._no_camera and self._active_page == "diagnostics":
+            self._leave_diagnostics()
+            return
+        super().keyPressEvent(event)
 
     # =========================================================================
     # FULL-WINDOW SETTINGS PAGE (General = read-only driver status, About)
@@ -472,7 +568,7 @@ class LPSCamSDKWindow(QMainWindow):
             self._settings_open = True
             self.timer_preview.stop()
             self._stop_depth_view()
-            self.root_stack.slide_to_index(1)
+            self.root_stack.slide_to_index(_ROOT_SETTINGS)
         self.settings_page.setFocus(Qt.FocusReason.OtherFocusReason)
         self._probe_status_async(use_cache=False)
 
@@ -480,8 +576,13 @@ class LPSCamSDKWindow(QMainWindow):
         """Slides back from Settings to the main shell, on the page that was open before."""
         if not self._settings_open:
             return
-        self._settings_open = False
-        self.root_stack.slide_to_index(0)
+        if self._no_camera and self._active_page != "diagnostics":  # unplugged in the meantime
+            self.root_stack.fade_over()
+            self._settings_open = False
+            self._sync_root_view()
+        else:
+            self._settings_open = False
+            self.root_stack.slide_to_index(_ROOT_SHELL)
         if self._is_closing:
             return
         self._resume_polling()
@@ -548,13 +649,17 @@ class LPSCamSDKWindow(QMainWindow):
         idx = _PAGE_INDEX[target]
         prev_page = self._active_page
         self._active_page = target
+        if target != "diagnostics":
+            self._last_component = target
 
         for pid, card in self._nav_cards.items():
             card.set_active(pid == target)
         if animate:
             self.stacked_view.slide_to_index(idx)
         else:
+            self.stacked_view.finish_slide()
             self.stacked_view.setCurrentIndex(idx)
+        self._sync_root_view()
 
         if target not in _BODY_PAGES:
             if prev_page in _BODY_PAGES:
@@ -634,12 +739,16 @@ class LPSCamSDKWindow(QMainWindow):
         state = str(self._hw_status.get("state") or "DISCONNECTED")
         # Plugging in: the camera goes away and comes back once its firmware is loaded. While a start is waiting for it,
         # only a second probe in a row makes it a problem.
-        seen_before, self._last_probe_state = self._last_probe_state == state, state
+        before, self._last_probe_state = self._last_probe_state, state
+        seen_before, gone = before == state, self._is_camera_gone(state, before)
         if self._is_starting_preview and state in ("DISCONNECTED", "DRIVER_MISSING") and not seen_before:
             return
 
         self.settings_page.update_status(self._hw_status, self._drv_info)
         self._show_hardware_state()
+        self._set_no_camera(gone)
+        if gone or state != "DISCONNECTED":
+            self.diagnostics_page.set_camera_state(state, on_screen=self._active_page == "diagnostics")
 
         if state == "DISCONNECTED":
             self._preview_failed_once = False
@@ -666,7 +775,7 @@ class LPSCamSDKWindow(QMainWindow):
         self._preview_failed_once = self._body_failed_once = False
         if not on:
             self.stop_preview()
-        self.diagnostics_page.set_camera_allowed(on)
+        self._allow_full_check()
         self._show_hardware_state()
         self._maybe_auto_start_stream()
 

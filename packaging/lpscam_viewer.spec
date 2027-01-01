@@ -101,6 +101,7 @@ a = Analysis(
         "ui.pages",
         "ui.pages.body_page",
         "ui.pages.diagnostics_page",
+        "ui.pages.no_camera_page",
         "ui.pages.preview_page",
         "ui.pages.room_page",
         "ui.pages.settings_page",

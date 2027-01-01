@@ -4,6 +4,8 @@ Standalone Windows runtime for the **PlayStation 4 Camera (CUH-ZEY1 / CUH-ZEY2 â
 
 ## LPSCam Preview
 
+Without a camera plugged in, the window only says so and offers **Diagnostics**; it goes on to the preview by itself once the camera is there.
+
 The sidebar lists four **Components**:
 
 - **Camera Preview** â€” live stereo video (no AI / ONNX). Resolution/FPS preset, eye selection (Right, Left, Both side by side, or **Depth**: a distance map from both lenses that also tells whether they are aligned and equally bright; plain walls stay empty and mirrors look farther away), display-only rotation and Mirror, and the front LED toggle.

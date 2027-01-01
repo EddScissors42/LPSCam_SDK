@@ -17,6 +17,7 @@ from PySide6.QtCore import (
     QRectF,
     QSize,
     Qt,
+    QVariantAnimation,
     Signal,
 )
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
@@ -65,8 +66,39 @@ CAMERA_OFF_TEXT = (
 IDLE_TEXTS = {"DRIVER_MISSING": DRIVER_MISSING_TEXT, "OFF": CAMERA_OFF_TEXT}
 
 
+class _FadingPicture(QWidget):
+    """A picture that covers its parent and dissolves. Clicks go through it."""
+
+    def __init__(self, parent: QWidget, picture: QPixmap, duration: int):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._picture = picture
+        self._opacity = 1.0
+        self.setGeometry(parent.rect())
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(duration)
+        self._anim.setEasingCurve(QEasingCurve.Type.InOutSine)
+        self._anim.setStartValue(1.0)
+        self._anim.setEndValue(0.0)
+        self._anim.valueChanged.connect(self._on_opacity)
+        self._anim.finished.connect(parent.end_fade)
+        self._anim.start()
+        self.show()
+        self.raise_()
+
+    def _on_opacity(self, value) -> None:
+        self._opacity = float(value)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setOpacity(self._opacity)
+        painter.drawPixmap(0, 0, self._picture)
+        painter.end()
+
+
 class SlidingStackedWidget(QStackedWidget):
-    """QStackedWidget with cubic-eased horizontal slide transitions."""
+    """QStackedWidget with cubic-eased horizontal slide transitions, and a fade for changes nobody asked for."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -75,8 +107,34 @@ class SlidingStackedWidget(QStackedWidget):
         self._anim_target_index = -1
         self._anim_from_widget: Optional[QWidget] = None
         self._anim_to_widget: Optional[QWidget] = None
+        self._fade: Optional[_FadingPicture] = None
+        self.currentChanged.connect(self._keep_fade_on_top)
+
+    def fade_over(self, duration: int = 420) -> None:
+        """Call right before changing what is shown: a picture of it as it is now stays on top and dissolves."""
+        self.finish_slide()
+        if not self.isVisible() or self.size().isEmpty():
+            return
+        picture = self.grab()  # with what is left of a fade that is still running
+        self.end_fade()
+        self._fade = _FadingPicture(self, picture, duration)
+
+    def _keep_fade_on_top(self, _index: int) -> None:
+        if self._fade is not None:
+            self._fade.raise_()  # the stack raises the page it changes to
+
+    def end_fade(self) -> None:
+        fade, self._fade = self._fade, None
+        if fade is not None:
+            fade.hide()
+            fade.deleteLater()
+
+    def resizeEvent(self, event) -> None:
+        self.end_fade()
+        super().resizeEvent(event)
 
     def stop_animation(self) -> None:
+        self.end_fade()
         if self.anim_group is not None:
             grp = self.anim_group
             self.anim_group = None
@@ -93,12 +151,8 @@ class SlidingStackedWidget(QStackedWidget):
         self._anim_from_widget = None
         self._anim_to_widget = None
 
-    def slide_to_index(self, index: int, duration: int = 220) -> bool:
-        if index < 0 or index >= self.count():
-            return False
-        if index == self.currentIndex() and not self._is_animating:
-            return True
-
+    def finish_slide(self) -> None:
+        """A slide that is still running ends at once, on the page it was going to."""
         if self._is_animating and self.anim_group is not None:
             prev_group = self.anim_group
             prev_target = self._anim_target_index
@@ -124,8 +178,14 @@ class SlidingStackedWidget(QStackedWidget):
                 prev_from.move(0, 0)
             if prev_to is not None:
                 prev_to.move(0, 0)
-            if index == self.currentIndex():
-                return True
+
+    def slide_to_index(self, index: int, duration: int = 220) -> bool:
+        if index < 0 or index >= self.count():
+            return False
+        self.end_fade()
+        self.finish_slide()
+        if index == self.currentIndex():
+            return True
 
         current_idx = self.currentIndex()
         next_widget = self.widget(index)
@@ -181,7 +241,7 @@ class SlidingStackedWidget(QStackedWidget):
         return True
 
 
-def _is_keyboard_focus(widget, event) -> bool:
+def is_keyboard_focus(widget, event) -> bool:
     return widget.window().isActiveWindow() and event.reason() in (
         Qt.FocusReason.TabFocusReason,
         Qt.FocusReason.BacktabFocusReason,
@@ -292,7 +352,7 @@ class DeviceNavCard(QFrame):
         super().keyPressEvent(event)
 
     def focusInEvent(self, event):
-        self._kbd_focus = _is_keyboard_focus(self, event)
+        self._kbd_focus = is_keyboard_focus(self, event)
         super().focusInEvent(event)
         self.update()
 
@@ -414,7 +474,7 @@ class ToggleSwitch(QCheckBox):
         self.setFixedSize(self._track_w, self._track_h)
 
     def focusInEvent(self, event):
-        self._kbd_focus = _is_keyboard_focus(self, event)
+        self._kbd_focus = is_keyboard_focus(self, event)
         super().focusInEvent(event)
         self.update()
 

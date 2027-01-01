@@ -191,7 +191,7 @@ class TestLPSCamSDKUI(unittest.TestCase):
                 self.assertEqual(win.btn_settings_menu.toolTip(), "Settings")
 
                 # Root stack: 0 = shell (sidebar + components), 1 = full-window Settings page
-                self.assertEqual(win.root_stack.count(), 2)
+                self.assertEqual(win.root_stack.count(), 3)
                 self.assertIs(win.root_stack.widget(0), win.main_shell)
                 self.assertIs(win.root_stack.widget(1), win.settings_page)
                 self.assertEqual(win.root_stack.currentIndex(), 0)
