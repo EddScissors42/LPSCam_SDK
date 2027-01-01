@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QAbstractButton, QComboBox  # noqa: E402
 
 from tests.test_sdk_ui import _APP, _FakePS4Backend, _pump_events_until  # noqa: E402
 from ui import main_window as mw  # noqa: E402
+from ui.theme import PALETTE_LIGHT  # noqa: E402
 
 GONE, BOOTING, READY = ({"state": s} for s in ("DISCONNECTED", "BOOTLOADER_UPLOADING", "READY"))
 
@@ -79,7 +80,7 @@ class TestNoCameraPage(unittest.TestCase):
         self.assertEqual([w.text() for w in controls], ["Diagnostics"])
         self.assertIn("Not Connected", page.accessibleName())
         picture = page.grab().toImage()
-        self.assertGreater(len({picture.pixel(x, y) for x in range(0, picture.width(), 7) for y in range(0, picture.height(), 7)}), 50)
+        self.assertEqual(picture.pixelColor(5, 5).name().upper(), PALETTE_LIGHT["bg_window"], "the background of the whole app")
 
     def test_everything_fits_at_every_size(self):
         win = self.window(GONE)
@@ -256,19 +257,6 @@ class TestNoCameraPage(unittest.TestCase):
         QTest.keyClick(card, Qt.Key.Key_Tab)
         self.assertTrue(card._kbd_focus)
 
-    def test_resizing_builds_the_background_once(self):
-        win = self.window(GONE)
-        backdrop = win.no_camera_page._backdrop
-        win.no_camera_page.grab()
-        with mock.patch.object(backdrop, "_build", wraps=backdrop._build) as build:
-            for w in range(1000, 1100, 10):
-                win.resize(w, 640)
-                win.no_camera_page.grab()
-            build.assert_not_called()
-            self.assertTrue(_pump_events_until(lambda: build.called))
-            _pump_events_until(lambda: False, 0.3)
-            build.assert_called_once_with(1090, 640)
-
     def test_fade_ends_and_lets_clicks_through(self):
         win = self.window(GONE)
         self.probe(win, READY)
@@ -293,11 +281,18 @@ class TestNoCameraPage(unittest.TestCase):
         self.assertEqual(self.shown(win), "message")
         self.assertEqual([win.root_stack.widget(i).isVisible() for i in range(3)], [False, False, True])
 
-    def test_nothing_moves_while_it_is_hidden(self):
+    def test_nothing_moves_once_it_is_in(self):
         win = self.window(GONE)
-        self.assertTrue(win.no_camera_page._timer.isActive())
+        page = win.no_camera_page
+        self.assertTrue(_pump_events_until(lambda: not page._timer.isActive()))
+        self.assertEqual(page.btn_diagnostics.appear, 1.0)
+        self.assertEqual(page._part(0.14), 1.0)
         self.probe(win, READY)
-        self.assertFalse(win.no_camera_page._timer.isActive())
+        for _ in range(2):
+            self.probe(win, GONE)
+        self.assertTrue(page._timer.isActive(), "it comes in again")
+        self.probe(win, READY)
+        self.assertFalse(page._timer.isActive())
 
 
 if __name__ == "__main__":

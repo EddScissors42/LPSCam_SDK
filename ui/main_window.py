@@ -536,10 +536,6 @@ class LPSCamSDKWindow(QMainWindow):
         self.root_stack.setCurrentIndex(index)
         if index == _ROOT_NO_CAMERA:
             self.no_camera_page.setFocus(Qt.FocusReason.OtherFocusReason)
-        try:
-            apply_windows_titlebar_theme(int(self.winId()), index == _ROOT_NO_CAMERA)
-        except Exception:
-            pass
 
     def _allow_full_check(self) -> None:
         """Off: the full check would turn the camera on. Without one it opens nothing, and "Turn Camera On" is not there."""
