@@ -233,6 +233,7 @@ class TestAssociationParity(_Case):
             numbers += self._sig_numbers(s)
         numbers.append(len(frames))
         assoc = _reid.MultiPlayerAssociator(max_players=4)
+        assoc.LEAP_PENALTY = 0.0  # the app only: the service judges jumps before match() (MultiBodyTracker::somebody_else)
         slots = [_RefSlot(i) for i in range(4)]
         swaps = []
         real_swap = assoc._swap_slot_kinematics
