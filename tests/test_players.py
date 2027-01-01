@@ -71,6 +71,12 @@ class TestPlayerGate(unittest.TestCase):
         self.assertEqual([n for _, n in self._numbers("after_a_break", 1)], [0, 2], "20 s of rest, 6 of them while the other dances")
         self.assertEqual([n for _, n in self._numbers("video_hole", 1)], [0, 2], "20 s without video")
 
+    def test_who_was_taken_for_a_lost_player_gives_the_number_back(self):
+        self.assertEqual(self._numbers("taken_for_them", 1)[-2:], [(10.0, -1), (15.0, 2)], "recognised elsewhere in the picture")
+        other = self._numbers("taken_for_them", 2)
+        self.assertEqual(other[:2], [(10.5, 2), (15.0, 0)], "stood where player 2 was lost")
+        self.assertEqual(other[-1][1], 3, "goes on as the next one")
+
     def test_who_only_stands_there_gives_the_place_back(self):
         self.assertEqual(self._numbers("given_back", 0), [(0.0, 1), (10.0, -1), (14.0, 1)])
         self.assertEqual(self._numbers("given_back", 1), [(12.0, 1), (14.0, 0)])
@@ -80,6 +86,23 @@ class TestPlayerGate(unittest.TestCase):
         self.assertEqual(self._numbers("somebody_else", 2), [(10.5, 0)], "the tracker says it is not them")
         self.assertEqual(self._numbers("in_front", 1), [(8.0, 0), (13.0, -1)], "walks past in front of the player")
         self.assertEqual(self._numbers("in_front", 0), [(0.0, 1), (10.0, -1), (11.2, 1)])
+
+    def test_who_hides_the_only_player_does_not_take_over(self):
+        self.assertEqual(self._numbers("hides_the_player", 1), [(10.2, 0), (15.0, -1)], "twice as large: not the player")
+        self.assertEqual(self._numbers("hides_the_player", 0), [(0.0, 1), (10.0, -1), (14.0, 1)])
+        self.assertEqual(self._numbers("hides_for_long", 0), [(0.0, 1), (10.0, -1), (18.0, 1)], "the player gets the number back")
+        self.assertEqual([n for _, n in self._numbers("hides_for_long", 1)], [0, 1, 0, -1])
+
+    def test_moves_that_repeat_with_every_sample_count(self):
+        (_, first), (t, second) = self._numbers("on_the_beat", 1)
+        self.assertEqual((first, second), (0, 2))
+        self.assertLessEqual(t, 6.5, "arms up and down again within 0.4 s")
+
+    def test_walking_is_not_dancing(self):
+        self.assertEqual(self._numbers("walks_in", 1), [(5.0, 0)], "walks in, stops and looks")
+        (_, first), (t, second) = self._numbers("turns", 1)
+        self.assertEqual((first, second), (0, 2))
+        self.assertLessEqual(t, 8.0, "turns on the spot: not walking")
 
     def test_two_who_start_together_both_play(self):
         self.assertEqual(self._numbers("starts_late", 0), [(0.0, 1)])
@@ -139,7 +162,19 @@ class TestFourDancers(unittest.TestCase):
         self.assertEqual(dancer[0], dancer[1], "the crop of who walked past slid onto them")
         self.assertEqual((returned, other), (1 << dancer[0] | 1 << passer[0], 0), "both are recognised when they are seen again")
         self.assertEqual(bodies, 2)
+        dancer, _, returned, _, bodies = res["nearer"]
+        self.assertEqual(dancer[0], dancer[1], "somebody in the same clothes walked past, half as large again")
+        self.assertEqual((returned, bodies), (1 << dancer[0], 2))
         self.assertEqual(res["first_look"], 0, "a wrong first pose does not lock the dancer out")
+        self.assertEqual(res["change_sides"], 0, "who is in front keeps their number while the other one is hidden")
+        self.assertEqual(res["stops_in_front"], 0, "in the same clothes only the size tells whose pose is left")
+        followed, known = res["half_covered"]
+        self.assertGreaterEqual(followed, 0)
+        self.assertTrue(0 < known <= 30, "recognised once their own clothes can be seen")
+        early, after = res["comes_in_sideways"]
+        self.assertEqual(early, -1, "a stranger that narrow is not taken for a person")
+        self.assertTrue(0 <= after <= 12, f"turned to the camera, found {after} frames later")
+        self.assertTrue(0 < res["shown_in_turns"] <= 60, "the detector shows now one and now another")
 
     def test_hidden_bodies_leave_no_trace(self):
         res = _run_feed(self.cli, "--test-hide-bodies", [0])

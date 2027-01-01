@@ -4,7 +4,7 @@
  *
  * The tracker follows everybody it finds; a game scores whoever it is given. Here somebody on the sofa stays out:
  *   - The first person in an empty game plays at once, as player 1.
- *   - Whoever comes later joins by dancing: 1.5 s in view, wrists and ankles moving 3.2 body units (about 1.3 m) within
+ *   - Whoever comes later joins by dancing: 1.5 s in view, wrists and ankles moving 4 body units (about 1.6 m) within
  *     3 s, in one place, and with stereo depth within 1.2 m of a player. They get the lowest free place.
  *   - A player who stands still for 15 s while somebody else dances is out until they dance again, and then has the same
  *     number if it is free. Only the time in which somebody danced counts: after a break in a menu nobody is out because
@@ -12,15 +12,19 @@
  *   - A player who was lost and shows up within 3 s where they were lost goes on in the same place.
  * Not in Python:
  *   - Ankles count for joining, and a sideways move counts as much as one up or down (Python measures in picture widths and
- *     heights, so sideways counts 0.6): dancers waited 4 to 8 s, now 1.6 to 4.4 (measured on videos of four of the
- *     game's coaches).
- *   - A player the tracker recognises (TrackerOutput::returned_mask) goes on at once, in their place while it is free.
+ *     heights, so sideways counts 0.6). A move counts from one side to the other (Swing): Python compares where the wrists
+ *     are every 0.4 s, and an arm that goes up and down in that time moved nothing. Dancers waited 4 to 8 s, one of them
+ *     more than 10; now 2 to 5, and up to 7 as one of four side by side (videos of the game's coaches).
+ *   - A player the tracker recognises (TrackerOutput::returned_mask) goes on at once, in their place while it is free, and
+ *     takes it back from somebody who was only taken for them and looks less like them.
  *   - While a place waits for the player who just left it (3 s), a newcomer who danced waits too, unless both were in
  *     view together: most likely they are that player, not recognised, and would come back with another number.
  *   - Whoever has not moved since they were first seen, 3 s ago or more, gives their place to the first one who dances, and
  *     at once to the player whose place it was: the person on the sofa was there first and would stay player 1.
  *   - Somebody who was in view before the player was lost, or who only stands where they stood, is not that player. Nor is
- *     somebody seen beside them who then walks past in front.
+ *     somebody seen beside them who then walks past in front, nor somebody much larger or smaller than they were. While the
+ *     only player is hidden (up to 6 s), whoever hides them has to dance for a place.
+ *   - Walking is not dancing, although arms and legs swing.
  *
  * Players keep their place whatever happens to the others: a game ties the score to it.
  *
@@ -47,13 +51,18 @@ using mbt::kMaxBodies;
 
 inline constexpr double kAdmitMinS      = 1.5;    // ADMIT_MIN_S
 inline constexpr double kWindowS        = 3.0;    // ADMIT_WINDOW_S
-inline constexpr double kAdmitActivity  = 3.2;    // ADMIT_ACTIVITY
+inline constexpr double kAdmitActivity  = 4.0;    // ADMIT_ACTIVITY (3.2) for Swing, which misses nothing between two samples
 inline constexpr double kSmoothS        = 0.1;    // ACTIVITY_SMOOTH_S
 inline constexpr double kSampleS        = 0.4;    // ACTIVITY_SAMPLE_S
+inline constexpr double kHalfPictureS   = 0.017;  // three looks of 0.1333 s are 0.3999 s: a fourth would make it 0.53 s, the beat of many songs
 inline constexpr double kDeadband       = 0.3;    // ACTIVITY_DEADBAND
 inline constexpr double kStepCap        = 1.5;    // _step_sum
 inline constexpr double kAdmitMaxDrift  = 1.5;    // ADMIT_MAX_DRIFT (within 1 s)
 inline constexpr double kDriftWindowS   = 1.0;
+inline constexpr double kWalkS          = 2.0;    // or this far within this time: they walk, slowly
+inline constexpr double kWalkNearer     = 1.5;    // times as large or as small within that time: towards the camera or away
+                                                  //   (1.4 for a dancer who bends down)
+inline constexpr double kInFrontS       = 6.0;    // who is not the only player, lost a moment ago, may stand in front of them
 inline constexpr double kAdmitMaxDzM    = 1.2;    // ADMIT_MAX_DZ_M
 inline constexpr double kActiveLevel    = 3.0;    // ACTIVE_LEVEL
 inline constexpr double kStayLevel      = 1.5;    // STAY_LEVEL
@@ -94,7 +103,7 @@ public:
         for (int s = 0; s < kMaxBodies; ++s) update(s, t, now);
         mark_shadows(now);
         for (int s = 0; s < kMaxBodies; ++s) {
-            if (rec_[static_cast<size_t>(s)].tracked) decide(s, has(t.returned_mask, s), now);
+            if (rec_[static_cast<size_t>(s)].tracked) decide(s, has(t.returned_mask, s) ? t.was_in[static_cast<size_t>(s)] : -1, t.less_like[static_cast<size_t>(s)], now);
         }
         for (int s = 0; s < kMaxBodies; ++s) {
             const Record& r = rec_[static_cast<size_t>(s)];
@@ -131,6 +140,7 @@ private:
     using Samples = std::deque<std::pair<double, double>>;   // (time, value)
     struct Point { bool ok = false; double x = 0.0, y = 0.0; };
     using Pair = std::array<Point, 2>;
+    struct Swing { Pair low{}, high{}; };   // how far two points went to each side
 
     struct Record {             // one person in one tracker slot
         bool     tracked = false;
@@ -140,6 +150,7 @@ private:
         bool     moved = false;      // has moved since they were first seen
         bool     other = false;      // TrackerOutput::other_mask
         int      old_place = -1;     // the place they were put out of
+        uint32_t heir_of = 0u;       // body_id of the lost player whose place they have, taken to be that player
         double   first_seen = 0.0;
         double   since = 0.0;        // in view since then, or out of the game
         double   last_active = 0.0;
@@ -153,27 +164,37 @@ private:
         std::array<double, kMaxBodies>   beside_s{};  //   and for how long
         bool     has_pos = false;
         double   x = 0.0, y = 0.0, w = 0.0;
+        double   scale = 0.0;        // TrackerOutput::scale
+        double   walked_s = -1e9;    // last time they were walking
         double   depth_m = 0.0;      // stereo, else 0
         bool     has_smooth = false, has_sample = false;
         double   smooth_t = 0.0, sample_t = 0.0;
-        Pair     wrists{}, last_wrists{}, last_ankles{};
-        Samples  arms, legs, drift;
+        Pair     wrists{};
+        Swing    arm_swing{}, leg_swing{};   // since the last sample
+        Samples  arms, legs, drift, size;
     };
     struct Left {               // the player who was in a tracker slot
         bool   valid = false;
         double t = 0.0, seen = 0.0;  // given up, and last seen
-        double x = 0.0, y = 0.0, w = 0.0;
+        double x = 0.0, y = 0.0, w = 0.0, scale = 0.0;
         int    place = -1;
         bool   moved = false;
         uint32_t body_id = 0u;
     };
 
     static bool has(uint32_t mask, int s) { return ((mask >> s) & 1u) != 0u; }
-    static double sum(const Samples& v) {
+    static double sum(const Samples& v, double since = -1e9) {
         double n = 0.0;
-        for (const auto& q : v) n += q.second;
+        for (const auto& q : v) n += q.first > since ? q.second : 0.0;
         return n;
     }
+    /// How far the value is from what it was `window_s` ago.
+    static double changed(const Samples& v, double window_s) {
+        for (const auto& q : v) { if (v.back().first - q.first <= window_s) return std::fabs(v.back().second - q.second); }
+        return 0.0;
+    }
+    /// How much they moved on the spot. Arms and legs swing while somebody walks too: that is not dancing.
+    static double danced(const Record& r) { return sum(r.arms, r.walked_s) + sum(r.legs, r.walked_s); }
     static void push(Samples& v, double now, double value, double window_s) {
         v.emplace_back(now, value);
         while (now - v.front().first > window_s) v.pop_front();
@@ -190,19 +211,27 @@ private:
         return out;
     }
 
-    /// Motion between two samples: how far each point moved, less the jitter of a person standing still.
-    static double step(const Pair& a, const Pair& b) {
-        double n = 0.0;
+    /*
+     * Motion between two samples: from one side to the other, at any look on the way, less the jitter of a person standing
+     * still. Python compares the two ends only, but an arm that goes up and down within one beat ends where it began.
+     */
+    static void widen(Swing& v, const Pair& now) {
         for (size_t k = 0; k < 2; ++k) {
-            if (a[k].ok && b[k].ok) n += (std::max)(0.0, (std::min)(kStepCap, std::hypot(b[k].x - a[k].x, b[k].y - a[k].y)) - kDeadband);
+            if (!v.low[k].ok || !now[k].ok) continue;   // in view at the last sample too
+            v.low[k] = Point{ true, (std::min)(v.low[k].x, now[k].x), (std::min)(v.low[k].y, now[k].y) };
+            v.high[k] = Point{ true, (std::max)(v.high[k].x, now[k].x), (std::max)(v.high[k].y, now[k].y) };
         }
+    }
+    static double step(const Swing& v) {
+        double n = 0.0;
+        for (size_t k = 0; k < 2; ++k) n += (std::max)(0.0, (std::min)(kStepCap, std::hypot(v.high[k].x - v.low[k].x, v.high[k].y - v.low[k].y)) - kDeadband);
         return n;
     }
 
     /// The person is gone from the tracker slot.
     void end(int s, double now) {
         Record& r = rec_[static_cast<size_t>(s)];
-        if (r.in_game) left_[static_cast<size_t>(s)] = Left{ true, now, r.last_seen, r.x, r.y, r.w, place_[static_cast<size_t>(s)], r.moved, r.body_id };
+        if (r.in_game) left_[static_cast<size_t>(s)] = Left{ true, now, r.last_seen, r.x, r.y, r.w, r.scale, place_[static_cast<size_t>(s)], r.moved, r.body_id };
         else if (r.tracked) left_[static_cast<size_t>(s)] = Left{};
         place_[static_cast<size_t>(s)] = -1;
         r = Record{};
@@ -230,6 +259,7 @@ private:
         r.has_pos = true;
         r.last_seen = now;
         r.x = c.x; r.y = c.y; r.w = c.w;
+        r.scale = t.scale[static_cast<size_t>(s)];
         r.depth_m = b->depth_source == LPSCAM_DEPTH_STEREO ? b->depth_m : 0.0;
         float top = b->landmarks[0].y, bottom = top;
         for (const auto& p : b->landmarks) { top = (std::min)(top, p.y); bottom = (std::max)(bottom, p.y); }
@@ -248,17 +278,23 @@ private:
         }
         r.has_smooth = true;
         r.smooth_t = now;
-        if (r.has_sample && now - r.sample_t < kSampleS) return;
         const Pair ankles = points(*b, lm::LEFT_ANKLE, lm::RIGHT_ANKLE, c.x, c.y, unit);
-        push(r.arms, now, r.has_sample ? step(r.last_wrists, r.wrists) : 0.0, kWindowS);
-        push(r.legs, now, r.has_sample ? step(r.last_ankles, ankles) : 0.0, kWindowS);
-        push(r.drift, now, c.x * aspect_ / unit, kDriftWindowS);
+        widen(r.arm_swing, r.wrists);
+        widen(r.leg_swing, ankles);
+        if (r.has_sample && now - r.sample_t < kSampleS - kHalfPictureS) return;
+        push(r.arms, now, step(r.arm_swing), kWindowS);
+        push(r.legs, now, step(r.leg_swing), kWindowS);
+        r.arm_swing = { r.wrists, r.wrists };
+        r.leg_swing = { ankles, ankles };
+        push(r.drift, now, c.x * aspect_, kWalkS);
+        if (r.scale > 0.0) push(r.size, now, std::log(r.scale), kWalkS);
         r.has_sample = true;
         r.sample_t = now;
-        r.last_wrists = r.wrists;
-        r.last_ankles = ankles;
+        // In the units of now: somebody who turns gets narrower, and where they stand in units of that would jump
+        const double far_x = kAdmitMaxDrift * unit;
+        if (changed(r.drift, kDriftWindowS) > far_x || changed(r.drift, kWalkS) > far_x || changed(r.size, kWalkS) > std::log(kWalkNearer)) r.walked_s = now;
         const double arms = sum(r.arms), all = arms + sum(r.legs);
-        r.moved = r.moved || all >= kStayLevel;
+        r.moved = r.moved || danced(r) >= kStayLevel;
         if (arms >= kActiveLevel || (r.in_game && all >= kStayLevel)) {
             r.last_active = now;
             r.still_s = 0.0;
@@ -288,13 +324,18 @@ private:
 
     static bool together(const Record& r, const Left& q) { return r.first_seen < q.seen - kTogetherS; }
 
+    /// As large in the picture as the player was: somebody in front of them is larger. Who comes back later may stand elsewhere.
+    static bool fits(const Record& r, const Left& q) {
+        return !(q.scale > 0.0) || (r.scale > 0.0 && mbt::same_size(r.scale, q.scale, mbt::size_limit(r.first_seen - q.seen)));
+    }
+
     bool waits_for_its_player(const Left& q, double now) const { return q.valid && now - q.t <= kHandoverS && !taken(q.place); }
 
     /// Slot `s` holds the player who was lost from tracker slot `i`: they stand where that player stood, or stood on them.
     bool same_person(int s, int i, double now) const {
         const Record& r = rec_[static_cast<size_t>(s)];
         const Left& q = left_[static_cast<size_t>(i)];
-        if (!r.has_pos || r.other) return false;
+        if (!r.has_pos || r.other || !fits(r, q)) return false;
         const size_t n = static_cast<size_t>(i);
         if (r.beside[n] == q.body_id && r.beside_s[n] > kTogetherS) return false;
         if (r.shadow_of == i && now - r.shadow_t <= kShadowS) return true;
@@ -311,7 +352,7 @@ private:
             const Left& q = left_[static_cast<size_t>(i)];
             if (!waits_for_its_player(q, now)) continue;
             const double d = std::hypot(r.x - q.x, r.y - q.y);
-            if (d < nearest && (empty_game || same_person(s, i, now))) { nearest = d; best = i; }
+            if (d < nearest && (empty_game ? !r.other && fits(r, q) : same_person(s, i, now))) { nearest = d; best = i; }
         }
         return best;
     }
@@ -348,12 +389,15 @@ private:
         place_[static_cast<size_t>(s)] = -1;
         r.in_game = false;
         r.held = true;
+        r.heir_of = 0u;
         r.since = now;
         r.arms.clear();
         r.legs.clear();
     }
 
-    void decide(int s, bool returned, double now) {
+    /// `was_in` = the tracker slot this person had left, if the tracker has just recognised them, else -1. `less_like` = the
+    /// others in view who look less like that person.
+    void decide(int s, int was_in, uint32_t less_like, double now) {
         Record& r = rec_[static_cast<size_t>(s)];
         bool others = false, dancing = false;
         double dz = std::numeric_limits<double>::infinity();
@@ -369,28 +413,33 @@ private:
             if (r.still_s > kOutStillS) leave(s, Change::LeftStill, now);
             return;
         }
-        const bool known = returned && left_[static_cast<size_t>(s)].valid;
-        const int from = known ? s : handover(s, !others && !r.held, now);
+        const bool known = was_in >= 0 && left_[static_cast<size_t>(was_in)].valid, alone = !others && !r.held;
+        const int from = known ? was_in : handover(s, alone, now);
         if (from >= 0) {
             const Left was = left_[static_cast<size_t>(from)];
             if (known || same_person(s, from, now)) {
                 for (int i = 0; i < kMaxBodies; ++i) {
                     const Record& o = rec_[static_cast<size_t>(i)];
-                    if (o.in_game && !o.moved && place(i) == was.place) leave(i, Change::GaveWay, now);
+                    const bool heir = known && o.heir_of == was.body_id && has(less_like, i);
+                    if (o.in_game && place(i) == was.place && (!o.moved || heir)) leave(i, Change::GaveWay, now);
                 }
                 r.moved = r.moved || was.moved;
             }
             r.since = now;
+            r.heir_of = known ? 0u : was.body_id;
             join(s, was.place, Change::Returned, now);
             return;
         }
-        if (!others && !r.held) {
+        // Nobody else in view, maybe because this one stands in front of the player: then they have to dance too
+        const bool in_front = alone && std::any_of(left_.begin(), left_.end(), [&](const Left& q) {
+            return q.valid && now - q.t <= kInFrontS && !taken(q.place) && (r.other || !fits(r, q));
+        });
+        if (alone && !in_front) {
             join(s, 0, Change::Joined, now);
             return;
         }
-        r.held = true;
-        if (now - r.since < kAdmitMinS || sum(r.arms) + sum(r.legs) < kAdmitActivity) return;
-        if (r.drift.size() >= 2 && std::fabs(r.drift.back().second - r.drift.front().second) > kAdmitMaxDrift) return;
+        r.held = r.held || !alone;
+        if (now - r.since < kAdmitMinS || danced(r) < kAdmitActivity) return;
         if (r.depth_m > 0.0 && std::isfinite(dz) && dz > kAdmitMaxDzM) return;
         for (const auto& q : left_) { if (waits_for_its_player(q, now) && !together(r, q)) return; }
         for (const auto& o : rec_) { if (o.in_game && !o.moved && now - o.since < kWindowS) return; }   // they may be about to dance

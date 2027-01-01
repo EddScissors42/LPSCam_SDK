@@ -959,6 +959,10 @@ public:
         *this = MultiPlayerAssociatorCpp{};
         learn_in_rows_ = rows;
     }
+    /// What else speaks against giving detection [d] to slot [s], in units of pair_cost; kNever = not at all.
+    using ExtraCost = std::array<std::array<double, kSlots>, kMaxDets>;
+    static constexpr double kNever = 100.0;
+
     /// Learn and compare looks in a row of 3 or 4 too (see touching); off = exactly as in Python.
     void set_learn_in_rows(bool on) { learn_in_rows_ = on; }
 
@@ -995,7 +999,8 @@ public:
      */
     Result match(std::array<IdentityProfileCpp, kSlots>& profiles, const DetectionFeaturesCpp* dets, int n_dets,
                  double dt, double now, uint32_t usable = 0xFu, int pinned = -1, uint32_t waiting = 0u,
-                 const std::array<double, kSlots>* since_s = nullptr, const std::array<int, kSlots>* found_by = nullptr) {
+                 const std::array<double, kSlots>* since_s = nullptr, const std::array<int, kSlots>* found_by = nullptr,
+                 const ExtraCost* extra = nullptr) {
         Result out{};
         std::array<int, kMaxDets> idx{};
         int n = 0;
@@ -1027,7 +1032,7 @@ public:
                 const int d = idx[static_cast<size_t>(j)];
                 finder[static_cast<size_t>(j)] = found_by && d < kSlots ? (*found_by)[static_cast<size_t>(d)] : -1;
             }
-            assign(profiles, det, n, gap, now, usable, waiting, finder, a);
+            assign(profiles, det, n, gap, now, usable, waiting, finder, extra, idx, a);
         }
         for (int s = 0; s < kSlots; ++s) if (!((usable >> s) & 1u)) a[static_cast<size_t>(s)] = -1;
 
@@ -1134,7 +1139,9 @@ private:
     template <class Det>
     void assign(const std::array<IdentityProfileCpp, kSlots>& prof, const Det& det, int n,
                 const std::array<double, kSlots>& gap, double now, uint32_t usable, uint32_t waiting,
-                const std::array<int, kMaxDets>& finder, std::array<int, kSlots>& a) const {
+                const std::array<int, kMaxDets>& finder, const ExtraCost* extra, const std::array<int, kMaxDets>& idx,
+                std::array<int, kSlots>& a) const {
+        const auto more = [&](int j, size_t k) { return extra ? (*extra)[static_cast<size_t>(idx[static_cast<size_t>(j)])][k] : 0.0; };
         std::array<double, kSlots> px{}, py{};
         for (int s = 0; s < kSlots; ++s) {
             const size_t k = static_cast<size_t>(s);
@@ -1185,12 +1192,15 @@ private:
                     }
                 }
                 // The memory of an empty slot must not win the pose of somebody who is followed: it would be lost for nothing
-                cost[k][static_cast<size_t>(j)] = c + (steals ? kStealPenalty : 0.0) + (((usable >> s) & 1u) ? 0.0 : kEmptySlotCost);
+                cost[k][static_cast<size_t>(j)] = c + (steals ? kStealPenalty : 0.0) + (((usable >> s) & 1u) ? 0.0 : kEmptySlotCost) + more(j, k);
             }
         }
         std::array<int, kMaxN> col;
         solve_assignment(cost, kSlots, n, col);
-        for (int s = 0; s < kSlots; ++s) a[static_cast<size_t>(s)] = col[static_cast<size_t>(s)];
+        for (int s = 0; s < kSlots; ++s) {
+            const size_t k = static_cast<size_t>(s);
+            a[k] = col[k] >= 0 && more(col[k], k) >= kNever ? -1 : col[k];
+        }
     }
 
     /*

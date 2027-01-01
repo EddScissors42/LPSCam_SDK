@@ -40,6 +40,13 @@ struct Actor {
     bool   other = false;                     // not the one who was lost there (TrackerOutput::other_mask)
     bool   legs_only = false;
     double dance_from2 = 1e9;
+    double scale = 0.4;                       // TrackerOutput::scale
+    double walk_to = 1e9;                     // stops walking then
+    bool   limbs_swing = false;               // arms and legs, while walking
+    bool   turns = false;                     // on the spot: the shoulders look wider and narrower
+    int    left_slot = -1;                    // recognised as the one who had left that tracker slot
+    int    unlike = -1;                       //   and whoever is in this one looks less like that person
+    double beat_hz = 0.9;                     // arms and legs, up and down again
 };
 
 static constexpr double kAspect = 1.6;
@@ -56,11 +63,12 @@ static LPSCamBodySlot body(const Actor& a, double x, double t, uint32_t id) {
     };
     for (int i = 0; i < static_cast<int>(LPSCAM_LANDMARK_COUNT); ++i) set(i, 0.0, 0.5);
     for (int i = 0; i <= 10; ++i) set(i, 0.0, 0.22);
-    const bool dances = (t >= a.dance_from && t < a.dance_to) || t >= a.dance_from2;
-    const double swing = dances ? std::sin(2.0 * 3.14159265 * 0.9 * t) : 0.0;
+    const bool dances = (t >= a.dance_from && t < a.dance_to) || t >= a.dance_from2 || (a.limbs_swing && t < a.walk_to);
+    const double swing = dances ? std::sin(2.0 * 3.14159265 * a.beat_hz * t) : 0.0;
     const double arms = a.legs_only ? 0.0 : swing, legs = a.legs_only ? swing : 0.3 * swing;
-    set(lm::LEFT_SHOULDER, -0.5, 0.35);
-    set(lm::RIGHT_SHOULDER, 0.5, 0.35);
+    const double half = a.turns ? 0.75 + 0.25 * std::sin(2.0 * 3.14159265 * t / 4.0) : 0.5;
+    set(lm::LEFT_SHOULDER, -half, 0.35);
+    set(lm::RIGHT_SHOULDER, half, 0.35);
     set(lm::LEFT_HIP, -0.3, 0.58);
     set(lm::RIGHT_HIP, 0.3, 0.58);
     set(lm::LEFT_WRIST, -0.9 - 0.3 * arms, 0.52 - 0.9 * unit * arms);
@@ -102,9 +110,12 @@ static void play(const Scene& sc) {
             if (holder[s] != here[s]) {
                 ids[s] = ++id;
                 if (again && a.known) out.returned_mask |= 1u << s;
+                out.was_in[s] = a.left_slot >= 0 ? a.left_slot : static_cast<int>(s);
+                if (again && a.unlike >= 0) out.less_like[s] = 1u << a.unlike;
                 if (a.other) out.other_mask |= 1u << s;
             }
-            const double x = (again && a.x2 >= 0.0 ? a.x2 : a.x) + a.walk * (t - a.from);
+            const double x = (again && a.x2 >= 0.0 ? a.x2 : a.x) + a.walk * ((std::min)(t, a.walk_to) - a.from);
+            out.scale[s] = a.scale;
             raw[s] = body(a, x, t + (i == 0 ? gone : 0.0), ids[s]);
             out.raw[s] = &raw[s];
             out.slots[s] = raw[s];
@@ -172,6 +183,38 @@ static int run_player_gate() {
     scenes.push_back({ "beside", 16.0, { actor(0.5, 0.0), actor(0.6, 1e9, 5.0) } });
     scenes.back().who[0].to = 10.0;
     // Walks past in front of the player, who is out of view meanwhile
+    {   // The only player is hidden for 4 s by somebody twice as large, and recognised in another tracker slot afterwards
+        Actor a = actor(0.5, 0.0), c = actor(0.48, 1e9, 10.2);
+        a.to = 10.0; a.from2 = 14.0; a.slot2 = 2; a.known = true; a.left_slot = 0;
+        c.to = 15.0; c.scale = 0.8;
+        scenes.push_back({ "hides_the_player", 18.0, { a, c } });
+    }
+    {   // The same for 8 s: after 6 s whoever is there plays, and gives the number back
+        Actor a = actor(0.5, 0.0), c = actor(0.48, 1e9, 10.2);
+        a.to = 10.0; a.from2 = 18.0; a.slot2 = 2; a.known = true; a.left_slot = 0;
+        c.to = 20.0; c.scale = 0.8;
+        scenes.push_back({ "hides_for_long", 22.0, { a, c } });
+    }
+    {   // Somebody comes in where player 2 was lost, dances and is taken for them, until the real one is recognised
+        Actor b = actor(0.6, 0.0);
+        b.to = 10.0; b.from2 = 15.0; b.x2 = 0.85; b.known = true; b.unlike = 2;
+        scenes.push_back({ "taken_for_them", 20.0, { actor(0.3, 0.0), b, actor(0.62, 10.5, 10.5) } });
+    }
+    {   // Somebody near the edge of the picture turns while they dance: they have not moved from the spot
+        Actor c = actor(0.85, 5.0, 5.0);
+        c.turns = true;
+        scenes.push_back({ "turns", 10.0, { actor(0.4, 0.0), c } });
+    }
+    {   // Arms up and down again within 0.4 s: at every sample they are where they were
+        Actor c = actor(0.7, 3.0, 3.0);
+        c.beat_hz = 2.5;
+        scenes.push_back({ "on_the_beat", 8.0, { actor(0.4, 0.0), c } });
+    }
+    {   // Somebody walks in with arms and legs swinging, stops and looks: that was not dancing
+        Actor c = actor(0.05, 1e9, 5.0);
+        c.walk = 0.24; c.walk_to = 7.0; c.limbs_swing = true;
+        scenes.push_back({ "walks_in", 20.0, { actor(0.75, 0.0), c } });
+    }
     scenes.push_back({ "in_front", 16.0, { actor(0.5, 0.0), actor(0.2, 1e9, 8.0) } });
     scenes.back().who[0].to = 10.0; scenes.back().who[0].from2 = 11.2; scenes.back().who[0].known = true;
     scenes.back().who[1].walk = 0.15; scenes.back().who[1].to = 13.0;
@@ -218,10 +261,19 @@ class CountingBackend final : public mbt::BodyInferenceBackend {
 public:
     feed::ScriptedBackend inner;
     bool detector_available() const override { return true; }
-    int detect(const mbt::FrameView& f, lpscam::PersonDetection* out, int max_out, float& ms) override { return inner.detect(f, out, max_out, ms); }
+    bool in_turns = false;   // the detector shows one person per look, each time another
+    int detect(const mbt::FrameView& f, lpscam::PersonDetection* out, int max_out, float& ms) override {
+        const int n = inner.detect(f, out, max_out, ms);
+        if (!in_turns || n < 2) return n;
+        out[0] = out[turn_++ % n];
+        return 1;
+    }
     bool infer_roi(const mbt::FrameView& f, lpscam::TrackRoiState& roi, const float* seed, LPSCamBodySlot& slot, uint8_t* mask, float& ms) override {
         return inner.infer_roi(f, roi, seed, slot, mask, ms);
     }
+
+private:
+    int turn_ = 0;
 };
 
 /*
@@ -349,16 +401,19 @@ static void lost_behind() {
  *             0.43. Then a stranger stands there sideways (0.60), too narrow to be taken for a person
  *   hidden    C walks behind A and is lost. A gives no pose for 0.5 s just when C comes out there; then both are seen
  *   in_front  C walks past in front of A. When A is seen again a hand away, the crop that follows C shows A for 0.5 s
+ *   nearer    C walks past in front of A in the same clothes, half as large again, and nobody has found C before: the crop
+ *             of A shows C for 1 s
  * Prints [slot of A before, after], [slot of the other before, after] (-1 = none), the slots taken by somebody
  * recognised and by somebody else (bits), and the bodies at the end.
  */
 static void who_is_who(const char* name) {
-    const bool behind = !std::strcmp(name, "behind"), in_front = !std::strcmp(name, "in_front");
+    const bool behind = !std::strcmp(name, "behind"), in_front = !std::strcmp(name, "in_front"), nearer = !std::strcmp(name, "nearer");
     CountingBackend be;
     auto& c = be.inner.people[0];   // painted first: A stands before them
     auto& a = be.inner.people[2];
     c = { true, behind ? 0.43f : 0.60f, 0.80f, 60, 60, behind ? 0.6f : 1.0f, 40 };
     if (in_front) c = { false, 0.10f, 0.90f, 90, 200 };
+    if (nearer) c = { false, 0.40f, 0.90f, 60, 200, 1.5f };
     be.inner.people[1] = { true, 0.80f, 0.90f, 200, 60 };
     a = { true, 0.40f, 0.95f, 60, 200 };
     auto tracker = std::make_unique<mbt::MultiBodyTracker>();
@@ -375,6 +430,10 @@ static void who_is_who(const char* name) {
             a.visible = k < 150 || k >= 195;
             if (k == 195) { a.cx = 0.20f; a.wide = 0.4f; }
             be.inner.people[3] = { k >= 225, 0.60f, 0.9f, 128, 200, 1.0f, 200, 0.4f };
+        } else if (nearer) {
+            c.cx = 0.36f + 0.003f * static_cast<float>((std::max)(0, k - 150));
+            c.visible = k >= 150 && k < 180;
+            a.visible = !c.visible;
         } else if (in_front) {
             c.cx = 0.10f + 0.003f * static_cast<float>(std::clamp(k - 30, 0, 170));
             c.visible = k >= 30 && (k < 134 || k >= 150) && k < 230;
@@ -404,6 +463,174 @@ static void who_is_who(const char* name) {
         }
     }
     std::printf(",\"%s\":[[%d,%d],[%d,%d],%u,%u,%d]", name, slot[0][0], slot[0][1], slot[1][0], slot[1][1], returned, other, bodies);
+}
+
+/*
+ * Two dancers change sides, `times` times with other timings. While the one behind is hidden both crops show the one in front:
+ * frames in which that one was not in their own slot (one pose, and it was given to the other).
+ */
+static void change_sides(int times) {
+    int wrong = 0;
+    for (int n = 0; n < times; ++n) {
+        CountingBackend be;
+        auto& behind = be.inner.people[0];
+        auto& front = be.inner.people[1];
+        behind = { true, 0.70f, 0.90f, 200, 60, 0.9f };
+        front = { true, 0.30f, 0.95f, 60, 200 };
+        auto tracker = std::make_unique<mbt::MultiBodyTracker>();
+        tracker->set_places_elsewhere(true);
+        const uint32_t W = 320, H = 200;
+        std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u), mask(LPSCAM_MASK_BYTES, 0u);
+        int own = -1;
+        for (int k = 0; k < 230; ++k) {
+            const float way = std::clamp(static_cast<float>(k - 120) / static_cast<float>(30 + 4 * n), 0.0f, 1.0f);
+            front.cx = 0.30f + 0.40f * way + 0.012f * std::sin(1.9f * static_cast<float>(k + n));
+            behind.cx = 0.70f - 0.40f * way;
+            behind.visible = std::fabs(front.cx - behind.cx) > 0.07f;
+            be.inner.render(frame, W, H);
+            mbt::FrameView f;
+            f.left = frame.data(); f.right = frame.data(); f.width = W; f.height = H;
+            f.timestamp_s = 20.0 + k / 30.0;
+            f.synthetic = true;
+            mbt::TrackerOutput out;
+            tracker->process(be, f, out, mask.data());
+            int here = -1;
+            double near = 0.05;
+            for (int s = 0; s < mbt::kMaxBodies; ++s) {
+                const auto& q = out.slots[static_cast<size_t>(s)];
+                const double d = std::fabs(0.5 * (static_cast<double>(q.landmarks[11].x) + q.landmarks[12].x) - front.cx);
+                if (((out.seen_mask >> s) & 1u) && d < near) { near = d; here = s; }
+            }
+            if (k == 110) own = here;
+            wrong += k > 120 && here != own ? 1 : 0;
+        }
+    }
+    std::printf(",\"change_sides\":%d", wrong);
+}
+
+/*
+ * Somebody in the same clothes, nearer and so larger in the picture, walks up to a dancer and stops right in front of them,
+ * `times` times with other timings: the one pose that is left stands where the dancer stood. Frames in which it was not in the
+ * slot of whoever is in front.
+ */
+static void stops_in_front(int times) {
+    int wrong = 0;
+    for (int n = 0; n < times; ++n) {
+        CountingBackend be;
+        auto& behind = be.inner.people[0];
+        auto& front = be.inner.people[1];
+        behind = { true, 0.66f, 0.90f, 200, 60 };
+        front = { true, 0.25f, 0.95f, 200, 60, 1.35f };
+        auto tracker = std::make_unique<mbt::MultiBodyTracker>();
+        tracker->set_places_elsewhere(true);
+        const uint32_t W = 320, H = 200;
+        std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u), mask(LPSCAM_MASK_BYTES, 0u);
+        int own = -1;
+        for (int k = 0; k < 190; ++k) {
+            front.cx = 0.25f + 0.41f * std::clamp(static_cast<float>(k - 120) / static_cast<float>(12 + 3 * n), 0.0f, 1.0f);
+            behind.visible = std::fabs(front.cx - behind.cx) > 0.09f;
+            be.inner.render(frame, W, H);
+            mbt::FrameView f;
+            f.left = frame.data(); f.right = frame.data(); f.width = W; f.height = H;
+            f.timestamp_s = 20.0 + k / 30.0;
+            f.synthetic = true;
+            mbt::TrackerOutput out;
+            tracker->process(be, f, out, mask.data());
+            int here = -1;
+            double nearest = 0.05;
+            for (int s = 0; s < mbt::kMaxBodies; ++s) {
+                const auto& q = out.slots[static_cast<size_t>(s)];
+                const double d = std::fabs(0.5 * (static_cast<double>(q.landmarks[11].x) + q.landmarks[12].x) - front.cx);
+                if (((out.seen_mask >> s) & 1u) && d < nearest) { nearest = d; here = s; }
+            }
+            if (k == 110) own = here;
+            wrong += k > 120 && here != own ? 1 : 0;
+        }
+    }
+    std::printf(",\"stops_in_front\":%d", wrong);
+}
+
+/*
+ * A dancer who was hidden comes back elsewhere, half covered: for 5 frames in other colours. Frames until they were followed,
+ * and from then until the tracker knew who they are (-1 = never).
+ */
+static void half_covered() {
+    CountingBackend be;
+    be.inner.people[0] = { true, 0.25f, 0.95f, 60, 200 };
+    be.inner.people[1] = { true, 0.70f, 0.90f, 200, 60 };
+    auto tracker = std::make_unique<mbt::MultiBodyTracker>();
+    tracker->set_places_elsewhere(true);
+    const uint32_t W = 320, H = 200;
+    std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u), mask(LPSCAM_MASK_BYTES, 0u);
+    constexpr int kBack = 150;
+    int known = -1, seen = -1;
+    for (int k = 0; k < 260; ++k) {
+        const bool covered = k >= kBack && (seen < 0 || k - seen < 5);
+        be.inner.people[1] = { k < 120 || k >= kBack, k < kBack ? 0.70f : 0.85f, 0.90f, static_cast<uint8_t>(covered ? 90 : 200), static_cast<uint8_t>(covered ? 90 : 60) };
+        be.inner.render(frame, W, H);
+        mbt::FrameView f;
+        f.left = frame.data(); f.right = frame.data(); f.width = W; f.height = H;
+        f.timestamp_s = 20.0 + k / 30.0;
+        f.synthetic = true;
+        mbt::TrackerOutput out;
+        tracker->process(be, f, out, mask.data());
+        if (k < kBack) continue;
+        if (seen < 0 && std::popcount(out.tracked_mask) == 2) seen = k;
+        if (known < 0 && out.returned_mask) known = k - seen;
+    }
+    std::printf(",\"half_covered\":[%d,%d]", seen < 0 ? -1 : seen - kBack, known);
+}
+
+/// Somebody comes in beside a dancer, sideways for 2.5 s and then facing the camera: frames until they are followed.
+static void comes_in_sideways() {
+    CountingBackend be;
+    be.inner.people[0] = { true, 0.30f, 0.95f, 60, 200 };
+    auto tracker = std::make_unique<mbt::MultiBodyTracker>();
+    tracker->set_places_elsewhere(true);
+    const uint32_t W = 320, H = 200;
+    std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u), mask(LPSCAM_MASK_BYTES, 0u);
+    constexpr int kIn = 60, kTurns = kIn + 75;
+    int early = -1, after = -1;
+    for (int k = 0; k < 260; ++k) {
+        be.inner.people[1] = { k >= kIn, 0.70f, 0.90f, 200, 60, 1.0f, 120, k < kTurns ? 0.4f : 1.0f };
+        be.inner.render(frame, W, H);
+        mbt::FrameView f;
+        f.left = frame.data(); f.right = frame.data(); f.width = W; f.height = H;
+        f.timestamp_s = 20.0 + k / 30.0;
+        f.synthetic = true;
+        mbt::TrackerOutput out;
+        tracker->process(be, f, out, mask.data());
+        if (std::popcount(out.tracked_mask) < 2) continue;
+        if (k < kTurns) early = k;
+        else if (after < 0) after = k - kTurns;
+    }
+    std::printf(",\"comes_in_sideways\":[%d,%d]", early, after);
+}
+
+/// Four people, and the detector shows now one and now another: frames until all are followed.
+static void shown_in_turns() {
+    CountingBackend be;
+    be.in_turns = true;
+    be.inner.people[0] = { true, 0.14f, 0.95f, 60, 200 };
+    be.inner.people[1] = { true, 0.38f, 0.90f, 200, 60 };
+    be.inner.people[2] = { true, 0.62f, 0.85f, 90, 90 };
+    be.inner.people[3] = { true, 0.86f, 0.80f, 180, 180 };
+    auto tracker = std::make_unique<mbt::MultiBodyTracker>();
+    tracker->set_places_elsewhere(true);
+    const uint32_t W = 320, H = 200;
+    std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u), mask(LPSCAM_MASK_BYTES, 0u);
+    int all = -1;
+    for (int k = 0; k < 200 && all < 0; ++k) {
+        be.inner.render(frame, W, H);
+        mbt::FrameView f;
+        f.left = frame.data(); f.right = frame.data(); f.width = W; f.height = H;
+        f.timestamp_s = 20.0 + k / 30.0;
+        f.synthetic = true;
+        mbt::TrackerOutput out;
+        tracker->process(be, f, out, mask.data());
+        if (std::popcount(out.tracked_mask) == 4) all = k;
+    }
+    std::printf(",\"shown_in_turns\":%d", all);
 }
 
 /// One person whose first 3 poses are wrong (smaller, on the wall between two people): frames of the next second not seen.
@@ -442,6 +669,12 @@ static int run_shared_runs() {
     who_is_who("behind");
     who_is_who("hidden");
     who_is_who("in_front");
+    who_is_who("nearer");
+    change_sides(6);
+    stops_in_front(5);
+    half_covered();
+    comes_in_sideways();
+    shown_in_turns();
     first_look();
     std::printf("}\n");
     return 0;
