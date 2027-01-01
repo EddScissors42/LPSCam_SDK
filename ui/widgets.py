@@ -4,7 +4,7 @@ Includes the embedded `CameraPreviewCanvas` for smooth 60 FPS live PS4 Camera re
 """
 from __future__ import annotations
 
-from typing import List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence
 
 import cv2
 import numpy as np
@@ -13,6 +13,7 @@ from PySide6.QtCore import (
     QEasingCurve,
     QParallelAnimationGroup,
     QPoint,
+    QPointF,
     QPropertyAnimation,
     QRectF,
     QSize,
@@ -66,39 +67,48 @@ CAMERA_OFF_TEXT = (
 IDLE_TEXTS = {"DRIVER_MISSING": DRIVER_MISSING_TEXT, "OFF": CAMERA_OFF_TEXT}
 
 
-class _FadingPicture(QWidget):
-    """A picture that covers its parent and dissolves. Clicks go through it."""
+SLIDE_MS = 240  # as in Legacy PSCam Sensor
 
-    def __init__(self, parent: QWidget, picture: QPixmap, duration: int):
+
+class _SlidingPictures(QWidget):
+    """
+    Covers its parent with two pictures of it, before and after a change: the old one leaves while the new one comes in
+    by `distance` pixels, from the right (> 0) or from the left (< 0). Clicks go through to the real thing.
+    """
+
+    def __init__(self, parent: "SlidingStackedWidget", old: QPixmap, new: QPixmap, distance: int, duration: int):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._picture = picture
-        self._opacity = 1.0
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
+        self._old, self._new, self._distance = old, new, distance
+        self._left = float(distance)  # still to go
         self.setGeometry(parent.rect())
         self._anim = QVariantAnimation(self)
         self._anim.setDuration(duration)
-        self._anim.setEasingCurve(QEasingCurve.Type.InOutSine)
-        self._anim.setStartValue(1.0)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setStartValue(float(distance))
         self._anim.setEndValue(0.0)
-        self._anim.valueChanged.connect(self._on_opacity)
-        self._anim.finished.connect(parent.end_fade)
+        self._anim.valueChanged.connect(self._on_step)
+        self._anim.finished.connect(parent._end_pictures)
         self._anim.start()
         self.show()
         self.raise_()
 
-    def _on_opacity(self, value) -> None:
-        self._opacity = float(value)
+    def _on_step(self, left) -> None:
+        self._left = float(left)
         self.update()
 
     def paintEvent(self, _event) -> None:
+        dpr = self.devicePixelRatioF()
+        x = round(self._left * dpr) / dpr
         painter = QPainter(self)
-        painter.setOpacity(self._opacity)
-        painter.drawPixmap(0, 0, self._picture)
+        painter.drawPixmap(QPointF(x - self._distance, 0.0), self._old)
+        painter.drawPixmap(QPointF(x, 0.0), self._new)
         painter.end()
 
 
 class SlidingStackedWidget(QStackedWidget):
-    """QStackedWidget with cubic-eased horizontal slide transitions, and a fade for changes nobody asked for."""
+    """QStackedWidget with the cubic-eased horizontal slides of Legacy PSCam Sensor."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -107,34 +117,37 @@ class SlidingStackedWidget(QStackedWidget):
         self._anim_target_index = -1
         self._anim_from_widget: Optional[QWidget] = None
         self._anim_to_widget: Optional[QWidget] = None
-        self._fade: Optional[_FadingPicture] = None
-        self.currentChanged.connect(self._keep_fade_on_top)
+        self._pictures: Optional[_SlidingPictures] = None
 
-    def fade_over(self, duration: int = 420) -> None:
-        """Call right before changing what is shown: a picture of it as it is now stays on top and dissolves."""
+    def slide_over(self, change: Callable[[], None], *, from_right: bool, distance: int = 0) -> None:
+        """
+        Runs `change` and slides from what was on the screen to what is there now (by `distance` pixels, 0: a whole page).
+        For changes of more than the page on top, such as the sidebar: the page that leaves keeps its old look.
+        """
         self.finish_slide()
         if not self.isVisible() or self.size().isEmpty():
+            change()
             return
-        picture = self.grab()  # with what is left of a fade that is still running
-        self.end_fade()
-        self._fade = _FadingPicture(self, picture, duration)
+        old = self.grab()  # with a slide that is still running
+        self._end_pictures()
+        change()
+        if distance and not from_right:  # something came in on the left: the strip on the right is empty meanwhile
+            old.fill(QColor(PALETTE["bg_window"]))
+        by = distance or self.width()
+        self._pictures = _SlidingPictures(self, old, self.grab(), by if from_right else -by, SLIDE_MS)
 
-    def _keep_fade_on_top(self, _index: int) -> None:
-        if self._fade is not None:
-            self._fade.raise_()  # the stack raises the page it changes to
-
-    def end_fade(self) -> None:
-        fade, self._fade = self._fade, None
-        if fade is not None:
-            fade.hide()
-            fade.deleteLater()
+    def _end_pictures(self) -> None:
+        pictures, self._pictures = self._pictures, None
+        if pictures is not None:
+            pictures.hide()
+            pictures.deleteLater()
 
     def resizeEvent(self, event) -> None:
-        self.end_fade()
+        self._end_pictures()
         super().resizeEvent(event)
 
     def stop_animation(self) -> None:
-        self.end_fade()
+        self._end_pictures()
         if self.anim_group is not None:
             grp = self.anim_group
             self.anim_group = None
@@ -179,10 +192,10 @@ class SlidingStackedWidget(QStackedWidget):
             if prev_to is not None:
                 prev_to.move(0, 0)
 
-    def slide_to_index(self, index: int, duration: int = 220) -> bool:
+    def slide_to_index(self, index: int, duration: int = SLIDE_MS) -> bool:
         if index < 0 or index >= self.count():
             return False
-        self.end_fade()
+        self._end_pictures()
         self.finish_slide()
         if index == self.currentIndex():
             return True

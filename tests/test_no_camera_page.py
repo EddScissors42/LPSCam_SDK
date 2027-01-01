@@ -237,18 +237,31 @@ class TestNoCameraPage(unittest.TestCase):
         self.assertTrue(win.diagnostics_page.btn_run.isEnabled())
         self.assertIn("by itself", win.no_camera_page.accessibleName())
 
-    def test_fade_starts_from_what_was_on_the_screen(self):
+    def test_slides_from_what_was_on_the_screen_to_what_is_there_now(self):
         win = self.window(GONE)
-        stack = win.root_stack
-        steps = (
-            win.no_camera_page.btn_diagnostics.click, win.diagnostics_page.btn_back.click,
-            lambda: self.probe(win, READY), lambda: [self.probe(win, GONE) for _ in range(2)],
+        stack, page, side = win.root_stack, win.width(), win.sidebar_frame.minimumWidth()
+        steps = (  # > 0: the new one comes from the right
+            (win.no_camera_page.btn_diagnostics.click, page),
+            (win.diagnostics_page.btn_back.click, -page),
+            (lambda: self.probe(win, READY), page),
+            (lambda: [self.probe(win, GONE) for _ in range(2)], -page),
+            (win.no_camera_page.btn_diagnostics.click, page),
+            (lambda: self.probe(win, READY), -side),
+            (lambda: [self.probe(win, GONE) for _ in range(2)], side),
         )
-        for i, step in enumerate(steps):
+        for i, (step, distance) in enumerate(steps):
+            before = stack.grab().toImage()
             step()
-            on_top = [w for w in stack.children() if w.isWidgetType() and w.isVisible()][-1]
-            self.assertIs(on_top, stack._fade, i)
-            self.assertEqual(stack.grab().toImage().pixel(480, 300), stack._fade._picture.toImage().pixel(480, 300), i)
+            pictures = stack._pictures
+            self.assertIs([w for w in stack.children() if w.isWidgetType() and w.isVisible()][-1], pictures, i)
+            self.assertEqual(pictures._distance, distance, i)
+            if abs(distance) == page:
+                self.assertEqual(stack.grab().toImage(), before, f"step {i}: starts with the old look")
+            pictures._on_step(0.0)
+            shown = stack.grab().toImage()
+            stack._end_pictures()
+            if self.shown(win) == "message":  # the others go on working meanwhile
+                self.assertEqual(stack.grab().toImage(), shown, f"step {i}: ends with the new look")
 
     def test_tab_shows_the_focus(self):
         win = self.window(GONE)
@@ -257,42 +270,29 @@ class TestNoCameraPage(unittest.TestCase):
         QTest.keyClick(card, Qt.Key.Key_Tab)
         self.assertTrue(card._kbd_focus)
 
-    def test_fade_ends_and_lets_clicks_through(self):
+    def test_slide_ends_and_lets_clicks_through(self):
         win = self.window(GONE)
         self.probe(win, READY)
-        cover = win.root_stack._fade
-        self.assertTrue(cover.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
-        self.assertEqual(cover.geometry(), win.root_stack.rect())
-        self.assertTrue(_pump_events_until(lambda: win.root_stack._fade is None))
+        pictures = win.root_stack._pictures
+        self.assertTrue(pictures.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        self.assertEqual(pictures.geometry(), win.root_stack.rect())
+        self.assertTrue(_pump_events_until(lambda: win.root_stack._pictures is None))
         self.probe(win, GONE)
         self.probe(win, GONE)
         win.resize(1100, 700)
         _APP.processEvents()
-        self.assertIsNone(win.root_stack._fade, "a picture of the old size would not fit")
+        self.assertIsNone(win.root_stack._pictures, "a picture of the old size would not fit")
 
-    def test_fade_during_a_slide(self):
+    def test_unplugged_while_the_settings_slide_away(self):
         win = self.window(READY)
         win._open_settings_page()
         win._close_settings_page()  # still sliding
         for _ in range(2):
             self.probe(win, GONE)
         self.assertEqual(self.shown(win), "message")
-        self.assertTrue(_pump_events_until(lambda: win.root_stack._fade is None))
+        self.assertTrue(_pump_events_until(lambda: win.root_stack._pictures is None))
         self.assertEqual(self.shown(win), "message")
         self.assertEqual([win.root_stack.widget(i).isVisible() for i in range(3)], [False, False, True])
-
-    def test_nothing_moves_once_it_is_in(self):
-        win = self.window(GONE)
-        page = win.no_camera_page
-        self.assertTrue(_pump_events_until(lambda: not page._timer.isActive()))
-        self.assertEqual(page.btn_diagnostics.appear, 1.0)
-        self.assertEqual(page._part(0.14), 1.0)
-        self.probe(win, READY)
-        for _ in range(2):
-            self.probe(win, GONE)
-        self.assertTrue(page._timer.isActive(), "it comes in again")
-        self.probe(win, READY)
-        self.assertFalse(page._timer.isActive())
 
 
 if __name__ == "__main__":

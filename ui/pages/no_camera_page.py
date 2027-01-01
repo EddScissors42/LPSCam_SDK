@@ -8,15 +8,12 @@ from __future__ import annotations
 import math
 from typing import Optional
 
-from PySide6.QtCore import QEasingCurve, QElapsedTimer, QEvent, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QAbstractButton, QWidget
 
 from ui.theme import PALETTE
 from ui.widgets import is_keyboard_focus
-
-FRAME_MS = 16  # while the page comes in, nothing moves after that
-INTRO_MS = 700
 
 TITLE = "Camera Not Connected"
 LINE = "Plug your PlayStation 4 Camera into a USB 3.0 port."
@@ -77,7 +74,6 @@ class BigCardButton(QAbstractButton):
         self._font_heading = font_heading
         self._font_body = font_body
         self._kbd_focus = False
-        self.appear = 1.0
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAccessibleName(title)
         self.setAccessibleDescription(subtitle)
@@ -112,7 +108,6 @@ class BigCardButton(QAbstractButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        p.setOpacity(self.appear)
         h = float(self.height())
         u = h / 58.0  # the sidebar button is 58 px high
         box = QRectF(self.rect()).adjusted(2.5, 2.5, -2.5, -2.5)
@@ -168,8 +163,6 @@ class NoCameraPage(QWidget):
         self._font_title = font_title
         self._font_body = font_body
         self._camera = QPixmap()
-        self._intro = QElapsedTimer()
-        self._intro.start()
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.set_opens_by_itself(True)
 
@@ -180,39 +173,15 @@ class NoCameraPage(QWidget):
         self.btn_diagnostics.clicked.connect(self.diagnostics_requested)
         self.setFocusProxy(self.btn_diagnostics)
 
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._on_frame)
-
     def set_opens_by_itself(self, yes: bool) -> None:
         """No: the camera is turned off in this window."""
         self.line = LINE + (OPENS_BY_ITSELF if yes else "")
         self.setAccessibleName(f"{TITLE}. {self.line}")
         self.update()
 
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._intro.restart()
-        self._place()
-        self._timer.start(FRAME_MS)
-
-    def hideEvent(self, event) -> None:
-        self._timer.stop()
-        super().hideEvent(event)
-
-    def _on_frame(self) -> None:
-        if self._intro.elapsed() > INTRO_MS:
-            self._timer.stop()
-        self._place()
-        self.update()
-
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._place()
-
-    def _part(self, start: float, length: float = 0.55) -> float:
-        """Progress of one piece of the entrance: the pieces rise one after the other."""
-        t = (self._intro.elapsed() / INTRO_MS - start) / length
-        return QEasingCurve(QEasingCurve.Type.OutCubic).valueForProgress(max(0.0, min(1.0, t)))
 
     def _scale(self) -> float:
         return max(0.72, min(2.0, min(self.width() / 1280.0, self.height() / 720.0)))
@@ -223,9 +192,7 @@ class NoCameraPage(QWidget):
     def _place(self) -> None:
         sc, card = self._scale(), self.btn_diagnostics
         card_w, card_h = int(round(520 * sc)), int(round(104 * sc))
-        card.appear = self._part(0.32)
-        y = self._top() + 268 * sc + 20 * sc * (1.0 - card.appear)
-        card.setGeometry(QRect((self.width() - card_w) // 2, int(round(y)), card_w, card_h))
+        card.setGeometry(QRect((self.width() - card_w) // 2, int(round(self._top() + 268 * sc)), card_w, card_h))
 
     def paintEvent(self, _event) -> None:
         w, sc, dpr, top = self.width(), self._scale(), self.devicePixelRatioF(), self._top()
@@ -234,27 +201,21 @@ class NoCameraPage(QWidget):
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         p.fillRect(self.rect(), QColor(PALETTE["bg_window"]))
 
-        shown = self._part(0.0)
-        rise = 22 * sc * (1.0 - shown)
         px_w = int(round(210 * sc * dpr))
         if self._camera.width() != px_w:
             self._camera = draw_camera_with_x(px_w)
         cam_w, cam_h = self._camera.width() / dpr, self._camera.height() / dpr
-        p.setOpacity(shown)
         # Centered on the camera itself: the badge hangs out on the right
         x = (w - cam_w * 99.0 / CAMERA_W) * 0.5
-        p.drawPixmap(QRectF(x, top + rise, cam_w, cam_h), self._camera, QRectF(self._camera.rect()))
+        p.drawPixmap(QRectF(x, top, cam_w, cam_h), self._camera, QRectF(self._camera.rect()))
 
-        shown = self._part(0.14)
-        rise = 22 * sc * (1.0 - shown)
-        p.setOpacity(shown)
         center = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
         p.setPen(QColor(PALETTE["ps_blue"]))
         p.setFont(_font(self._font_title, 48 * sc, QFont.Weight.DemiBold))
-        p.drawText(QRectF(0, top + 114 * sc + rise, w, 74 * sc), center, TITLE)
+        p.drawText(QRectF(0, top + 114 * sc, w, 74 * sc), center, TITLE)
         p.setPen(QColor(PALETTE["text_muted"]))
         p.setFont(_font(self._font_body, 19 * sc, QFont.Weight.Normal))
-        p.drawText(QRectF(0, top + 189 * sc + rise, w, 30 * sc), center, self.line)
+        p.drawText(QRectF(0, top + 189 * sc, w, 30 * sc), center, self.line)
         p.end()
 
 

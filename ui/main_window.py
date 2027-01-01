@@ -506,21 +506,29 @@ class LPSCamSDKWindow(QMainWindow):
     def _set_no_camera(self, no_camera: bool) -> None:
         if no_camera == self._no_camera:
             return
-        if not self._settings_open:
-            self.root_stack.fade_over()
-        self._no_camera = no_camera
-        self._sync_root_view()
+
+        def change() -> None:
+            self._no_camera = no_camera
+            self._sync_root_view()
+
+        if self._settings_open:
+            change()
+        elif self._active_page == "diagnostics":  # it stays, only the sidebar comes or goes
+            self.root_stack.slide_over(change, from_right=no_camera, distance=self.sidebar_frame.minimumWidth())
+        else:
+            self.root_stack.slide_over(change, from_right=not no_camera)
 
     def _open_diagnostics_without_camera(self) -> None:
-        self.root_stack.fade_over()
-        self.switch_page("diagnostics", animate=False)
-        self.diagnostics_page.setFocus(Qt.FocusReason.OtherFocusReason)  # Esc goes back
+        def change() -> None:
+            self.switch_page("diagnostics", animate=False)
+            self.diagnostics_page.setFocus(Qt.FocusReason.OtherFocusReason)  # Esc goes back
+
+        self.root_stack.slide_over(change, from_right=True)
 
     def _leave_diagnostics(self) -> None:
         """Back to the page for a missing camera. With a camera the sidebar does this."""
         if self._no_camera and self._active_page == "diagnostics" and not self._settings_open:
-            self.root_stack.fade_over()
-            self.switch_page(self._last_component, animate=False)
+            self.root_stack.slide_over(lambda: self.switch_page(self._last_component, animate=False), from_right=False)
 
     def _sync_root_view(self) -> None:
         """Without a camera the window has no components to offer: NoCameraPage, or Diagnostics without the sidebar."""
@@ -573,9 +581,8 @@ class LPSCamSDKWindow(QMainWindow):
         if not self._settings_open:
             return
         if self._no_camera and self._active_page != "diagnostics":  # unplugged in the meantime
-            self.root_stack.fade_over()
             self._settings_open = False
-            self._sync_root_view()
+            self.root_stack.slide_over(self._sync_root_view, from_right=False)
         else:
             self._settings_open = False
             self.root_stack.slide_to_index(_ROOT_SHELL)
