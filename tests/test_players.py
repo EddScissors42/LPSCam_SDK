@@ -104,6 +104,22 @@ class TestPlayerGate(unittest.TestCase):
         self.assertEqual((first, second), (0, 2))
         self.assertLessEqual(t, 8.0, "turns on the spot: not walking")
 
+    def test_steps_from_side_to_side_are_dancing(self):
+        for i in range(4):
+            with self.subTest(i=i):
+                (_, first), (t, second) = self._numbers(f"side_steps_{i}", 1)
+                self.assertEqual((first, second), (0, 2))
+                self.assertLessEqual(t, 5.5)
+
+    def test_strolling_past_squatting_or_shaky_feet_are_not(self):
+        self.assertEqual([n for _, n in self._numbers("strolls", 1)], [0, -1])
+        for scene in ("squats", "shaky_30", "shaky_60"):
+            with self.subTest(scene=scene):
+                self.assertEqual(self._numbers(scene, 1), [(0.0, 0)])
+        changes = self._numbers("rests_shaky", 1)
+        self.assertEqual([n for _, n in changes], [0, 2, 0], "shaky feet do not keep a resting player in")
+        self.assertLessEqual(changes[-1][0], 30.0)
+
     def test_two_who_start_together_both_play(self):
         self.assertEqual(self._numbers("starts_late", 0), [(0.0, 1)])
         (_, first), (t, second) = self._numbers("starts_late", 1)

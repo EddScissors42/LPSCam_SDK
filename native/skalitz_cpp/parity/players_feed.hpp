@@ -47,6 +47,11 @@ struct Actor {
     int    left_slot = -1;                    // recognised as the one who had left that tracker slot
     int    unlike = -1;                       //   and whoever is in this one looks less like that person
     double beat_hz = 0.9;                     // arms and legs, up and down again
+    double size = 1.0;                        //   and how large (1 = large moves)
+    double sway = 0.0, sway_s = 4.0;          // steps this far to both sides (picture widths), there and back in `sway_s`
+    double sway_at = 0.0;                     //   where in that (0..1) they are at t = 0
+    double squat_at = 1e9;                    // goes down and up again once, in 1.4 s
+    double shaky = 0.0;                       // jitter of the feet (picture heights; a third of it everywhere else)
 };
 
 static constexpr double kAspect = 1.6;
@@ -64,7 +69,7 @@ static LPSCamBodySlot body(const Actor& a, double x, double t, uint32_t id) {
     for (int i = 0; i < static_cast<int>(LPSCAM_LANDMARK_COUNT); ++i) set(i, 0.0, 0.5);
     for (int i = 0; i <= 10; ++i) set(i, 0.0, 0.22);
     const bool dances = (t >= a.dance_from && t < a.dance_to) || t >= a.dance_from2 || (a.limbs_swing && t < a.walk_to);
-    const double swing = dances ? std::sin(2.0 * 3.14159265 * a.beat_hz * t) : 0.0;
+    const double swing = dances ? a.size * std::sin(2.0 * 3.14159265 * a.beat_hz * t) : 0.0;
     const double arms = a.legs_only ? 0.0 : swing, legs = a.legs_only ? swing : 0.3 * swing;
     const double half = a.turns ? 0.75 + 0.25 * std::sin(2.0 * 3.14159265 * t / 4.0) : 0.5;
     set(lm::LEFT_SHOULDER, -half, 0.35);
@@ -75,6 +80,20 @@ static LPSCamBodySlot body(const Actor& a, double x, double t, uint32_t id) {
     set(lm::RIGHT_WRIST, 0.9 + 0.3 * arms, 0.52 + 0.9 * unit * arms);
     set(lm::LEFT_ANKLE, -0.3 - 0.9 * legs, 0.90);
     set(lm::RIGHT_ANKLE, 0.3 + 0.9 * legs, 0.90);
+    const double down = t >= a.squat_at && t < a.squat_at + 1.4 ? 0.22 * std::sin(3.14159265 * (t - a.squat_at) / 1.4) : 0.0;
+    uint32_t h = static_cast<uint32_t>(t * 1000.0) * 2654435761u;
+    const auto noise = [&h](double size) {   // the sum of four dice: about a normal one of that size
+        double n = 0.0;
+        for (int i = 0; i < 4; ++i) { h ^= h << 13; h ^= h >> 17; h ^= h << 5; n += (h & 0xffffu) / 65535.0 - 0.5; }
+        return static_cast<float>(size * 1.732 * n);
+    };
+    for (int i = 0; i < static_cast<int>(LPSCAM_LANDMARK_COUNT); ++i) {
+        const bool foot = i == lm::LEFT_ANKLE || i == lm::RIGHT_ANKLE;
+        if (!foot) s.landmarks[i].y += static_cast<float>(down);
+        if (!(a.shaky > 0.0)) continue;
+        s.landmarks[i].x += noise((foot ? 1.0 : 1.0 / 3.0) * a.shaky / kAspect);
+        s.landmarks[i].y += noise((foot ? 1.0 : 1.0 / 3.0) * a.shaky);
+    }
     return s;
 }
 
@@ -83,6 +102,7 @@ struct Scene {
     double             seconds;
     std::vector<Actor> who;      // actor i is in tracker slot i
     double             hole_at = 1e9, hole = 0.0;   // no video for `hole` s; only actor 0 is elsewhere in the dance afterwards
+    double             fps = 30.0;
 };
 
 /// Prints every change of a scene as [time, actor, player number] (0 = only watches) and who watches at the end.
@@ -96,8 +116,8 @@ static void play(const Scene& sc) {
     uint32_t id = 0u;
     std::string changes;
     uint32_t idle = 0u;
-    for (int k = 0; k < static_cast<int>(sc.seconds * 30.0); ++k) {
-        const double t = k / 30.0, gone = t >= sc.hole_at ? sc.hole : 0.0;
+    for (int k = 0; k < static_cast<int>(sc.seconds * sc.fps); ++k) {
+        const double t = k / sc.fps, gone = t >= sc.hole_at ? sc.hole : 0.0;
         mbt::TrackerOutput out;
         std::array<int, mbt::kMaxBodies> here;
         here.fill(-1);
@@ -114,7 +134,8 @@ static void play(const Scene& sc) {
                 if (again && a.unlike >= 0) out.less_like[s] = 1u << a.unlike;
                 if (a.other) out.other_mask |= 1u << s;
             }
-            const double x = (again && a.x2 >= 0.0 ? a.x2 : a.x) + a.walk * ((std::min)(t, a.walk_to) - a.from);
+            const double x = (again && a.x2 >= 0.0 ? a.x2 : a.x) + a.walk * ((std::min)(t, a.walk_to) - a.from)
+                + a.sway * std::sin(2.0 * 3.14159265 * (t / a.sway_s + a.sway_at));
             out.scale[s] = a.scale;
             raw[s] = body(a, x, t + (i == 0 ? gone : 0.0), ids[s]);
             out.raw[s] = &raw[s];
@@ -215,6 +236,30 @@ static int run_player_gate() {
         c.walk = 0.24; c.walk_to = 7.0; c.limbs_swing = true;
         scenes.push_back({ "walks_in", 20.0, { actor(0.75, 0.0), c } });
     }
+    {   // Dancers who step 0.4 and 0.5 m to each side with small moves of the arms, seen from some moment of that on
+        const double steps[4][3] = { { 0.106, 4.0, 0.0 }, { 0.106, 3.0, 0.4 }, { 0.133, 4.0, 0.25 }, { 0.133, 6.0, 0.7 } };
+        const char* const names[4] = { "side_steps_0", "side_steps_1", "side_steps_2", "side_steps_3" };
+        for (int i = 0; i < 4; ++i) {
+            Actor c = actor(0.7, 1.0, 1.0);
+            c.size = 0.6; c.beat_hz = 0.8;
+            c.sway = steps[i][0]; c.sway_s = steps[i][1]; c.sway_at = steps[i][2];
+            scenes.push_back({ names[i], 8.0, { actor(0.2, 0.0), c } });
+        }
+    }
+    {   // Strolls past at 0.5 m/s with swinging arms
+        Actor c = actor(0.0, 1e9, 1.0);
+        c.walk = 0.13; c.limbs_swing = true; c.to = 8.0;
+        scenes.push_back({ "strolls", 9.0, { actor(0.5, 0.0), c } });
+    }
+    scenes.push_back({ "squats", 12.0, { actor(0.4, 0.0), actor(0.8, 1e9) } });
+    scenes.back().who[1].squat_at = 4.0;
+    for (const bool fast : { false, true }) {   // stands there, badly lit feet: they jump by 3 cm, the rest by 1 cm
+        scenes.push_back({ fast ? "shaky_60" : "shaky_30", 15.0, { actor(0.4, 0.0), actor(0.8, 1e9) } });
+        scenes.back().who[1].shaky = 0.0128;
+        scenes.back().fps = fast ? 60.0 : 30.0;
+    }
+    scenes.push_back({ "rests_shaky", 32.0, { actor(0.4, 0.0), actor(0.7, 0.0) } });
+    scenes.back().who[1].dance_to = 10.0; scenes.back().who[1].shaky = 0.0128;
     scenes.push_back({ "in_front", 16.0, { actor(0.5, 0.0), actor(0.2, 1e9, 8.0) } });
     scenes.back().who[0].to = 10.0; scenes.back().who[0].from2 = 11.2; scenes.back().who[0].known = true;
     scenes.back().who[1].walk = 0.15; scenes.back().who[1].to = 13.0;

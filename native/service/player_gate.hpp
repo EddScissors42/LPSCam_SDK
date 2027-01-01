@@ -57,9 +57,9 @@ inline constexpr double kSampleS        = 0.4;    // ACTIVITY_SAMPLE_S
 inline constexpr double kHalfPictureS   = 0.017;  // three looks of 0.1333 s are 0.3999 s: a fourth would make it 0.53 s, the beat of many songs
 inline constexpr double kDeadband       = 0.3;    // ACTIVITY_DEADBAND
 inline constexpr double kStepCap        = 1.5;    // _step_sum
-inline constexpr double kAdmitMaxDrift  = 1.5;    // ADMIT_MAX_DRIFT (within 1 s)
-inline constexpr double kDriftWindowS   = 1.0;
-inline constexpr double kWalkS          = 2.0;    // or this far within this time: they walk, slowly
+inline constexpr double kAdmitMaxDrift  = 1.5;    // ADMIT_MAX_DRIFT (about 0.6 m): this far per second, they walk
+inline constexpr double kWalkS          = 2.0;    // nobody joins that far from where they were this long ago (steps to
+                                                  //   both sides of one place are dancing)
 inline constexpr double kWalkNearer     = 1.5;    // times as large or as small within that time: towards the camera or away
                                                   //   (1.4 for a dancer who bends down)
 inline constexpr double kInFrontS       = 6.0;    // who is not the only player, lost a moment ago, may stand in front of them
@@ -140,7 +140,7 @@ private:
     using Samples = std::deque<std::pair<double, double>>;   // (time, value)
     struct Point { bool ok = false; double x = 0.0, y = 0.0; };
     using Pair = std::array<Point, 2>;
-    struct Swing { Pair low{}, high{}; };   // how far two points went to each side
+    struct Swing { Pair low{}, high{}; };   // how far two points went to each side (picture heights)
 
     struct Record {             // one person in one tracker slot
         bool     tracked = false;
@@ -166,10 +166,11 @@ private:
         double   x = 0.0, y = 0.0, w = 0.0;
         double   scale = 0.0;        // TrackerOutput::scale
         double   walked_s = -1e9;    // last time they were walking
+        bool     away = false;       // kAdmitMaxDrift or more from where they were kWalkS ago
         double   depth_m = 0.0;      // stereo, else 0
         bool     has_smooth = false, has_sample = false;
         double   smooth_t = 0.0, sample_t = 0.0;
-        Pair     wrists{};
+        Pair     wrists{}, ankles{};
         Swing    arm_swing{}, leg_swing{};   // since the last sample
         Samples  arms, legs, drift, size;
     };
@@ -188,11 +189,8 @@ private:
         for (const auto& q : v) n += q.first > since ? q.second : 0.0;
         return n;
     }
-    /// How far the value is from what it was `window_s` ago.
-    static double changed(const Samples& v, double window_s) {
-        for (const auto& q : v) { if (v.back().first - q.first <= window_s) return std::fabs(v.back().second - q.second); }
-        return 0.0;
-    }
+    /// How far the value is from the oldest one in the window.
+    static double changed(const Samples& v) { return v.empty() ? 0.0 : std::fabs(v.back().second - v.front().second); }
     /// How much they moved on the spot. Arms and legs swing while somebody walks too: that is not dancing.
     static double danced(const Record& r) { return sum(r.arms, r.walked_s) + sum(r.legs, r.walked_s); }
     static void push(Samples& v, double now, double value, double window_s) {
@@ -200,13 +198,14 @@ private:
         while (now - v.front().first > window_s) v.pop_front();
     }
 
-    Pair points(const LPSCamBodySlot& b, int left, int right, double x, double y, double unit) const {
+    /// Two landmarks from the point (x, y), in picture heights.
+    Pair points(const LPSCamBodySlot& b, int left, int right, double x, double y) const {
         Pair out;
         const int idx[2] = { left, right };
         for (size_t k = 0; k < 2; ++k) {
             const LPSCamLandmark& p = b.landmarks[idx[k]];
             if (!((std::min)(p.visibility, p.presence) >= kMinConfidence)) continue;
-            out[k] = Point{ true, (p.x - x) * aspect_ / unit, (p.y - y) / unit };
+            out[k] = Point{ true, (p.x - x) * aspect_, p.y - y };
         }
         return out;
     }
@@ -222,10 +221,19 @@ private:
             v.high[k] = Point{ true, (std::max)(v.high[k].x, now[k].x), (std::max)(v.high[k].y, now[k].y) };
         }
     }
-    static double step(const Swing& v) {
+    /// In body units. One unit for the whole swing: it grows with a raised arm, and still hands measured with it look by look would move.
+    static double step(const Swing& v, double unit) {
         double n = 0.0;
-        for (size_t k = 0; k < 2; ++k) n += (std::max)(0.0, (std::min)(kStepCap, std::hypot(v.high[k].x - v.low[k].x, v.high[k].y - v.low[k].y)) - kDeadband);
+        for (size_t k = 0; k < 2; ++k) n += (std::max)(0.0, (std::min)(kStepCap, std::hypot(v.high[k].x - v.low[k].x, v.high[k].y - v.low[k].y) / unit) - kDeadband);
         return n;
+    }
+    /// A short smoothing (by time, so the same at any frame rate): `k` = how much of `raw` is taken.
+    static void smooth(Pair& v, const Pair& raw, double k) {
+        for (size_t i = 0; i < 2; ++i) {
+            const Point e = v[i];
+            v[i] = raw[i];
+            if (raw[i].ok && e.ok) v[i] = Point{ true, e.x + k * (raw[i].x - e.x), e.y + k * (raw[i].y - e.y) };
+        }
     }
 
     /// The person is gone from the tracker slot.
@@ -268,31 +276,27 @@ private:
         const double unit = (std::max)({ std::hypot((static_cast<double>(rs.x) - ls.x) * aspect_, static_cast<double>(rs.y) - ls.y),
                                          0.25 * (static_cast<double>(bottom) - top), 1e-3 });
 
-        // A short smoothing of the wrists (by time, so the same at any frame rate), then a sample every 0.4 s
-        const Pair raw = points(*b, lm::LEFT_WRIST, lm::RIGHT_WRIST, c.x, c.y, unit);
+        // Wrists from the shoulders, ankles on the floor (a squat moves the shoulders), then a sample every 0.4 s
         const double k = r.has_smooth ? 1.0 - std::exp(-(std::max)(0.0, now - r.smooth_t) / kSmoothS) : 1.0;
-        for (size_t i = 0; i < 2; ++i) {
-            const Point e = r.wrists[i];
-            r.wrists[i] = raw[i];
-            if (raw[i].ok && r.has_smooth && e.ok) r.wrists[i] = Point{ true, e.x + k * (raw[i].x - e.x), e.y + k * (raw[i].y - e.y) };
-        }
+        smooth(r.wrists, points(*b, lm::LEFT_WRIST, lm::RIGHT_WRIST, c.x, c.y), k);
+        smooth(r.ankles, points(*b, lm::LEFT_ANKLE, lm::RIGHT_ANKLE, 0.0, 0.0), k);
         r.has_smooth = true;
         r.smooth_t = now;
-        const Pair ankles = points(*b, lm::LEFT_ANKLE, lm::RIGHT_ANKLE, c.x, c.y, unit);
         widen(r.arm_swing, r.wrists);
-        widen(r.leg_swing, ankles);
+        widen(r.leg_swing, r.ankles);
+        // In the units of now: somebody who turns gets narrower, and where they stand in units of that would jump
+        const double far_x = kAdmitMaxDrift * unit;
+        r.away = !r.drift.empty() && std::fabs(c.x * aspect_ - r.drift.front().second) > far_x;
         if (r.has_sample && now - r.sample_t < kSampleS - kHalfPictureS) return;
-        push(r.arms, now, step(r.arm_swing), kWindowS);
-        push(r.legs, now, step(r.leg_swing), kWindowS);
+        push(r.arms, now, step(r.arm_swing, unit), kWindowS);
+        push(r.legs, now, step(r.leg_swing, unit), kWindowS);
         r.arm_swing = { r.wrists, r.wrists };
-        r.leg_swing = { ankles, ankles };
+        r.leg_swing = { r.ankles, r.ankles };
         push(r.drift, now, c.x * aspect_, kWalkS);
         if (r.scale > 0.0) push(r.size, now, std::log(r.scale), kWalkS);
         r.has_sample = true;
         r.sample_t = now;
-        // In the units of now: somebody who turns gets narrower, and where they stand in units of that would jump
-        const double far_x = kAdmitMaxDrift * unit;
-        if (changed(r.drift, kDriftWindowS) > far_x || changed(r.drift, kWalkS) > far_x || changed(r.size, kWalkS) > std::log(kWalkNearer)) r.walked_s = now;
+        if (changed(r.drift) > far_x * (std::max)(1.0, now - r.drift.front().first) || changed(r.size) > std::log(kWalkNearer)) r.walked_s = now;
         const double arms = sum(r.arms), all = arms + sum(r.legs);
         r.moved = r.moved || danced(r) >= kStayLevel;
         if (arms >= kActiveLevel || (r.in_game && all >= kStayLevel)) {
@@ -439,7 +443,7 @@ private:
             return;
         }
         r.held = r.held || !alone;
-        if (now - r.since < kAdmitMinS || danced(r) < kAdmitActivity) return;
+        if (now - r.since < kAdmitMinS || r.away || danced(r) < kAdmitActivity) return;
         if (r.depth_m > 0.0 && std::isfinite(dz) && dz > kAdmitMaxDzM) return;
         for (const auto& q : left_) { if (waits_for_its_player(q, now) && !together(r, q)) return; }
         for (const auto& o : rec_) { if (o.in_game && !o.moved && now - o.since < kWindowS) return; }   // they may be about to dance
