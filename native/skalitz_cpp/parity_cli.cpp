@@ -861,7 +861,7 @@ static int mask_compose() {
  */
 class ScriptedBackend final : public lpscam::mbt::BodyInferenceBackend {
 public:
-    struct Person { bool visible = false; float cx = 0.5f; float score = 0.9f; uint8_t u = 128, v = 128; };
+    struct Person { bool visible = false; float cx = 0.5f; float score = 0.9f; uint8_t u = 128, v = 128; float size = 1.0f; uint8_t luma = 120; float wide = 1.0f; };   // wide < 1: sideways
     std::array<Person, 5> people{};
     float scale = 0.6f;
     int background_frames = 0;   // > 0: a background detector that answers this many frames later
@@ -887,15 +887,23 @@ public:
         ++waits;
         return find(f, out, max_out);
     }
+    /// The tracker takes the bodies it knows out of a run's picture (hide_bodies.hpp), except where `self` stands.
+    static bool hidden(const lpscam::mbt::FrameView& f, const Person& p) {
+        const auto here = [&p](const LPSCamBodySlot* b) {
+            return b && std::fabs(0.5f * (b->landmarks[lm::LEFT_SHOULDER].x + b->landmarks[lm::RIGHT_SHOULDER].x) - p.cx) < 0.05f;
+        };
+        for (int i = 0; i < f.n_known; ++i) if (here(f.known[static_cast<size_t>(i)])) return !here(f.self);
+        return false;
+    }
     int find(const lpscam::mbt::FrameView& f, lpscam::PersonDetection* out, int max_out) const {
         int k = 0;
         for (const auto& p : people) {
-            if (!p.visible || k >= max_out) continue;
+            if (!p.visible || k >= max_out || hidden(f, p)) continue;
             lpscam::PersonDetection d{};
             d.score = p.score;
-            d.xmin = p.cx - 0.03f; d.xmax = p.cx + 0.03f; d.ymin = y(0.15f); d.ymax = y(0.25f);
-            d.kp[0][0] = p.cx; d.kp[0][1] = y(0.56f);
-            d.kp[1][0] = p.cx; d.kp[1][1] = y(0.18f);
+            d.xmin = p.cx - 0.03f * p.size; d.xmax = p.cx + 0.03f * p.size; d.ymin = y(0.15f, p); d.ymax = y(0.25f, p);
+            d.kp[0][0] = p.cx; d.kp[0][1] = y(0.56f, p);
+            d.kp[1][0] = p.cx; d.kp[1][1] = y(0.18f, p);
             lpscam::detector::detection_roi(d, static_cast<int>(f.width), static_cast<int>(f.height));
             out[k++] = d;
         }
@@ -911,9 +919,9 @@ public:
         int best = -1;
         float best_d = 1e9f;
         for (int i = 0; i < static_cast<int>(people.size()); ++i) {
-            if (!people[static_cast<size_t>(i)].visible) continue;
+            if (!people[static_cast<size_t>(i)].visible || hidden(f, people[static_cast<size_t>(i)])) continue;
             const float dx = std::fabs(people[static_cast<size_t>(i)].cx * fw - r.cx);
-            const float dy = std::fabs(y(0.53f) * fh - r.cy);
+            const float dy = std::fabs(y(0.53f, people[static_cast<size_t>(i)]) * fh - r.cy);
             if (dx > r.side * 0.5f || dy > r.side * 0.5f) continue;
             if (dx + dy < best_d) { best_d = dx + dy; best = i; }
         }
@@ -926,16 +934,16 @@ public:
         return true;
     }
 
-    float y(float v) const { return 0.5f + (v - 0.5f) * scale; }
+    float y(float v, const Person& p) const { return 0.5f + (v - 0.5f) * scale * p.size; }
 
     void fill(const Person& p, LPSCamBodySlot& s, uint8_t* mask) const {
-        const auto X = [&](float x) { return p.cx + (x - 0.5f) * scale; };
+        const auto X = [&](float x) { return p.cx + (x - 0.5f) * scale * p.size * p.wide; };
         s.tracked = 1u;
         s.presence_score = 0.95f;
         s.depth_m = 2.2f;
         s.depth_source = LPSCAM_DEPTH_MONOCULAR;
         auto set = [&](int i, float x, float yy) {
-            s.landmarks[i] = { X(x), y(yy), 0.0f, 0.95f, 0.95f };
+            s.landmarks[i] = { X(x), y(yy, p), 0.0f, 0.95f, 0.95f };
             s.world_landmarks[i] = { (x - 0.5f) * 1.6f, (0.55f - yy) * 1.6f, 0.0f };
         };
         for (int i = 0; i <= 10; ++i) set(i, 0.50f, 0.20f);
@@ -946,7 +954,7 @@ public:
         set(23, 0.45f, 0.56f); set(24, 0.55f, 0.56f); set(25, 0.44f, 0.74f); set(26, 0.56f, 0.74f);
         set(27, 0.44f, 0.90f); set(28, 0.56f, 0.90f); set(29, 0.43f, 0.92f); set(30, 0.57f, 0.92f);
         set(31, 0.42f, 0.92f); set(32, 0.58f, 0.92f);
-        s.bbox[0] = X(0.30f); s.bbox[1] = y(0.20f); s.bbox[2] = X(0.70f); s.bbox[3] = y(0.92f);
+        s.bbox[0] = X(0.30f); s.bbox[1] = y(0.20f, p); s.bbox[2] = X(0.70f); s.bbox[3] = y(0.92f, p);
         if (!mask) return;
         for (uint32_t yy = 0; yy < LPSCAM_MASK_HEIGHT; ++yy) {
             const float ny = (static_cast<float>(yy) + 0.5f) / LPSCAM_MASK_HEIGHT;
@@ -964,12 +972,12 @@ public:
         for (size_t i = 0; i + 3 < yuy2.size(); i += 4) { yuy2[i] = 120; yuy2[i + 1] = 128; yuy2[i + 2] = 120; yuy2[i + 3] = 128; }
         for (const auto& p : people) {
             if (!p.visible) continue;
-            const int x0 = static_cast<int>((p.cx - 0.10f * scale) * w), x1 = static_cast<int>((p.cx + 0.10f * scale) * w);
-            const int y0 = static_cast<int>(y(0.30f) * h), y1 = static_cast<int>(y(0.60f) * h);
+            const int x0 = static_cast<int>((p.cx - 0.10f * scale * p.size * p.wide) * w), x1 = static_cast<int>((p.cx + 0.10f * scale * p.size * p.wide) * w);
+            const int y0 = static_cast<int>(y(0.30f, p) * h), y1 = static_cast<int>(y(0.60f, p) * h);
             for (int yy = (std::max)(0, y0); yy < (std::min)(static_cast<int>(h), y1); ++yy) {
                 for (int xx = (std::max)(0, x0) & ~1; xx + 1 < (std::min)(static_cast<int>(w), x1); xx += 2) {
                     uint8_t* q = yuy2.data() + (static_cast<size_t>(yy) * w + xx) * 2u;
-                    q[1] = p.u; q[3] = p.v;
+                    q[0] = q[2] = p.luma; q[1] = p.u; q[3] = p.v;
                 }
             }
         }
@@ -1253,12 +1261,14 @@ static int fallback_regression(bool with_detector) {
  * MultiBodyTracker::set_quality_level: the same scripted scenes at level 0 and 1 (the level is set at frame 60, once
  * everybody is tracked). Prints per scene and level: frames whose bodies equal level 0 byte for byte, frames whose mask
  * differs, frames where a body's own chest carries another value than its slot's, and detector runs after frame 60.
+ * Input: the limit.
  *   solo   one person walks slowly          duo    two people apart
  *   cross  two people walk past each other  lost   the second of two is hidden for 0.4 s (still coasting)
  */
 static int quality_levels() {
     namespace mbt = lpscam::mbt;
-    (void)read_numbers();
+    const auto in = read_numbers();
+    const int limit = in.empty() ? mbt::kPhaseLimit : static_cast<int>(in[0]);
     static const char* const scenes[] = { "solo", "duo", "cross", "lost" };
     const uint32_t W = 320, H = 200;
     constexpr int kFrames = 240;
@@ -1272,7 +1282,7 @@ static int quality_levels() {
             be.with_detector = true;
             be.inner.people[0] = { true, 0.30f, 0.95f, 60, 200 };
             be.inner.people[1] = { sc != 0, 0.70f, 0.90f, 200, 60 };
-            auto tracker = std::make_unique<mbt::MultiBodyTracker>(2);
+            auto tracker = std::make_unique<mbt::MultiBodyTracker>(limit);
             std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u), mask(LPSCAM_MASK_BYTES, 0u);
             int equal = 0, mask_diff = 0, wrong = 0, runs0 = 0, both = 0;
             for (int k = 0; k < kFrames; ++k) {
@@ -1320,17 +1330,20 @@ static int quality_levels() {
  *   same / other / moved   one dancer, away for `gap` s; back with the same look, another look, another look and place
  *   duo_*                  two dancers; both leave, then only player 2 comes back (same look, another look)
  *   left_2nd               player 1 leaves for good, then player 2 leaves too and is back with another look
- *   guest                  player 2 stays, player 1 leaves and somebody else comes in
+ *   guest / guest_far      player 2 stays, player 1 leaves and somebody else comes in, where they were or elsewhere
+ * Input: the limit. Also printed: the slots 5 s after they are back.
  */
 static int return_places() {
     namespace mbt = lpscam::mbt;
-    (void)read_numbers();
+    const auto in = read_numbers();
+    const int limit = in.empty() ? mbt::kPhaseLimit : static_cast<int>(in[0]);
     struct Scene { const char* name; bool two; double gap; bool other; bool moved; int kind; };
     const Scene scenes[] = {
         { "same", false, 1.0, false, false, 0 },      { "other", false, 1.0, true, false, 0 },
         { "other_long", false, 5.0, true, false, 0 }, { "moved", false, 1.0, true, true, 0 },
         { "duo_same", true, 1.0, false, false, 0 },   { "duo_other", true, 1.0, true, false, 0 },
         { "left_2nd", true, 1.0, true, false, 1 },    { "guest", true, 1.0, true, false, 2 },
+        { "guest_far", true, 1.0, true, true, 2 },
     };
     const uint32_t W = 320, H = 200;
     std::printf("{");
@@ -1339,11 +1352,11 @@ static int return_places() {
         ScriptedBackend be;
         be.people[0] = { true, 0.30f, 0.95f, 60, 200 };
         be.people[1] = { c.two, 0.70f, 0.90f, 200, 60 };
-        auto tracker = std::make_unique<mbt::MultiBodyTracker>(2);
+        auto tracker = std::make_unique<mbt::MultiBodyTracker>(limit);
         std::vector<uint8_t> frame(static_cast<size_t>(W) * H * 2u, 0u), mask(LPSCAM_MASK_BYTES, 0u);
         const int leave = 90, back = leave + static_cast<int>(c.gap * 30.0);
-        uint32_t before = 0u, after = 0u, later = 0u;
-        for (int k = 0; k < back + 60; ++k) {
+        uint32_t before = 0u, after = 0u, later = 0u, end = 0u;
+        for (int k = 0; k < back + 150; ++k) {
             auto& P = be.people;
             const size_t who = c.two && c.kind != 2 ? 1u : 0u;   // the one who comes back
             const bool away = k >= leave && k < back;
@@ -1351,7 +1364,7 @@ static int return_places() {
             if (c.kind == 0 && c.two) P[0].visible = k < leave;
             if (c.kind == 1) P[0].visible = k < 30;   // away for 2 s when player 2 leaves
             if (k == back && c.other) { P[who].u = 128; P[who].v = 30; }
-            if (k == back && c.moved) P[who].cx = 0.62f;
+            if (k == back && c.moved) P[who].cx = c.two ? 0.45f : 0.62f;
             be.render(frame, W, H);
             mbt::FrameView fv;
             fv.left = frame.data(); fv.right = frame.data(); fv.width = W; fv.height = H;
@@ -1362,8 +1375,9 @@ static int return_places() {
             if (k == 25) before = out.tracked_mask;
             if (k == back + 30) after = out.tracked_mask;
             if (k == back + 59) later = out.tracked_mask;
+            if (k == back + 149) end = out.tracked_mask;
         }
-        std::printf("%s\"%s\":[%u,%u,%u]", sc ? "," : "", c.name, before, after, later);
+        std::printf("%s\"%s\":[%u,%u,%u,%u]", sc ? "," : "", c.name, before, after, later, end);
     }
     std::printf("}\n");
     return 0;
@@ -1942,6 +1956,7 @@ static int run_ssd_anchors() {
 #include "parity/sensor_clock_feed.hpp"
 #include "parity/body_pacer_feed.hpp"
 #include "parity/quality_governor_feed.hpp"
+#include "parity/players_feed.hpp"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -2006,6 +2021,10 @@ int main(int argc, char** argv) {
     if (mode == "--test-quality-levels") return feed::quality_levels();
     if (mode == "--test-return-places") return feed::return_places();
     if (mode == "--test-background-detector") return feed::background_detector();
+    if (mode == "--test-player-gate") return players_feed::run_player_gate();
+    if (mode == "--test-shared-runs") return players_feed::run_shared_runs();
+    if (mode == "--test-hide-bodies") return players_feed::run_hide_bodies();
+    if (mode == "--test-waiting-match") return players_feed::run_waiting_match();
     if (mode == "--test-turned-crop") return run_turned_crop();
     if (mode == "--test-pipeline-live") return pipeline_checks::run();
     return 2;

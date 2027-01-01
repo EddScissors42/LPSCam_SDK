@@ -41,6 +41,7 @@
 #include <vector>
 
 #include "../common/ipc_win32.hpp"
+#include "hide_bodies.hpp"
 #include "ort_threading.hpp"
 #include "pose_detector_math.hpp"
 
@@ -129,15 +130,27 @@ public:
      * out_ms = ORT Run time only (same convention as the landmark backend).
      */
     int detect_yuy2(const uint8_t* yuy2, int w, int h, float min_score, PersonDetection* out, int max_out,
-                    float& out_ms) {
+                    float& out_ms, const HiddenBodies& hide = {}) {
         out_ms = 0.0f;
-        return prepare(yuy2, w, h) ? run_prepared(min_score, out, max_out, out_ms) : -1;
+        return prepare(yuy2, w, h, hide) ? run_prepared(min_score, out, max_out, out_ms) : -1;
     }
 
-    /// First half of detect_yuy2: the network input. The frame is not needed after it.
-    bool prepare(const uint8_t* yuy2, int w, int h) {
+    /// First half of detect_yuy2: the network input. The frame is not needed after it. `hide` = bodies that are already
+    /// tracked: they are taken out of the picture.
+    bool prepare(const uint8_t* yuy2, int w, int h, const HiddenBodies& hide = {}) {
         if (!ready_ || !yuy2 || w < 16 || h < 16) return false;
         preprocess_letterbox(yuy2, w, h);
+        if (hide.count > 0) {
+            constexpr size_t n = detector::kInputSize;
+            const detector::Letterbox lb = detector::make_letterbox(w, h);
+            const float scale = static_cast<float>(n) / lb.side, fw = static_cast<float>(w), fh = static_cast<float>(h);
+            hide_bodies(hide, detector::kInputSize,
+                        [&](float x, float y, float& X, float& Y) { X = (x * fw - lb.x0) * scale; Y = (y * fh - lb.y0) * scale; },
+                        [&](int x, int y, int c) -> float& {
+                            const size_t p = static_cast<size_t>(y) * n + static_cast<size_t>(x), k = static_cast<size_t>(c);
+                            return input_buf_[input_nchw_ ? k * n * n + p : p * 3u + k];
+                        });
+        }
         frame_w_ = w;
         frame_h_ = h;
         return true;

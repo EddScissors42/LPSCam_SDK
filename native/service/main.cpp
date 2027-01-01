@@ -7,7 +7,7 @@
  *   - Publishes on-demand ONNX Runtime body tracking & 320x240 silhouette to Global\LPSCamBody ('LPB1')
  *   - Opens OV580 WinUSB 8-URB capture ONLY while active_clients > 0
  *   - Loads onnxruntime.dll + pose_landmark_full.onnx (+ pose_detection.onnx) ONLY while body_clients > 0
- *   - Tracks up to LPSCAM_MAX_BODIES bodies (multi_body_tracker.hpp; phase limit 2), single body without the
+ *   - Tracks up to LPSCAM_MAX_BODIES bodies (multi_body_tracker.hpp; player_gate.hpp: who of them plays), single body without the
  *     detector model
  *   - Immediately releases USB & ONNX resources when last client disconnects or crashes
  *
@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -40,6 +41,7 @@
 #include "onnx_backend.hpp"
 #include "pose_detector.hpp"
 #include "multi_body_tracker.hpp"
+#include "player_gate.hpp"
 #include "background_detector.hpp"
 #include "process_priority.hpp"
 #include "quality_governor.hpp"
@@ -500,7 +502,8 @@ static void publish_bodies_to_shm(
     uint32_t provider_id,
     float inference_ms,
     bool is_synthetic,
-    bool skalitz_active
+    bool skalitz_active,
+    int watching = 0
 ) {
     uint32_t body_clients = 0;
     {
@@ -542,6 +545,7 @@ static void publish_bodies_to_shm(
     uint32_t flags = mask_320x240 ? LPSCAM_BODY_FLAG_MASK_VALID : 0u;
     if (is_synthetic)   flags |= LPSCAM_BODY_FLAG_SYNTHETIC;
     if (skalitz_active) flags |= LPSCAM_BODY_FLAG_SKALITZ_ACTIVE;
+    flags |= static_cast<uint32_t>(watching) << LPSCAM_BODY_FLAG_WATCHING_SHIFT;
     g_body_hdr->flags = flags;
 
     MemoryBarrier();
@@ -669,7 +673,7 @@ public:
     OnnxBodyBackend(OnnxPoseBackend& landmarks, PoseDetectorOnnx& detector)
         : lm_(landmarks), det_(detector),
           search_([this](const mbt::FrameView& f) {
-                      return det_.prepare(f.right, static_cast<int>(f.width), static_cast<int>(f.height));
+                      return det_.prepare(f.right, static_cast<int>(f.width), static_cast<int>(f.height), f.hidden());
                   },
                   [this](PersonDetection* out, int max_out, float& ms) {
                       return det_.run_prepared(detector::kDefaultMinScore, out, max_out, ms);
@@ -682,11 +686,11 @@ public:
     }
     int detect(const mbt::FrameView& f, PersonDetection* out, int max_out, float& ms) override {
         return det_.detect_yuy2(f.right, static_cast<int>(f.width), static_cast<int>(f.height),
-                                detector::kDefaultMinScore, out, max_out, ms);
+                                detector::kDefaultMinScore, out, max_out, ms, f.hidden());
     }
     bool infer_roi(const mbt::FrameView& f, TrackRoiState& roi, const float* seed, LPSCamBodySlot& slot,
                    uint8_t* mask, float& ms) override {
-        return lm_.infer_roi(f.right, f.width, f.height, roi, seed, slot, mask, ms);
+        return lm_.infer_roi(f.right, f.width, f.height, roi, seed, slot, mask, ms, f.hidden());
     }
     const float* mask_probability() const override { return lm_.mask_probability(); }
 
@@ -981,16 +985,18 @@ static double monotonic_s() { return static_cast<double>(monotonic_us()) * 1e-6;
 // the first place, so this line answers "the game stopped scoring me".
 class PlacesLog {
 public:
-    void frame(uint32_t mask) {
+    void frame(uint32_t mask, int watching) {
         const uint64_t now = monotonic_us();
-        if (mask == logged_ || (last_us_ != 0u && now - last_us_ < 1000000u)) return;
-        logged_ = mask;
+        const uint32_t all = mask | (static_cast<uint32_t>(watching) << LPSCAM_MAX_BODIES);
+        if (all == logged_ || (last_us_ != 0u && now - last_us_ < 1000000u)) return;
+        logged_ = all;
         last_us_ = now;
         std::string who;
         for (uint32_t i = 0; i < LPSCAM_MAX_BODIES; ++i) {
             if (mask & (1u << i)) who += (who.empty() ? "" : ", ") + std::to_string(i + 1u);
         }
-        service_log("[LPSCamBody] players in view: %s", who.empty() ? "nobody" : who.c_str());
+        const std::string more = watching > 0 ? " (" + std::to_string(watching) + " more only watching)" : "";
+        service_log("[LPSCamBody] players in view: %s%s", who.empty() ? "nobody" : who.c_str(), more.c_str());
     }
 
 private:
@@ -1024,6 +1030,47 @@ private:
     QualityGovernor governor_;
 };
 
+// Who plays and as which player (player_gate.hpp). LPSCAM_PLAYER_GATE=0 makes everybody in view a player, in the order
+// they were found; the synthetic people do not dance, so there it is off unless LPSCAM_PLAYER_GATE=1.
+class Players {
+public:
+    Players(mbt::MultiBodyTracker& tracker, bool on_by_default) : tracker_(tracker), gate_(wanted(on_by_default)) {
+        tracker_.set_places_elsewhere(gate_.on());
+        service_log("[LPSCamBody] players: %s", gate_.on() ? "whoever dances" : "everybody in view");
+    }
+
+    /// Turns the tracker's output into players: `out.slots`, `out.tracked_mask` and `mask` go by place afterwards.
+    void frame(mbt::TrackerOutput& out, uint8_t* mask, double now, double aspect) {
+        gate_.frame(out, now, aspect);
+        tracker_.set_watchers(gate_.watchers(), gate_.idle_watchers());
+        watching_ = std::popcount(gate_.watchers());
+        out.tracked_mask = gate_.renumber(out.slots, mask);
+        static const char* const what[] = { "joins", "is back", "stood still while others danced: out until they dance",
+                                            "never moved: gives the place to who dances" };
+        for (const auto& e : gate_.events()) {
+            if (now - last_log_s_ < 0.2 && ++skipped_ > 3) continue;   // a flood says nothing
+            if (now - last_log_s_ >= 0.2) skipped_ = 0;
+            last_log_s_ = now;
+            service_log("[LPSCamBody] player %d %s", e.place + 1, what[static_cast<int>(e.what)]);
+        }
+    }
+    int watching() const { return watching_; }
+    int place(int slot) const { return gate_.place(slot); }   // of a tracker slot, -1 = watches
+
+private:
+    static bool wanted(bool on_by_default) {
+        wchar_t buf[8] = {};
+        const DWORD n = GetEnvironmentVariableW(L"LPSCAM_PLAYER_GATE", buf, 8);
+        return n == 1u && (buf[0] == L'0' || buf[0] == L'1') ? buf[0] == L'1' : on_by_default;
+    }
+
+    mbt::MultiBodyTracker& tracker_;
+    gate::PlayerGate       gate_;
+    int                    watching_ = 0;
+    int                    skipped_ = 0;
+    double                 last_log_s_ = -1e9;
+};
+
 static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping, lpscam::BodyPacer& pacer) {
     std::vector<uint8_t> mask_buf(LPSCAM_MASK_BYTES, 0);
     SyntheticBodyBackend be(g_synthetic_bodies);
@@ -1034,8 +1081,8 @@ static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping, l
     auto tracker = std::make_unique<mbt::MultiBodyTracker>(limit);
     apply_energy_shaping(*tracker, shaping);
     tracker->set_features(load_skalitz_features());
-    service_log("[LPSCamBody] Synthetic multi-body tracking: %u bodies (phase limit %d).", be.count(),
-                tracker->phase_limit());
+    service_log("[LPSCamBody] Synthetic multi-body tracking: %u bodies (limit %d).", be.count(), tracker->phase_limit());
+    Players players(*tracker, /*on_by_default=*/false);
     g_body_init_state.store(1);
 
     std::vector<uint8_t> left_yuy2;
@@ -1065,10 +1112,11 @@ static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping, l
         fv.synthetic = true;
         mbt::TrackerOutput out;
         const bool tracked = tracker->process(be, fv, out, mask_buf.data());
+        if (tracked) players.frame(out, mask_buf.data(), fv.timestamp_s, static_cast<double>(w) / h);
         if (ts_us == 0u) ts_us = monotonic_us();
         if (tracked && pacer.push(out.slots.data(), ts_us)) {
             publish_bodies_to_shm(out.slots.data(), mask_buf.data(), last_vseq, ts_us, LPSCAM_PROVIDER_SYNTHETIC,
-                                  out.inference_ms, true, true);
+                                  out.inference_ms, true, true, players.watching());
         }
         if (g_synthetic_load_ms > 0.0 && (g_synthetic_load_s <= 0.0 || elapsed_s < g_synthetic_load_s)) {
             Sleep(static_cast<DWORD>(g_synthetic_load_ms));
@@ -1079,6 +1127,15 @@ static void run_synthetic_multi_body_loop(const EnergyShapingProfile& shaping, l
     }
     reset_body_shm_idle();
     g_body_init_state.store(0);
+}
+
+// LPSCAM_MAX_PLAYERS=1..4: fewer people followed at once than the 4 the service can (a slow PC).
+static int max_bodies() {
+    wchar_t buf[8] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LPSCAM_MAX_PLAYERS", buf, 8);
+    if (n == 1u && buf[0] >= L'1' && buf[0] <= L'4') return buf[0] - L'0';
+    if (n > 0u) service_log("[LPSCamBody] ignoring LPSCAM_MAX_PLAYERS (1 to 4)");
+    return mbt::kPhaseLimit;
 }
 
 static bool detector_dml_requested() {
@@ -1145,12 +1202,14 @@ static void run_body_tracking_loop() {
     detector.initialize(backend.ort_api(), backend.ort_env(),
                         backend.provider_id() == LPSCAM_PROVIDER_DIRECTML && detector_dml_requested());
     OnnxBodyBackend be(backend, detector);
-    auto tracker = std::make_unique<mbt::MultiBodyTracker>();
+    auto tracker = std::make_unique<mbt::MultiBodyTracker>(max_bodies());
     apply_energy_shaping(*tracker, shaping);
     tracker->set_features(load_skalitz_features());
-    service_log("[LPSCamBody] Body tracking: %s (phase limit %d of %u).",
-                detector.available() ? "multi-body" : "single-body (no person detector)",
-                detector.available() ? tracker->phase_limit() : 1, static_cast<unsigned>(LPSCAM_MAX_BODIES));
+    const bool several = detector.available() && tracker->phase_limit() > 1;
+    service_log("[LPSCamBody] Body tracking: %s (up to %d).",
+                several ? "multi-body" : detector.available() ? "single-body" : "single-body, no person detector",
+                several ? tracker->phase_limit() : 1);
+    Players players(*tracker, /*on_by_default=*/true);
     g_body_init_state.store(1);
 
     std::vector<uint8_t> left_yuy2;
@@ -1178,14 +1237,15 @@ static void run_body_tracking_loop() {
         fv.synthetic = g_synthetic_mode;
         mbt::TrackerOutput out;
         const bool tracked = tracker->process(be, fv, out, mask_buf.data());
+        if (tracked) players.frame(out, mask_buf.data(), fv.timestamp_s, static_cast<double>(w) / h);
         if (ts_us == 0u) ts_us = monotonic_us();
         if (tracked && pacer.push(out.slots.data(), ts_us)) {
             publish_bodies_to_shm(out.slots.data(), mask_buf.data(), last_vseq, ts_us, backend.provider_id(),
-                                  out.inference_ms, false, true);
+                                  out.inference_ms, false, true, players.watching());
         }
         const double work_ms = static_cast<double>(monotonic_us() - work_t0) * 1e-3;
         quality.frame(*tracker, work_ms);
-        places.frame(out.tracked_mask);
+        places.frame(out.tracked_mask, players.watching());
         timing.tick(*tracker, work_ms);
     }
 

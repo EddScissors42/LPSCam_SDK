@@ -57,6 +57,9 @@ _SLOT_COLORS_BGR: dict[int, tuple[tuple[int, int, int], tuple[int, int, int]]] =
 }
 
 
+SUBTITLE = "The skeleton a game gets."
+
+
 def _slot_number(body: dict) -> int:
     """1-based slot of a body dict (matches the mask value and the _SLOT_COLORS_BGR key)."""
     try:
@@ -423,7 +426,7 @@ class BodyPage(QWidget):
         title_col.setSpacing(1)
         self.lbl_title = QLabel("Body Tracking", self)
         self.lbl_sub = QLabel(
-            "The skeleton a game gets.",
+            SUBTITLE,
             self,
         )
         title_col.addWidget(self.lbl_title)
@@ -673,6 +676,7 @@ class BodyPage(QWidget):
     def set_active_state(self, active: bool, error_text: str = "") -> None:
         self._starting = False
         self._active = bool(active)
+        self._show_watching(0)
         self.inspector.reset()
         self._error_text = str(error_text or "")
         if self._active:
@@ -707,10 +711,18 @@ class BodyPage(QWidget):
                 self.set_active_state(False)
 
     _last_ms = 0.0
+    _watching = 0
+
+    def _show_watching(self, n: int) -> None:
+        """People in view without a skeleton: the service sends a game only who dances."""
+        if n != self._watching:
+            self._watching = n
+            self.lbl_sub.setText(f"{n} {'person' if n == 1 else 'people'} watching: dance to join." if n else SUBTITLE)
 
     def update_body_metrics(self, body_frame: Optional[dict]) -> None:
         if not body_frame:
             return
+        self._show_watching(int(body_frame.get("watching") or 0))
         prov = str(body_frame.get("provider") or "None")
         ms = self._last_ms = float(body_frame.get("inference_ms") or 0.0) or self._last_ms  # 0: no AI run in this frame
         skalitz_tag = "Skalitz · " if body_frame.get("skalitz_active") else ""
@@ -721,19 +733,21 @@ class BodyPage(QWidget):
             ordered = sorted(bodies, key=_slot_number)
             self.pill_bodies.set_tone("ok", f"Bodies: {len(bodies)}")
             n_stereo = sum(1 for b in ordered if str(b.get("depth_source") or "") == "Stereo")
-            d_tag = "Stereo" if n_stereo == len(ordered) else ("Mono" if n_stereo == 0 else "Stereo/Mono")
             energy = [
                 int(round(max(0.0, min(1.0, float(b.get("energy_norm", 0.0)))) * 100.0)) for b in ordered
             ]
             if len(ordered) == 1:
-                depth_txt = f"{float(ordered[0].get('depth_m', 0.0)):.2f} m"
+                depth_txt = f"{float(ordered[0].get('depth_m', 0.0)):.2f} m · {'Stereo' if n_stereo else 'Mono'}"
                 energy_txt = f"{energy[0]}%"
-            else:
-                depth_txt = " · ".join(
-                    f"P{_slot_number(b)} {float(b.get('depth_m', 0.0)):.2f} m" for b in ordered
-                )
+            elif len(ordered) == 2:
+                depth_txt = " · ".join(f"P{_slot_number(b)} {float(b.get('depth_m', 0.0)):.2f}" for b in ordered) + " m"
                 energy_txt = " · ".join(f"P{_slot_number(b)} {e}%" for b, e in zip(ordered, energy, strict=True))
-            self.pill_depth.set_tone("ok" if n_stereo > 0 else "neutral", f"Distance: {depth_txt} · {d_tag}")
+            else:  # no room for names: the n-th number is player n, "–" = nobody in that place
+                by_place = {_slot_number(b): (f"{float(b.get('depth_m', 0.0)):.1f}", str(e)) for b, e in zip(ordered, energy, strict=True)}
+                places = [by_place.get(n, ("–", "–")) for n in range(1, max(by_place) + 1)]
+                depth_txt = " · ".join(d for d, _e in places) + " m"
+                energy_txt = " · ".join(e for _d, e in places) + "%"
+            self.pill_depth.set_tone("ok" if n_stereo > 0 else "neutral", f"Distance: {depth_txt}")
             self.pill_energy.set_tone("ok" if max(energy) >= 26 else "neutral", f"Energy: {energy_txt}")
         else:
             self.pill_bodies.set_tone("neutral", "Bodies: 0")

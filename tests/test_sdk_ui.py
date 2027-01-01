@@ -313,6 +313,36 @@ class TestLPSCamSDKUI(unittest.TestCase):
             finally:
                 win_drv.close()
 
+    def test_readout_of_several_people_fits_the_smallest_window(self):
+        from PySide6.QtWidgets import QApplication
+
+        with tempfile.TemporaryDirectory() as td:
+            win = self._build_window(td, initial_page="body")
+            try:
+                win.resize(win.minimumSize())
+                win.show()
+                page = win.body_page
+                for places in ((0, 1), (0, 1, 2, 3), (0, 2, 3)):
+                    page.update_body_metrics({"provider": "CPU", "inference_ms": 31.4, "bodies": [
+                        {"slot": s, "depth_m": 2.35 + 0.2 * s, "depth_source": "Stereo", "energy_norm": (1.0, 0.0, 0.57, 1.0)[s]} for s in places]})
+                    for _ in range(3):
+                        QApplication.processEvents()
+                    for pill in (page.pill_bodies, page.pill_depth, page.pill_energy):
+                        self.assertGreaterEqual(pill.width(), pill.sizeHint().width(), pill.text())
+                # the n-th number is player n; nobody in place 2
+                self.assertEqual(page.pill_bodies.text(), "Bodies: 3")
+                self.assertIn(" · –", page.pill_depth.text())
+                self.assertEqual(page.pill_energy.text(), "Energy: 100 · – · 57 · 100%")
+                # who only watches has no skeleton: the page says so, as long as it lasts
+                for n, text in ((1, "1 person watching: dance to join."), (2, "2 people watching: dance to join."), (0, "The skeleton a game gets.")):
+                    page.update_body_metrics({"bodies": [], "watching": n})
+                    self.assertEqual(page.lbl_sub.text(), text)
+                page.update_body_metrics({"bodies": [], "watching": 2})
+                page.set_active_state(False)
+                self.assertEqual(page.lbl_sub.text(), "The skeleton a game gets.")
+            finally:
+                win.close()
+
     def test_ui_has_no_driver_install_calls(self):
         ui_dir = ROOT_DIR / "ui"
         self.assertFalse((ui_dir / "pages" / "driver_page.py").exists())

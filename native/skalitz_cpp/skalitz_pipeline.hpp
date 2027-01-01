@@ -101,6 +101,8 @@ public:
         has_last_ts_ = false;
         last_ts_s_ = 0.0;
         pending_dt_s_ = 0.0;
+        waited_s_ = 0.0;
+        energy_raw_ = energy_norm_ = 0.0f;
         latency_ms_ = -1.0;
         own_ms_ = 0.0;
         pose_interval_ms_ = 0.0;
@@ -116,6 +118,7 @@ public:
         energy_meter_.reset();
         mask_refiner_.reset();
         has_last_ts_ = false;
+        waited_s_ = 0.0;
         latency_ms_ = -1.0;
         pose_interval_ms_ = 0.0;
     }
@@ -223,6 +226,9 @@ public:
             person_lock_.reset();
             forget_motion(dt_raw);
         }
+        // Seconds since the last pose this body got a run for: `dt`, plus the frames on which it waited for its turn
+        const double dt_seen = waited_s_ > 0.0 ? std::clamp(dt + waited_s_, 0.004, 0.25) : dt;
+        waited_s_ = 0.0;
 
         // 0. Dancer identity gate (Python DancerIdentityLock.validate_candidate): an impostor / background jump is
         //    treated as "no person this frame", so the locked dancer is coasted instead of blended into it.
@@ -233,7 +239,7 @@ public:
                 cand_sig = TorsoSignatureYuv::extract_from_yuy2(right_yuy2, width, height, slot);
             }
             const int rejected = identity_.rejected_streak();
-            if (!identity_.validate(slot, cand_sig, dt)) {
+            if (!identity_.validate(slot, cand_sig, dt_seen)) {
                 slot.tracked = 0u;
                 identity_rejected_ = true;
             } else if (rejected > 0 && identity_.rejected_streak() == 0 && identity_.stable_frames() == 1) {
@@ -245,12 +251,14 @@ public:
             // The filters do not advance without a detection: the next one gets the whole elapsed time
             pending_dt_s_ += dt_raw;
             // Attempt inertial coasting across micro-dropouts (450 ms, 650 ms while overlapping another dancer)
-            if (person_lock_.coast(dt, slot, mask_320x240)) {
+            if (person_lock_.coast(dt_seen, slot, mask_320x240)) {
                 auto snap = energy_meter_.decay_no_body(dt);
                 slot.energy_raw  = static_cast<float>(snap.mean_rad_s);
                 slot.energy_norm = static_cast<float>(std::clamp(snap.energy_factor, 0.0, 1.0));
+                energy_raw_ = slot.energy_raw;
+                energy_norm_ = slot.energy_norm;
                 refine_mask(slot, mask_320x240, mask_pid);
-                conf_hold_.apply(slot, dt, nullptr, /*coasting=*/true);
+                conf_hold_.apply(slot, dt_seen, nullptr, /*coasting=*/true);
                 keep_completed_inferred(slot);
             } else {
                 forget_motion(dt_raw);
@@ -260,7 +268,7 @@ public:
             return;
         }
 
-        // Seconds since this body's last detection (the published-state stages keep the single-frame dt)
+        // Seconds since this body's last detection (the published-state stages use dt_seen: they ran while it coasted)
         const double dt_det_raw = dt_raw + pending_dt_s_;
         const double dt_det = std::clamp(dt_det_raw, 0.004, 0.25);
         pending_dt_s_ = 0.0;
@@ -426,10 +434,10 @@ public:
         refine_mask(slot, mask_320x240, mask_pid);
 
         // 8. Update PersonLock (inertial velocity history, re-entry LERP, YUY2 torso appearance signature)
-        person_lock_.record_valid(slot, mask_320x240, right_yuy2, width, height, dt);
+        person_lock_.record_valid(slot, mask_320x240, right_yuy2, width, height, dt_seen);
 
         // 10. Published confidence hold (after every consumer of the raw value, coasting history included)
-        conf_hold_.apply(slot, dt, &observed_conf);
+        conf_hold_.apply(slot, dt_seen, &observed_conf);
         for (int i = 0; i < lm::COUNT; ++i) completed_[static_cast<size_t>(i)] = completed[i];
         keep_completed_inferred(slot);
 
@@ -439,9 +447,33 @@ public:
         const auto energy = energy_meter_.update_blazepose_33(world, dt_det);
         slot.energy_raw  = static_cast<float>(energy.mean_rad_s);
         slot.energy_norm = static_cast<float>(std::clamp(energy.energy_factor, 0.0, 1.0));
+        energy_raw_ = slot.energy_raw;
+        energy_norm_ = slot.energy_norm;
 
         const double own = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
         own_ms_ = 0.9 * own_ms_ + 0.1 * (std::min)(20.0, own);
+    }
+
+    /*
+     * A frame on which this body gets no landmark run on purpose: 3 or 4 dancers share the runs that fit into a frame
+     * (Python handle_missing(is_staggered_hold=True)). `slot` and the mask get the pose projected to now, published like
+     * a real one; the filters stand still and the next detection gets the whole elapsed time. False when there is
+     * nothing to project (no pose yet, or the body is coasting): call process() with an untracked slot, as after a miss.
+     */
+    bool hold(double timestamp_s, LPSCamBodySlot& slot, uint8_t* mask_320x240) {
+        if (!has_last_ts_ || !std::isfinite(timestamp_s) || !(timestamp_s > last_ts_s_)) return false;
+        const double dt = timestamp_s - last_ts_s_;
+        if (dt > kVideoHoleS || !person_lock_.peek(waited_s_ + dt, slot, mask_320x240)) return false;
+        last_ts_s_ = timestamp_s;
+        pending_dt_s_ += dt;
+        waited_s_ += dt;
+        identity_rejected_ = false;
+        mask_ms_ = 0.0;
+        slot.energy_raw = energy_raw_;
+        slot.energy_norm = energy_norm_;
+        for (int i = 0; i < lm::COUNT; ++i) slot.landmarks[i].visibility = conf_hold_.held(i);
+        keep_completed_inferred(slot);
+        return true;
     }
 
 private:
@@ -620,6 +652,9 @@ private:
     }
 
     double                      mask_ms_ = 0.0;
+    double                      waited_s_ = 0.0;      // hold(): frames without a run since the last process()
+    float                       energy_raw_ = 0.0f;   // last published energy, repeated while the body waits
+    float                       energy_norm_ = 0.0f;
     SilhouetteMaskRefinerCpp    mask_refiner_;
     LimbDepthFusionCpp          limb_depth_;
     ConfidenceHoldCpp           conf_hold_;

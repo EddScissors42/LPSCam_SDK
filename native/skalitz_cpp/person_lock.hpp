@@ -346,6 +346,7 @@ public:
     static constexpr double kDamping        = 0.70;
     static constexpr double kCrowdedCoastMs = 650.0;   // handle_missing(is_crowded=True)
     static constexpr double kCrowdedDamping = 0.65;
+    static constexpr double kHoldMs         = 650.0;   // handle_missing(is_staggered_hold=True), see peek()
     static constexpr double kInframeMargin  = 0.12;
     static constexpr double kFloorY         = 0.58;    // last real Spine at or below this: dropout on the floor
     static constexpr double kFloorPointY    = 0.60;    // 2D points below this fall with 0.55 of their speed
@@ -476,14 +477,9 @@ public:
     ) {
         if (!has_last_) return false;
         dt_sec = clamp_dt(dt_sec);
-        const double fw = frame_w_, fh = frame_h_;
+        const double fh = frame_h_;
 
-        if (coasting_frames_ == 0) {
-            // Judged once, from the last real detection, never from extrapolated joints
-            const Vec3& sp = pos2_[kSpine];
-            const bool inframe = sp.x >= kInframeMargin * fw && sp.x <= (1.0 - kInframeMargin) * fw && sp.y > 0.0 && sp.y < fh;
-            dropout_on_floor_ = inframe && sp.y >= kFloorY * fh;
-        }
+        if (coasting_frames_ == 0) dropout_on_floor_ = on_floor();   // judged once, from the last real detection
 
         coasting_elapsed_s_ += dt_sec;
         if (coasting_elapsed_s_ * 1000.0 > (crowded_ ? kCrowdedCoastMs : kCoastMs)) {
@@ -506,8 +502,7 @@ public:
             v *= damping;
         }
         const Vec3 spine0 = pos2_[kSpine];
-        const double x_cap = (std::max)(0.0, fw - 1.0);
-        const double y_cap = (std::max)(0.0, fh >= 8.0 ? fh - 4.0 : fh - 1.0);
+        const double x_cap = max_x_px(), y_cap = max_y_px();
         for (int i = 0; i < kPoints; ++i) {
             Vec3& p = pos2_[i];
             Vec3& v = vel2_[i];
@@ -529,13 +524,42 @@ public:
 
         // The cached silhouette follows the Spine
         if (out_mask_320x240 && last_mask_valid_) {
-            const int dx_px = static_cast<int>(std::nearbyint((pos2_[kSpine].x - spine0.x) * (LPSCAM_MASK_WIDTH / fw)));
-            const int dy_px = static_cast<int>(std::nearbyint((pos2_[kSpine].y - spine0.y) * (LPSCAM_MASK_HEIGHT / fh)));
-            shift_mask_320x240(last_mask_.data(), out_mask_320x240, dx_px, dy_px);
+            shift_mask(pos2_[kSpine] - spine0, out_mask_320x240);
             std::memcpy(last_mask_.data(), out_mask_320x240, LPSCAM_MASK_BYTES);
         }
 
         last_slot_ = out_slot;
+        return true;
+    }
+
+    /*
+     * Where the body is `since_s` after its last real pose, for a frame on which it was not looked at on purpose: 3 or 4
+     * dancers share the landmark runs (Python peek(), the 3P/4P checkerboard). It is no dropout, so nothing changes in
+     * here: no confidence is lost and the next real pose is not blended in. False without a real pose to start from,
+     * while coasting and after kHoldMs.
+     */
+    bool peek(double since_s, LPSCamBodySlot& out_slot, uint8_t* out_mask_320x240) const {
+        if (!has_last_ || coasting_active_ || !(since_s >= 0.0) || since_s * 1000.0 > kHoldMs) return false;
+        since_s = (std::min)(since_s, 0.10);   // a late frame must not throw the arms away (Python _resolve_dt)
+        const double x_cap = max_x_px(), y_cap = max_y_px();
+        const bool floor = on_floor();
+        Points p3 = pos3_, p2 = pos2_;
+        for (int i = 0; i < kPoints; ++i) {
+            const Vec3& v3 = vel3_[i];
+            p3[i].x += v3.x * since_s;
+            p3[i].y += v3.y * (floor && v3.y < 0.0 ? kFloorDamping : 1.0) * since_s;
+            p3[i].z = std::clamp(p3[i].z + v3.z * since_s, kMinZ, kMaxZ);
+            const Vec3& v2 = vel2_[i];
+            const double down = p2[i].y >= kFloorPointY * frame_h_ && v2.y > 0.0 ? kFloorDamping : 1.0;
+            p2[i].x = std::clamp(p2[i].x + v2.x * since_s, 0.0, x_cap);
+            p2[i].y = std::clamp(p2[i].y + v2.y * down * since_s, 0.0, y_cap);
+            p2[i].z += v2.z * since_s;
+        }
+        out_slot = last_slot_;
+        out_slot.tracked = 1u;
+        out_slot.body_id = stable_body_id_;
+        store(out_slot, p3, p2);
+        if (out_mask_320x240 && last_mask_valid_) shift_mask(p2[kSpine] - pos2_[kSpine], out_mask_320x240);
         return true;
     }
 
@@ -545,6 +569,24 @@ private:
     static double clamp_dt(double dt) { return std::isfinite(dt) ? std::clamp(dt, 0.004, 0.10) : kRefDt; }
 
     static double finite_or(double v, double fallback) { return std::isfinite(v) ? v : fallback; }
+
+    double max_x_px() const { return (std::max)(0.0, static_cast<double>(frame_w_) - 1.0); }
+    double max_y_px() const { return (std::max)(0.0, static_cast<double>(frame_h_) - (frame_h_ >= 8u ? 4.0 : 1.0)); }
+
+    /// The last real Spine is inside the picture and low: the dancer is on the floor.
+    bool on_floor() const {
+        const Vec3& sp = pos2_[kSpine];
+        const double fw = frame_w_, fh = frame_h_;
+        return sp.x >= kInframeMargin * fw && sp.x <= (1.0 - kInframeMargin) * fw && sp.y > 0.0 && sp.y < fh &&
+               sp.y >= kFloorY * fh;
+    }
+
+    /// The last silhouette moved by `d` source pixels.
+    void shift_mask(const Vec3& d, uint8_t* out) const {
+        shift_mask_320x240(last_mask_.data(), out,
+                           static_cast<int>(std::nearbyint(d.x * (LPSCAM_MASK_WIDTH / static_cast<double>(frame_w_)))),
+                           static_cast<int>(std::nearbyint(d.y * (LPSCAM_MASK_HEIGHT / static_cast<double>(frame_h_)))));
+    }
 
     /* Slot -> absolute 3D points and source-pixel 2D points. A non-finite value keeps the last good one. */
     void load(const LPSCamBodySlot& s, Points& p3, Points& p2) const {
@@ -903,6 +945,8 @@ public:
     static constexpr double kInertiaBonus       = 0.22;
     static constexpr double kStealPenalty       = 2.0;
     static constexpr double kNeutralCost        = 0.65;
+    static constexpr double kTouchWidths        = 1.6;   // 3 and 4 dancers: nearer than this many shoulder widths = touching
+    static constexpr double kLookMaxAgeS        = 0.25;  // a waiting dancer is audited with a look at most this old
 
     struct Result {
         std::array<int, kSlots> det{ -1, -1, -1, -1 };   // slot -> detection index, -1 = none
@@ -910,7 +954,13 @@ public:
         int n_swaps = 0;
     };
 
-    void reset() { *this = MultiPlayerAssociatorCpp{}; }
+    void reset() {
+        const bool rows = learn_in_rows_;
+        *this = MultiPlayerAssociatorCpp{};
+        learn_in_rows_ = rows;
+    }
+    /// Learn and compare looks in a row of 3 or 4 too (see touching); off = exactly as in Python.
+    void set_learn_in_rows(bool on) { learn_in_rows_ = on; }
 
     bool was_crowded() const { return was_crowded_; }
     bool crowded(int s) const { return crowded_[static_cast<size_t>(s)]; }
@@ -938,9 +988,14 @@ public:
      * `dt` = seconds since the last frame (<= 0 = unknown). `usable` = slots a detection may be given to: a
      * detection won by another slot is left unassigned (Python fills empty slots here; the C++ tracker acquires new
      * bodies through its detector). `pinned` >= 0 forces dets[0] to that slot (a lone body never changes slot).
+     * `waiting` = tracked slots that got no landmark run on this frame (3 or 4 dancers share the runs), `since_s` =
+     * seconds since each slot's last pose, `found_by[d]` = slot whose crop found detection d. A waiting slot claims a
+     * detection only when a neighbour's crop slid onto its person (closer to them than to the neighbour), keeps its
+     * crowding flag, and is audited with the look it had a moment ago.
      */
     Result match(std::array<IdentityProfileCpp, kSlots>& profiles, const DetectionFeaturesCpp* dets, int n_dets,
-                 double dt, double now, uint32_t usable = 0xFu, int pinned = -1) {
+                 double dt, double now, uint32_t usable = 0xFu, int pinned = -1, uint32_t waiting = 0u,
+                 const std::array<double, kSlots>* since_s = nullptr, const std::array<int, kSlots>* found_by = nullptr) {
         Result out{};
         std::array<int, kMaxDets> idx{};
         int n = 0;
@@ -949,6 +1004,9 @@ public:
         }
         if (n == 0) return out;   // nothing to learn: crowding and audit state stay
         if (!(std::isfinite(dt) && dt > 0.0)) dt = std::numeric_limits<double>::quiet_NaN();
+        std::array<double, kSlots> gap;
+        gap.fill(dt);
+        if (since_s) gap = *since_s;
         const auto det = [&](int j) -> const DetectionFeaturesCpp& { return dets[idx[static_cast<size_t>(j)]]; };
 
         std::array<int, kSlots> a;   // slot -> position in idx
@@ -964,7 +1022,12 @@ public:
             std::stable_sort(order.begin(), order.begin() + m, [&](int x, int y) { return det(x).cx < det(y).cx; });
             for (int j = 0; j < m; ++j) a[static_cast<size_t>(j)] = order[static_cast<size_t>(j)];
         } else {
-            assign(profiles, det, n, dt, now, a);
+            std::array<int, kMaxDets> finder{};   // position in idx -> slot whose crop found it, -1 = unknown
+            for (int j = 0; j < n; ++j) {
+                const int d = idx[static_cast<size_t>(j)];
+                finder[static_cast<size_t>(j)] = found_by && d < kSlots ? (*found_by)[static_cast<size_t>(d)] : -1;
+            }
+            assign(profiles, det, n, gap, now, usable, waiting, finder, a);
         }
         for (int s = 0; s < kSlots; ++s) if (!((usable >> s) & 1u)) a[static_cast<size_t>(s)] = -1;
 
@@ -979,6 +1042,9 @@ public:
                 if (a[static_cast<size_t>(o)] >= 0) {
                     const auto& g = det(a[static_cast<size_t>(o)]);
                     c = o > s && boxes_crowded(f.cx, f.cy, f.bbox, g.cx, g.cy, g.bbox);
+                } else if ((waiting >> o) & 1u) {
+                    const auto& p = profiles[static_cast<size_t>(o)];
+                    c = p.active && boxes_crowded(f.cx, f.cy, f.bbox, p.cx, p.cy, p.bbox);
                 } else {
                     const auto& p = profiles[static_cast<size_t>(o)];   // hidden behind this one a moment ago?
                     c = p.enrolled && (p.active || now - p.last_seen_s <= 0.85) &&
@@ -988,14 +1054,22 @@ public:
             }
         }
 
-        audit(profiles, det, crowd, now, a, out);
+        for (int s = 0; s < kSlots; ++s) {   // nobody looked at a waiting dancer: the flag stays until somebody does
+            const size_t k = static_cast<size_t>(s);
+            if (((waiting >> s) & 1u) && a[k] < 0) crowd[k] = crowd[k] || crowded_[k];
+        }
+
+        const std::array<bool, kSlots> touch = touching(profiles, det, crowd, now, waiting, a);
+        audit(profiles, det, touch, now, waiting, a, out);
 
         was_crowded_ = false;
         for (int s = 0; s < kSlots; ++s) {
             const size_t k = static_cast<size_t>(s);
             if (a[k] >= 0) {
-                profiles[k].update(det(a[k]), crowd[k], dt, now);
+                profiles[k].update(det(a[k]), touch[k], gap[k], now);
                 out.det[k] = idx[static_cast<size_t>(a[k])];
+                look_[k] = det(a[k]).sig;
+                look_s_[k] = now;
             }
             was_crowded_ = was_crowded_ || crowd[k];
         }
@@ -1004,6 +1078,7 @@ public:
     }
 
     static constexpr int kMaxN = 6;
+    static constexpr double kEmptySlotCost = 10.0;   // above any pair_cost + kStealPenalty
     using CostMatrix = std::array<std::array<double, kMaxN>, kMaxN>;
 
     /* _solve_linear_assignment (Hungarian), rows x cols <= 6: `col_of_row[r]` = column or -1. */
@@ -1057,10 +1132,14 @@ public:
 
 private:
     template <class Det>
-    void assign(const std::array<IdentityProfileCpp, kSlots>& prof, const Det& det, int n, double dt, double now,
-                std::array<int, kSlots>& a) const {
+    void assign(const std::array<IdentityProfileCpp, kSlots>& prof, const Det& det, int n,
+                const std::array<double, kSlots>& gap, double now, uint32_t usable, uint32_t waiting,
+                const std::array<int, kMaxDets>& finder, std::array<int, kSlots>& a) const {
         std::array<double, kSlots> px{}, py{};
-        for (int s = 0; s < kSlots; ++s) prof[static_cast<size_t>(s)].predict(dt, px[static_cast<size_t>(s)], py[static_cast<size_t>(s)]);
+        for (int s = 0; s < kSlots; ++s) {
+            const size_t k = static_cast<size_t>(s);
+            prof[k].predict(gap[k], px[k], py[k]);
+        }
         CostMatrix cost{};
         for (int j = 0; j < n; ++j) {
             const auto& f = det(j);
@@ -1082,7 +1161,7 @@ private:
             if (!(closest_d < 0.25)) closest = -1;
             for (int s = 0; s < kSlots; ++s) {
                 const size_t k = static_cast<size_t>(s);
-                double c = pair_cost(prof[k], f, crowded_[k], dt, now);
+                double c = pair_cost(prof[k], f, crowded_[k], gap[k], now);
                 if (closest == s) c = (std::max)(0.0, c - kInertiaBonus * (crowded_[k] ? 1.0 : 0.55));
                 bool steals = false;
                 if (!prof[k].has_valid_memory(now)) {
@@ -1090,13 +1169,58 @@ private:
                 } else if (!prof[k].active && claim_d >= 0.0) {
                     steals = claim_d < 0.22 && std::hypot(f.cx - prof[k].cx, f.cy - prof[k].cy) > claim_d + 0.12 &&
                              (sim[k] - claim_sim) < 0.18;
+                } else if (waiting != 0u && finder[static_cast<size_t>(j)] >= 0) {
+                    // A dancer on the way to their neighbour costs as little as the neighbour does (`align` in pair_cost).
+                    // With one of them waiting, the place decides: the pose of a crop is its own dancer's, unless it
+                    // lies on the one who waits
+                    const auto away = [&](int q) { return std::hypot(f.cx - px[static_cast<size_t>(q)], f.cy - py[static_cast<size_t>(q)]); };
+                    const auto lies_on = [&](int q) { return away(q) < (std::max)(0.06, 0.6 * prof[static_cast<size_t>(q)].sh_w); };
+                    const int own = finder[static_cast<size_t>(j)];
+                    if (own == s) {
+                        for (int q = 0; q < kSlots; ++q) {
+                            steals = steals || (q != s && ((waiting >> q) & 1u) && prof[static_cast<size_t>(q)].active && lies_on(q) && away(q) < 0.5 * away(s));
+                        }
+                    } else if ((waiting >> s) & 1u) {
+                        steals = prof[static_cast<size_t>(own)].active && !(lies_on(s) && away(s) < away(own));
+                    }
                 }
-                cost[k][static_cast<size_t>(j)] = c + (steals ? kStealPenalty : 0.0);
+                // The memory of an empty slot must not win the pose of somebody who is followed: it would be lost for nothing
+                cost[k][static_cast<size_t>(j)] = c + (steals ? kStealPenalty : 0.0) + (((usable >> s) & 1u) ? 0.0 : kEmptySlotCost);
             }
         }
         std::array<int, kMaxN> col;
         solve_assignment(cost, kSlots, n, col);
         for (int s = 0; s < kSlots; ++s) a[static_cast<size_t>(s)] = col[static_cast<size_t>(s)];
+    }
+
+    /*
+     * Whose look is not their own on this frame (not learnt, not compared). One or two dancers: whoever is crowded, as in
+     * Python. In a row of 3 or 4 everybody is within kCrowdDist of somebody all the time, and nobody's look would ever be
+     * known: there only who touches a neighbour counts.
+     */
+    template <class Det>
+    std::array<bool, kSlots> touching(const std::array<IdentityProfileCpp, kSlots>& prof, const Det& det, const std::array<bool, kSlots>& crowd,
+                                      double now, uint32_t waiting, const std::array<int, kSlots>& a) const {
+        struct Body { double x, y, w; bool here; };
+        std::array<Body, kSlots> who{};
+        int here = 0;
+        for (int s = 0; s < kSlots; ++s) {
+            const size_t k = static_cast<size_t>(s);
+            const auto& p = prof[k];
+            const bool seen = a[k] >= 0, in_view = seen || (((waiting >> s) & 1u) && p.active);
+            here += in_view ? 1 : 0;
+            if (seen) who[k] = Body{ det(a[k]).cx, det(a[k]).cy, det(a[k]).sh_w, true };
+            else who[k] = Body{ p.cx, p.cy, p.sh_w, in_view || (p.enrolled && now - p.last_seen_s <= 0.85) };   // or hidden behind somebody
+        }
+        if (!learn_in_rows_ || here < 3) return crowd;
+        std::array<bool, kSlots> out{};
+        for (size_t s = 0; s < who.size(); ++s) {
+            for (size_t o = s + 1; o < who.size(); ++o) {
+                if (!who[s].here || !who[o].here) continue;
+                if (std::hypot(who[s].x - who[o].x, who[s].y - who[o].y) < kTouchWidths * (std::max)(who[s].w, who[o].w)) out[s] = out[o] = true;
+            }
+        }
+        return out;
     }
 
     void reset_audit() { audit_streak_ = 0; audit_since_ = -1.0; }
@@ -1116,12 +1240,15 @@ private:
 
     template <class Det>
     void audit(std::array<IdentityProfileCpp, kSlots>& prof, const Det& det, const std::array<bool, kSlots>& crowd,
-               double now, std::array<int, kSlots>& a, Result& out) {
+               double now, uint32_t waiting, std::array<int, kSlots>& a, Result& out) {
         std::array<int, kSlots> clean{};
+        std::array<const AppearanceSignatureCpp*, kSlots> look{};
         int m = 0;
         for (int s = 0; s < kSlots; ++s) {
             const size_t k = static_cast<size_t>(s);
-            if (a[k] >= 0 && !crowd[k] && prof[k].enrolled && prof[k].clean_frames >= kAuditMinClean) clean[static_cast<size_t>(m++)] = s;
+            if (a[k] >= 0) look[k] = &det(a[k]).sig;
+            else if (((waiting >> s) & 1u) && now - look_s_[k] <= kLookMaxAgeS) look[k] = &look_[k];
+            if (look[k] && !crowd[k] && prof[k].enrolled && prof[k].clean_frames >= kAuditMinClean) clean[static_cast<size_t>(m++)] = s;
         }
         if (m < 2) { reset_audit(); return; }
         CostMatrix cost{};
@@ -1129,7 +1256,7 @@ private:
         for (int r = 0; r < m; ++r) {
             for (int c = 0; c < m; ++c) {
                 const double sim = signature_similarity(prof[static_cast<size_t>(clean[static_cast<size_t>(r)])].anchor,
-                                                        det(a[static_cast<size_t>(clean[static_cast<size_t>(c)])]).sig);
+                                                        *look[static_cast<size_t>(clean[static_cast<size_t>(c)])]);
                 if (r == c) direct += sim;
                 cost[static_cast<size_t>(r)][static_cast<size_t>(c)] = 1.0 - sim;
             }
@@ -1161,6 +1288,8 @@ private:
                 const int sa = clean[static_cast<size_t>(cur)], sb = clean[static_cast<size_t>(nxt)];
                 swap_followed_body(prof[static_cast<size_t>(sa)], prof[static_cast<size_t>(sb)]);
                 std::swap(a[static_cast<size_t>(sa)], a[static_cast<size_t>(sb)]);
+                std::swap(look_[static_cast<size_t>(sa)], look_[static_cast<size_t>(sb)]);
+                std::swap(look_s_[static_cast<size_t>(sa)], look_s_[static_cast<size_t>(sb)]);
                 out.swaps[static_cast<size_t>(out.n_swaps++)] = { sa, sb };
             }
         }
@@ -1177,11 +1306,14 @@ private:
         std::swap(x.live, y.live);
     }
 
+    bool   learn_in_rows_ = false;
     bool   was_crowded_ = false;
     std::array<bool, kSlots> crowded_{};
     int    audit_streak_ = 0;
     double audit_since_ = -1.0;
     double last_swap_s_ = -1e9;
+    std::array<AppearanceSignatureCpp, kSlots> look_{};              // each slot's last detection
+    std::array<double, kSlots>                 look_s_{ -1e9, -1e9, -1e9, -1e9 };
 };
 
 } // namespace skalitz

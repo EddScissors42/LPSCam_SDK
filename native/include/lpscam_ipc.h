@@ -48,6 +48,9 @@ extern "C" {
 #define LPSCAM_BODY_FLAG_SYNTHETIC      0x00000001u
 #define LPSCAM_BODY_FLAG_MASK_VALID     0x00000002u
 #define LPSCAM_BODY_FLAG_SKALITZ_ACTIVE 0x00000004u
+/* Bits 8-10: people in view who only watch. They are not in bodies[]: a game would make players of them. */
+#define LPSCAM_BODY_FLAG_WATCHING_SHIFT 8u
+#define LPSCAM_BODY_FLAG_WATCHING_MASK  0x00000700u
 
 #define LPSCAM_BODY_SLOTS_OFFSET LPSCAM_BODY_HEADER_SIZE
 #define LPSCAM_BODY_SLOTS_BYTES  (LPSCAM_MAX_BODIES * sizeof(LPSCamBodySlot))

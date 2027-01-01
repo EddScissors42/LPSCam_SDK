@@ -3,8 +3,8 @@ Multi-body tracking in LPSCamService (native/service/multi_body_tracker.hpp), en
 
 - The built LPSCamService.exe in synthetic mode (`--test-synthetic --test-synthetic-bodies=N`), on an ISOLATED IPC
   namespace (LPSCAM_IPC_NAMESPACE), read through PSCamera10.dll (API v2 calls, unchanged ABI) with the Python
-  client: N=2 -> tracked_mask 0b11, mask values {0, 1, 2}, stable slots and body ids; N=4 path; N=1 under phase
-  limit 1 (fallback) and under the shipping limit 2 (multi path); 3 people under limit 2 (at most 2 tracked, the
+  client: N=2 -> tracked_mask 0b11, mask values {0, 1, 2}, stable slots and body ids; N=4 path; N=1 under
+  limit 1 (fallback) and under the shipping limit 4 (multi path); 3 people under limit 2 (at most 2 tracked, the
   detector stops at the limit); `--test-synthetic` (no tracker) unchanged; a body that leaves frees its slot.
 - parity_cli goldens: `--feed-assign` (association, duplicate release, re-entry), `--feed-dup-release` and
   `--feed-plausibility` (checked against LegacyPSCam_Sensor/skalitz game_slots / player_reid when importable),
@@ -204,9 +204,9 @@ class TestSyntheticMultiBodyService(unittest.TestCase):
         m = next(m for _, m in reversed(steady) if m is not None)
         self.assertEqual(set(int(v) for v in set(m.ravel().tolist())), {0, 1})
 
-    def test_one_body_under_shipping_phase_limit(self):
-        """1 person, phase limit 2 (detector present): the shipping 1P configuration, i.e. the multi path."""
-        with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=1", "--test-synthetic-phase-limit=2",
+    def test_one_body_under_shipping_limit(self):
+        """1 person, limit 4 (detector present): the shipping 1P configuration, i.e. the multi path."""
+        with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=1", "--test-synthetic-phase-limit=4",
                                                  "--log-body-timing"]) as svc:
             t0 = time.monotonic()
             first = svc.frames(5.0, until=lambda bf: bf["tracked_mask"] == 0b1)
@@ -222,11 +222,11 @@ class TestSyntheticMultiBodyService(unittest.TestCase):
             self.assertEqual([(b["slot"], b["body_id"]) for b in bf["bodies"]], [(0, 1)])
         m = next(m for _, m in reversed(steady) if m is not None)
         self.assertEqual(set(int(v) for v in set(m.ravel().tolist())), {0, 1})
-        self.assertIn("phase limit 2", svc.stderr)
+        self.assertIn("limit 4", svc.stderr)
         self.assertIn("mode=multi-body", svc.stderr)
 
-    def test_three_people_phase_limit_two(self):
-        """3 people under the shipping limit of 2: never more than 2 tracked; the detector stops at the limit."""
+    def test_three_people_limit_two(self):
+        """3 people under LPSCAM_MAX_PLAYERS=2 (a slow PC): never more than 2 tracked; the detector stops at the limit."""
         with _SyntheticService(self.native_dir, ["--test-synthetic-bodies=3", "--test-synthetic-phase-limit=2",
                                                  "--log-body-timing"]) as svc:
             first = svc.frames(5.0, until=lambda bf: bin(bf["tracked_mask"]).count("1") == 2)
@@ -639,40 +639,46 @@ class TestMultiBodyParity(unittest.TestCase):
         self.assertTrue(0 <= res["found_after"] <= 12, res)
 
     def test_detector_present_one_person_equals_single_body_loop(self):
-        """The shipping configuration (detector model installed, phase limit 2) with one dancer."""
+        """The shipping configuration (detector model installed, up to 4 people) with one dancer."""
         res = _run_feed(self.cli, "--feed-solo-detector", [0])
         self.assertFalse(res["fallback"])
-        self.assertEqual(res["phase_limit"], 2)
+        self.assertEqual(res["phase_limit"], 4)
         self.assertGreater(res["detector_runs"], 0)
         self._check_solo(res, seeds=1)   # the frame after the loss looks where the dancer was (kLookAgainS)
 
     def test_quality_level_never_touches_skeleton_or_silhouette(self):
         """parity_cli --test-quality-levels: the same scenes at level 0 and 1 (see quality_levels in parity_cli.cpp)."""
-        res = _run_feed(self.cli, "--test-quality-levels", [0])
-        self.assertEqual(set(res), {"solo", "duo", "cross", "lost"})
-        for scene, (zero, one) in res.items():
-            with self.subTest(scene=scene):
-                self.assertGreater(zero["all_tracked"], 170)
-                self.assertEqual(one["equal"], one["frames"], "the bodies are those of level 0, byte for byte")
-                self.assertEqual((one["mask_diff"], one["wrong_chest"]), (0, 0))
-                self.assertLessEqual(one["detector_runs"], zero["detector_runs"])
-        solo, lost = res["solo"], res["lost"]
+        for limit in (4, 2):
+            res = _run_feed(self.cli, "--test-quality-levels", [limit])
+            self.assertEqual(set(res), {"solo", "duo", "cross", "lost"})
+            for scene, (zero, one) in res.items():
+                with self.subTest(limit=limit, scene=scene):
+                    self.assertGreater(zero["all_tracked"], 170)
+                    self.assertEqual(one["equal"], one["frames"], "the bodies are those of level 0, byte for byte")
+                    self.assertEqual((one["mask_diff"], one["wrong_chest"]), (0, 0))
+                    self.assertLessEqual(one["detector_runs"], zero["detector_runs"])
+        solo, lost = res["solo"], res["lost"]   # limit 2: the detector has nothing else to look for
         self.assertAlmostEqual(solo[1]["detector_runs"], solo[0]["detector_runs"] / 2, delta=2)
         self.assertLess(lost[1]["detector_runs"], lost[0]["detector_runs"] / 2)
         self.assertGreater(lost[1]["detector_runs"], 0, "a lost body is still searched for")
 
     def test_returning_dancer_gets_their_place_back(self):
         """
-        parity_cli --test-return-places: [slots before leaving, 1 s after the return, 2 s after] per scene. The game ties
-        player 1 to slot 0: a lone dancer who came back looking different used to land in slot 1 and scored nothing.
+        parity_cli --test-return-places: [slots before leaving, 1 s after the return, 2 s after, 5 s after] per scene. The
+        game ties player 1 to slot 0: a lone dancer who came back looking different used to land in slot 1 and scored
+        nothing. With free slots left (limit 4) nobody may end up as player 3 either.
         """
-        res = _run_feed(self.cli, "--test-return-places", [0])
-        for scene in ("same", "other", "other_long", "moved"):
-            self.assertEqual(res[scene], [1, 1, 1], scene)
-        for scene in ("duo_same", "duo_other", "left_2nd"):   # player 2 comes back as player 2, never 1 or 3
-            self.assertEqual(res[scene], [3, 2, 2], scene)
-        # Player 1 left while player 2 dances on: the place waits kReserveS before somebody unknown gets it
-        self.assertEqual(res["guest"][:2], [3, 2])
+        for limit in (4, 2):
+            res = _run_feed(self.cli, "--test-return-places", [limit])
+            with self.subTest(limit=limit):
+                for scene in ("same", "other", "other_long", "moved"):
+                    self.assertEqual(res[scene], [1] * 4, scene)
+                for scene in ("duo_same", "duo_other", "left_2nd"):   # player 2 comes back as player 2, never 1 or 3
+                    self.assertEqual(res[scene], [3, 2, 2, 2], scene)
+                # Player 1 left while player 2 dances on. Whoever shows up where they were is them; elsewhere, somebody
+                # unknown waits kReserveS for their place
+                self.assertEqual(res["guest"], [3] * 4)
+                self.assertEqual(res["guest_far"], [3, 2, 2, 3])
 
     def test_tracker_consumers_see_raw_confidence(self):
         """
@@ -732,10 +738,10 @@ class TestMultiBodyParity(unittest.TestCase):
         # away: B and C leave -> coasting expires, both slots freed and zeroed (memories kept)
         self.assertEqual(slots(by_phase["away"][-1]), {0: 1})
         self.assertEqual(by_phase["away"][-1]["tracked_mask"], 0b001)
-        # stranger: E (other shirt) at C's old place does NOT match C's memory -> lowest free slot 1
-        self.assertEqual(slots(by_phase["stranger"][-1]), {0: 1, 1: 5})
+        # stranger: E (other shirt) shows up 2 s later exactly where C was lost -> C's slot, with a new id
+        self.assertEqual(slots(by_phase["stranger"][-1]), {0: 1, 2: 5})
         self.assertEqual(slots(by_phase["e_leaves"][-1]), {0: 1})
-        # reentry: C returns within 15 s -> its old slot 2 (memory match), not the lowest free slot 1
+        # reentry: C returns where E was lost -> slot 2 again, not the lowest free slot 1
         self.assertEqual(slots(by_phase["reentry"][-1]), {0: 1, 2: 6})
         # A keeps slot 0 / id 1 the whole run; ids only ever grow
         self.assertTrue(all(slots(f).get(0) == 1 for f in frames[2:]))

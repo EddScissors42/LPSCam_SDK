@@ -165,18 +165,25 @@ typedef struct LPSCamBodySlot {
 
 /*
  * Multi-body semantics (LPSCamService, no layout change, API v2):
- *   - bodies[i] is slot i. LPSCamService tracks up to LPSCAM_MAX_BODIES bodies (internal phase limit: 2 at
- *     once for now; without the person detector model it tracks one body in slot 0).
- *   - Slots are stable: a body keeps its slot until it is lost (coasting expired) or released as a duplicate.
- *     A body that returns within 15 s and matches its torso signature gets its old slot back, otherwise it
- *     takes the lowest free slot. Untracked slots are all zeroes.
+ *   - bodies[i] is slot i, player i + 1. LPSCamService tracks up to LPSCAM_MAX_BODIES bodies at once (without
+ *     the person detector model one, in slot 0).
+ *   - bodies[] holds who plays: the first person in view at once, everybody else once they have danced for
+ *     about 2 s. Who only watches is left out, also of the mask; bits 8-10 of `flags` say how many they are.
+ *     LPSCAM_PLAYER_GATE=0 in the service's environment publishes everybody in view.
+ *   - Slots are stable: a body keeps its slot until it is lost (coasting expired), released as a duplicate or
+ *     stands still for 15 s while somebody else dances (only the time in which somebody dances counts). Whoever
+ *     has not moved since they were first seen, 3 s ago or more, gives the slot up as soon as somebody else has
+ *     danced enough to join, or the player whose slot it was is back. A body that returns within 3 s near where
+ *     it was lost, or within 15 s and matches its torso signature, gets its old slot back if it is free,
+ *     otherwise it takes the lowest free slot. Untracked slots are all zeroes.
  *   - body_id is a tracking id, not a slot index: it increases by 1 on every acquisition (also when one
  *     body is lost and re-acquired), so it can exceed 4.
  *   - tracked_mask bit i == bodies[i].tracked.
  *   - Bodies are published at 30 Hz like a Kinect v2 (timestamp_us at least 29 ms apart), whatever the video
  *     rate. A body blended to that rate carries the time of its 1/30 s step, not of source_video_seq.
- *   - inference_ms is the sum of the landmark runs of that frame (one per tracked body, plus the runs that check
- *     new candidates). The person detector runs in the background and is not in it. It is not a per-body time.
+ *   - inference_ms is the sum of the landmark runs of that frame: one per body with one or two bodies, as many as
+ *     fit into a frame with three or four, one on every 4th frame for who only watches, plus the runs that check
+ *     new candidates. The person detector runs in the background and is not in it. It is not a per-body time.
  *   - The silhouette mask uses value i + 1 for slot i (0 = background); where bodies overlap the nearer one
  *     (smaller depth_m) wins.
  *   - LPSCam_ReadBodyFrame and LPSCam_ReadSilhouetteMask keep separate "already read" cursors per handle,

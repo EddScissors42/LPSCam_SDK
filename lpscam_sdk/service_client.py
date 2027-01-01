@@ -763,6 +763,7 @@ class LPSCamServiceBackend:
                 "seq": int(raw.seq),
                 "flags": int(raw.flags),
                 "skalitz_active": bool(raw.flags & 0x04),
+                "watching": (int(raw.flags) >> 8) & 7,  # people in view who do not play (they join by dancing)
                 "timestamp_us": int(raw.timestamp_us),
                 "source_video_seq": int(raw.source_video_seq),
                 "tracked_mask": int(raw.tracked_mask),

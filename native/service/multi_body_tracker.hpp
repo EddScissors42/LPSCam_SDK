@@ -6,35 +6,42 @@
  * body id. One landmark ONNX session and one person detector serve all of them through BodyInferenceBackend.
  *
  * Ported from the Python 1P-4P engine (LegacyPSCam_Sensor/skalitz):
- *   - second_player_probe.py   probe every 0.30 s, two hits in a row confirm a newcomer, |dx shoulders| >= 0.20
+ *   - second_player_probe.py   probe every 0.30 s in a picture without the known dancers, two hits in a row confirm a
+ *                              newcomer
  *   - player_reid.py           _evaluate_plausibility on every pose (strict in an empty room and for newcomers, looser
  *                              for tracked bodies), pose NMS, 15 s re-entry memory + re-entry cost, detection-to-dancer
  *                              association and the post-crossover swap audit (skalitz_cpp/person_lock.hpp)
  *   - game_slots.py            _release_duplicate_slots (one person followed by two slots for 0.3 s)
- *   - crop_scheduler.py        fair-share crop credits (the crossover full-picture pass is not ported yet)
+ *   - crop_scheduler.py        fair-share crop credits: 3 and 4 dancers share the landmark runs that fit into a frame.
+ *                              A crossover gives everybody in it a run instead of Python's full-picture pass
  *   - body_mask.py             fast mask: temporal probability EMA, split between overlapping dancers
  *   - body_mask.py (accurate)  mask ownership: keep components anchored to the body's own landmarks
  *   - player_slot.py           compose_player_index_mask (paint far -> near, value slot + 1)
- * Game policy (motion admission, ghost rejection, OUT_STILL_S) stays out of the SDK: every plausible body is
- * published and the client decides.
+ * Every plausible body is tracked here. Which of them are players, and which player, is decided after this
+ * (player_gate.hpp). It says back who only watches: they get a landmark run on every 4th frame.
  *
- * Per frame, for the tracked bodies: landmarks on every body's crop -> plausibility gate -> pose NMS -> association
- * (detections may change track, or two tracks exchange what follows a body) -> silhouette -> that body's pipeline.
- * A body whose crop gave nothing usable is coasted (450 ms, 650 ms while it overlaps another one).
+ * Per frame, for the tracked bodies: landmarks on the crops -> plausibility gate -> pose NMS -> association (detections
+ * may change track, or two tracks exchange what follows a body) -> silhouette -> that body's pipeline.
+ * A body whose crop gave nothing usable is coasted (450 ms, 650 ms while it overlaps another one). A body that got no
+ * run because others were due is held: its pose is projected to this frame (SkalitzPipelineCpp::hold).
  *
  * Rules:
  *   - Slots are stable: a body keeps its slot until it is lost (coasting expired) or released as a duplicate.
  *     A body returning within 15 s with a matching torso signature gets its old slot back, otherwise the lowest
  *     free slot. body_id is monotonic (++counter per acquisition, like the Kinect TrackingId).
- *   - Elastic: the landmark model runs only for occupied slots; the detector runs only while a slot can still be
- *     taken (tracks < phase limit) every 0.30 s and on the frame after a loss, and while one of 2+ tracks is lost
- *     (to re-anchor it on a nearby detection).
+ *   - Elastic: the landmark model runs only for occupied slots, once per frame for one or two bodies; three and four
+ *     share as many runs as fit into 1/30 s (2 at least). The detector runs only while a slot can still be
+ *     taken (tracks < limit) every 0.30 s (0.60 s in a calm scene with 2+ bodies) and on the frame after a loss, and
+ *     while one of 2+ tracks is lost (to re-anchor it on a nearby detection).
+ *   - A body nobody recognises does not get a new slot while a dancer is out of view or was lost less than 3 s ago:
+ *     where that dancer was lost they get the slot back whatever they look like, elsewhere they wait. Players would
+ *     change place in the game otherwise (player 2 turns round, is lost and comes back as player 3).
  *   - 1P regression guard: while nobody is tracked the pre-tracker search runs every frame (full-frame landmark
  *     crop into slot 0, no confirmation, the slot-0 pipeline fed every frame), and a lone track that is lost is
  *     searched on the full frame again, as before. The detector only adds the 2nd and later bodies. The first body
  *     passes Python's empty-room gate; near where a dancer was lost in the last 6 s the tracking gate is enough.
  *   - A lone body never changes slot, whatever its appearance memory says.
- *   - No detector model (or phase limit 1): the single-body behaviour that predates this tracker (slot 0, full-frame
+ *   - No detector model (or limit 1): the single-body behaviour that predates this tracker (slot 0, full-frame
  *     search while nobody is tracked, no ownership, mask value 1) plus the same gate and silhouette.
  *   - With one body the published mask is not touched by the ownership step.
  *
@@ -44,17 +51,20 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "../include/lpscam.h"
 #include "../skalitz_cpp/skalitz_pipeline.hpp"
 #include "body_plausibility.hpp"
+#include "hide_bodies.hpp"
 #include "pose_detector_math.hpp"
 #include "track_roi_state.hpp"
 
@@ -65,12 +75,12 @@ namespace lm = skalitz::lm;
 
 /// ABI ceiling (LPSCamBodyFrame::bodies[4]). Never changes without an ABI bump.
 inline constexpr int kMaxBodies = static_cast<int>(LPSCAM_MAX_BODIES);
-/// Bodies tracked at once in this phase. Raising it to 4 (after live 3P/4P validation) is the only change needed:
-/// the tracker, scheduler, mask compositor and publisher already handle 4.
-inline constexpr int kPhaseLimit = 2;
+/// Bodies tracked at once unless the owner asks for less (LPSCamService: LPSCAM_MAX_PLAYERS).
+inline constexpr int kPhaseLimit = kMaxBodies;
 
 inline constexpr double kDetectorIntervalS  = 0.30;   // SOLO_2P_PROBE_INTERVAL_S
-inline constexpr double kDetectorSlowS      = 0.60;   // quality level 1: search for a new body, in a calm scene
+inline constexpr double kDetectorCalmS      = 0.60;   // 2+ dancers, nobody lost lately, nobody waiting: a third is rare
+inline constexpr double kDetectorSlowFactor = 2.0;    // quality level 1: search for a new body, in a calm scene
 inline constexpr double kLostSearchSlowS    = 0.10;   // quality level 1: search for a lost one (level 0: every frame)
 inline constexpr int    kConfirmHits        = 2;      // SOLO_2P_PROBE_CONFIRM
 inline constexpr int    kMaxDetections      = 6;
@@ -78,8 +88,47 @@ inline constexpr float  kPendingMatchIou    = 0.30f;
 inline constexpr float  kPendingMatchDist   = 0.10f;  // normalized hip-centre distance
 inline constexpr float  kSuppressIou        = 0.30f;
 inline constexpr float  kSuppressShoulderDx = 0.20f;  // _probe_newcomers: abs(c - x) >= 0.20
+// Four people in a row stand 0.16-0.20 apart. Whoever is found in a picture from which the tracked bodies were wiped is
+// somebody else, and it is enough that their hips and shoulders are not in the same place (in shoulder widths).
+inline constexpr double kApartHipMin        = 0.08;
+inline constexpr double kApartHip           = 0.8;
+inline constexpr double kApartShouldersMin  = 0.10;
+inline constexpr double kApartShoulders     = 1.0;
+// 3 and 4 dancers: landmark runs per frame (crop_scheduler.py runs 2 of them)
+inline constexpr double kStallS             = 0.50;   // no frame for this long: nobody waits for a turn on the next one
+inline constexpr double kRunBudgetMs        = 26.0;   // of the 33.3 ms of a frame; stereo, filters and masks need the rest
+inline constexpr int    kMinSharedRuns      = 2;
+inline constexpr double kCrossMin           = 0.13;   // two dancers this close (or 1.5 shoulder widths) get a run on
+inline constexpr double kCrossShoulders     = 1.5;    //   every frame, or their poses could be given to the wrong one
+inline constexpr double kWatcherShare       = 0.25;   // somebody who only watches: a run on every 4th frame
+inline constexpr double kDetectorFullS      = 1.0;    // every slot taken, but one of them by somebody who never moves
+// A detection that was refused again at the same place is not worth a landmark run every 0.6 s
+inline constexpr int    kRefusedFree        = 2;      // refusals without a wait
+inline constexpr double kRefusedWaitS       = 1.0;    // then 1 s, 2 s, 2 s...
+inline constexpr double kRefusedMaxWaitS    = 2.0;
+inline constexpr double kRefusedForgetS     = 5.0;
 inline constexpr double kReentryTtlS        = 15.0;   // LongTermIdentityProfile.REENTRY_MEMORY_TTL_S
+inline constexpr double kOwnDancerS        = 2.0;    // a track this old followed somebody of its own
+inline constexpr double kSamePerson        = 0.70;   // a black and a white shirt are 0.65 alike on this scale, the same one
+                                                     //   0.8 to 1 (IdentityGateCpp::kColorThresh)
 inline constexpr double kReserveS          = 3.0;    // the place of a dancer just lost waits this long for them
+inline constexpr double kHandoverMin       = 0.12;   // ADMIT_HANDOVER_REACH: whoever shows up this close to where they were
+inline constexpr double kHandover          = 1.5;    //   lost (or 1.5 shoulder widths) is them, however different they look
+// The crop of a dancer who left shows whoever is behind them, on the sofa for example. A torso that changes place or size
+// from one look to the next like no body can, in other clothes, is somebody else (the same dancer: within 0.33 and 1.18 on
+// 99 % of the looks, 0.93 alike or more on 95 %; other people are often 0.8 to 0.9 alike, so clothes alone do not tell).
+inline constexpr double kKnownLookS        = 1.0;    // it takes this long to learn a look
+inline constexpr double kOtherJump         = 0.45;   // torso lengths from one frame to the next,
+inline constexpr double kMovesOn           = 2.0;    //   and this much more for every second without a look
+inline constexpr double kOtherSize         = 1.30;   // torso length, up or down
+inline constexpr double kBendsOn           = 1.0;    //   and this much more for every second
+inline constexpr double kOtherLook         = 0.85;
+inline constexpr double kOtherLookBoth     = 0.93;   // both place and size jumped
+// Or it is a dancer who is missing and comes out from behind this one: a smaller step, and more like them than like this one
+inline constexpr double kOtherStep         = 0.20;
+inline constexpr double kOtherStepSize     = 1.12;
+inline constexpr double kChangeS           = 0.5;    //   (or no step at all, but other clothes since a moment ago)
+inline constexpr double kMoreLike          = 0.15;
 inline constexpr double kLookAgainS        = 0.10;   // a lone dancer just missed is looked for in the same place first
 inline constexpr double kReentryNeutralCost = 0.65;   // pair_cost of a slot without memory
 inline constexpr double kDupReach           = 0.6;    // DUP_REACH (shoulder widths)
@@ -118,6 +167,11 @@ struct FrameView {
     double         timestamp_s = 0.0;
     double       (*now_s)() = nullptr; // clock of timestamp_s: the frame age for the latency prediction (null = off)
     bool           synthetic = false; // synthetic video: no stereo, no identity gate (SkalitzPipelineCpp)
+    // Set by the tracker: bodies it already follows and this run must not see, and the one it is for (if any)
+    std::array<const LPSCamBodySlot*, kMaxBodies> known{};
+    int                   n_known = 0;
+    const LPSCamBodySlot* self = nullptr;
+    HiddenBodies hidden() const { return { known.data(), n_known, self }; }
 };
 
 class BodyInferenceBackend {
@@ -573,19 +627,35 @@ public:
     void reset() { credit_.fill(0.0); }
     void on_acquire(int s) { credit_[static_cast<size_t>(s)] = kCreditCost; }
     void on_release(int s) { credit_[static_cast<size_t>(s)] = 0.0; }
+    void next(int s) { credit_[static_cast<size_t>(s)] = kCreditCap; }   // first in the queue
     double credit(int s) const { return credit_[static_cast<size_t>(s)]; }
 
     /// Each occupied track earns K/n (capped at kCreditCap); the K richest with >= 1 credit run and pay 1.
-    uint32_t select(uint32_t occupied, int runs_k) {
+    /// `always` = tracks that must run on this frame: the others share what is left, one run at least.
+    /// `watchers` want kWatcherShare of a run per frame, everybody else one: nobody earns more than they want.
+    uint32_t select(uint32_t occupied, int runs_k, uint32_t always = 0u, uint32_t watchers = 0u) {
+        always &= occupied;
+        if (always != 0u) {
+            for (int i = 0; i < kMaxBodies; ++i) {
+                if ((always >> i) & 1u) { credit_[static_cast<size_t>(i)] = kCreditCost; --runs_k; }
+            }
+            return always | select(occupied & ~always, (std::max)(1, runs_k), 0u, watchers);
+        }
+        watchers &= occupied;
         int n = 0;
-        for (int i = 0; i < kMaxBodies; ++i) n += (occupied >> i) & 1u;
+        double wanted = 0.0;
+        for (int i = 0; i < kMaxBodies; ++i) {
+            n += (occupied >> i) & 1u;
+            wanted += ((watchers >> i) & 1u) ? kWatcherShare : static_cast<double>((occupied >> i) & 1u);
+        }
         if (n == 0 || runs_k <= 0) return 0u;
-        const double add = static_cast<double>(runs_k) / static_cast<double>(n);
+        const double add = watchers ? (std::min)(1.0, runs_k / wanted) : static_cast<double>(runs_k) / static_cast<double>(n);
         std::array<int, kMaxBodies> order{};
         int m = 0;
         for (int i = 0; i < kMaxBodies; ++i) {
             if (!((occupied >> i) & 1u)) continue;
-            credit_[static_cast<size_t>(i)] = (std::min)(kCreditCap, credit_[static_cast<size_t>(i)] + add);
+            const double earned = ((watchers >> i) & 1u) ? add * kWatcherShare : add;
+            credit_[static_cast<size_t>(i)] = (std::min)(kCreditCap, credit_[static_cast<size_t>(i)] + earned);
             order[static_cast<size_t>(m++)] = i;
         }
         std::stable_sort(order.begin(), order.begin() + m, [&](int a, int b) {
@@ -632,6 +702,12 @@ struct TrackerOutput {
     float    detector_ms = 0.0f;
     int      roi_runs = 0;
     bool     detector_ran = false;
+    // For player_gate.hpp, by slot:
+    uint32_t seen_mask = 0u;        // a real pose on this frame
+    uint32_t waiting_mask = 0u;     // no landmark run on this frame because others were due
+    uint32_t returned_mask = 0u;    // taken on this frame by the person who had left this slot
+    uint32_t other_mask = 0u;       // taken on this frame by somebody else than the dancer who was lost in the same place
+    std::array<const LPSCamBodySlot*, kMaxBodies> raw{};   // poses with the raw confidences, until the next process()
 };
 
 class MultiBodyTracker {
@@ -647,9 +723,14 @@ public:
         LPSCamBodySlot                               last_live{};     // last frame with a real landmark result
         bool                                         has_live = false;
         bool                                         live = false;    // real landmark result this frame
+        bool                                         held = false;    // no run on this frame on purpose, pose projected
         double                                       acquired_s = 0.0;
         double                                       last_seen_s = 0.0;
         skalitz::TorsoSignatureYuv                   sig{};
+        double                                       own_look_s = -1e9;   // last time they looked like `sig`
+        bool                                         returned = false;   // came back to this slot: somebody of its own
+        bool                                         other = false;   // out of view, and their crop showed somebody else
+        double                                       last_len = 0.0;  // torso length in `last_live`
         skalitz::SilhouetteMaskBuilderCpp            silhouette{};
     };
 
@@ -667,13 +748,21 @@ public:
     struct ReentryMemory {
         bool                       valid = false;
         double                     last_seen_s = 0.0;
-        double                     cx = 0.5, cy = 0.5, sh_w = 0.2;
+        double                     cx = 0.5, cy = 0.5, sh_w = 0.2, len = 0.0;   // len: torso, in picture heights
+        bool                       other = false;   // Track::other
         skalitz::TorsoSignatureYuv sig{};
     };
 
     struct Pending {
         PersonDetection det{};
         int             hits = 0;
+    };
+
+    /// Where detections were refused lately (too close to somebody, or not a person).
+    struct Refusal {
+        double x = 0.0, y = 0.0;
+        int    times = 0;
+        double wait_until_s = 0.0, last_s = 0.0;
     };
 
     explicit MultiBodyTracker(int phase_limit = kPhaseLimit)
@@ -685,6 +774,7 @@ public:
             t.mask.assign(LPSCAM_MASK_BYTES, 0u);
         }
         for (auto& c : cand_) c.mask.assign(LPSCAM_MASK_BYTES, 0u);
+        assoc_.set_learn_in_rows(true);
         reset();
     }
 
@@ -714,6 +804,19 @@ public:
     void set_quality_level(int level) { quality_ = level; }
     int  quality_level() const { return quality_; }
 
+    /// Landmark runs per frame for 3 and 4 bodies: 0 = as many as fit (the default), else this many. Kept across reset().
+    void set_shared_runs(int runs) { shared_runs_ = (std::max)(0, runs); }
+
+    /*
+     * Somebody else hands out the player numbers (player_gate.hpp), so a slot is only a name for a person: whoever is not
+     * recognised gets a slot at once, one that nobody is remembered in when there is one. Without this, slot = player and
+     * an unknown body waits while a dancer is missing (someone_missing). Kept across reset().
+     */
+    void set_places_elsewhere(bool on) { places_elsewhere_ = on; }
+    /// Slots whose body only watches: fewer landmark runs, not searched for when lost, not remembered. `idle` ones have
+    /// not moved for a while: they give their slot to a newcomer when there is no other.
+    void set_watchers(uint32_t watchers, uint32_t idle) { watchers_ = watchers; idle_ = idle & watchers; }
+
     int phase_limit() const { return phase_limit_; }
     const Track& track(int s) const { return tracks_[static_cast<size_t>(s)]; }
     const ReentryMemory& memory(int s) const { return memory_[static_cast<size_t>(s)]; }
@@ -733,6 +836,10 @@ public:
         last_frame_s_ = -1e9;
         last_seen_s_ = last_search_s_ = -1e9;
         pending_.clear();
+        refusals_.clear();
+        wiped_ = wiped_now_ = 0u;
+        watchers_ = idle_ = returned_ = other_ = 0u;
+        run_ms_ = 0.0;
         dup_.reset();
         sched_.reset();
         id_counter_ = 0u;
@@ -759,6 +866,7 @@ public:
      */
     bool process(BodyInferenceBackend& be, const FrameView& f, TrackerOutput& out, uint8_t* out_mask) {
         out = TrackerOutput{};
+        returned_ = other_ = 0u;
         wrist_luma_.invalidate();
         fallback_ = !be.detector_available() || phase_limit_ <= 1;
         const bool ok = fallback_ ? process_fallback(be, f, out) : process_multi(be, f, out);
@@ -782,6 +890,15 @@ public:
         const auto t0 = Clock::now();
         if (out_mask) compose_masks(sp, mp, out_mask);
         stats_.mask_ms += ms_since(t0);
+        for (int i = 0; i < kMaxBodies; ++i) {
+            const Track& t = tracks_[static_cast<size_t>(i)];
+            if (!((out.tracked_mask >> i) & 1u)) continue;
+            out.raw[static_cast<size_t>(i)] = &t.slot;
+            out.seen_mask |= (t.live ? 1u : 0u) << i;
+            out.waiting_mask |= (t.held ? 1u : 0u) << i;
+        }
+        out.returned_mask = returned_ & out.tracked_mask;
+        out.other_mask = other_ & out.tracked_mask;
         ++stats_.frames;
         for (int i = 0; i < kMaxBodies; ++i) stats_.body_frames += (out.tracked_mask >> i) & 1u;
         return true;
@@ -804,10 +921,13 @@ private:
         std::memset(&t.slot, 0, sizeof(t.slot));
         std::memset(&t.last_live, 0, sizeof(t.last_live));
         t.has_live = false;
-        t.live = false;
+        t.live = t.held = false;
         t.acquired_s = 0.0;
         t.last_seen_s = 0.0;
         t.sig = skalitz::TorsoSignatureYuv{};
+        t.other = t.returned = false;
+        t.last_len = 0.0;
+        t.own_look_s = -1e9;
         t.silhouette.reset();
         std::fill(t.mask.begin(), t.mask.end(), 0u);
     }
@@ -825,22 +945,35 @@ private:
         stats_.mask_ms += t.pipeline->mask_ms();
         v_off_ = t.pipeline->stereo_vertical_offset_px();
         has_v_off_ = true;
-        if (t.slot.tracked) {
-            t.slot.body_id = t.body_id;
-            // A tracked (or coasted) slot always went through the confidence hold: keep the published value
-            // aside and give the tracker's own consumers the raw one back.
-            const auto& hold = t.pipeline->confidence_hold();
-            for (int j = 0; j < lm::COUNT; ++j) {
-                t.pub_vis[static_cast<size_t>(j)] = t.slot.landmarks[j].visibility;
-                t.slot.landmarks[j].visibility = hold.raw(j);
-            }
+        if (t.slot.tracked) keep_published_confidence(t);
+    }
+
+    /// A slot out of a pipeline always went through the confidence hold: keep the published value aside and give the
+    /// tracker's own consumers the raw one back.
+    static void keep_published_confidence(Track& t) {
+        t.slot.body_id = t.body_id;
+        const auto& hold = t.pipeline->confidence_hold();
+        for (int j = 0; j < lm::COUNT; ++j) {
+            t.pub_vis[static_cast<size_t>(j)] = t.slot.landmarks[j].visibility;
+            t.slot.landmarks[j].visibility = hold.raw(j);
         }
+    }
+
+    /// A tracked body without a landmark run on this frame because others were due: projected, not coasted.
+    bool hold_track(Track& t, const FrameView& f) {
+        const auto t0 = Clock::now();
+        const bool ok = t.pipeline->hold(f.timestamp_s, t.slot, t.mask.data());
+        stats_.skalitz_ms += ms_since(t0);
+        if (ok) keep_published_confidence(t);
+        return ok;
     }
 
     void note_live(Track& t, int s, const FrameView& f) {
         t.live = t.slot.tracked && !t.pipeline->person_lock().is_coasting();
         if (t.live) {
+            t.other = false;
             t.last_live = t.slot;
+            t.last_len = torso(t.slot, f).len;
             t.has_live = true;
             t.last_seen_s = f.timestamp_s;
             if (t.pipeline->person_lock().signature().valid) t.sig = t.pipeline->person_lock().signature();
@@ -849,16 +982,91 @@ private:
         }
     }
 
+    /// Middle and length of the torso, in picture heights.
+    struct Torso { double x = 0.0, y = 0.0, len = 0.0; };
+    static Torso torso(const LPSCamBodySlot& b, const FrameView& f) {
+        const double aspect = f.height ? static_cast<double>(f.width) / f.height : 1.0;
+        const auto middle = [&](int i, int j) {
+            const auto &p = b.landmarks[i], &q = b.landmarks[j];
+            return std::pair(0.5 * (static_cast<double>(p.x) + q.x) * aspect, 0.5 * (static_cast<double>(p.y) + q.y));
+        };
+        const auto [sx, sy] = middle(lm::LEFT_SHOULDER, lm::RIGHT_SHOULDER);
+        const auto [hx, hy] = middle(lm::LEFT_HIP, lm::RIGHT_HIP);
+        return { 0.5 * (sx + hx), 0.5 * (sy + hy), std::hypot(sx - hx, sy - hy) };
+    }
+    static bool same_size(double a, double b, double limit = kOtherSize) {
+        return !(a > 0.0 && b > 0.0) || (std::max)(a, b) < limit * (std::min)(a, b);
+    }
+    static skalitz::TorsoSignatureYuv look(const LPSCamBodySlot& b, const FrameView& f) {
+        if (!f.right || f.width < 16u || f.height < 16u) return {};
+        return skalitz::TorsoSignatureYuv::extract_from_yuy2(f.right, f.width, f.height, b);
+    }
+    static bool other_clothes(const skalitz::TorsoSignatureYuv& sig, const skalitz::TorsoSignatureYuv& now) {
+        return sig.valid && now.valid && sig.similarity(now) < kOtherLook;
+    }
+    /// The track has followed somebody of its own, worth remembering.
+    static bool own_dancer(const Track& t, double now) { return t.returned || now - t.acquired_s >= kOwnDancerS; }
+    /// The crop of dancer `s` shows somebody nobody follows now (see kOtherJump), not the dancer.
+    bool somebody_else(int s, const LPSCamBodySlot& b, const FrameView& f) {
+        Track& t = tracks_[static_cast<size_t>(s)];
+        // The first looks at a new body can lie between two people: nothing to compare with yet
+        if (!t.has_live || !t.sig.valid || (!t.returned && f.timestamp_s - t.acquired_s < kKnownLookS)) return false;
+        const Torso was = torso(t.last_live, f), is = torso(b, f);
+        const double jump = std::hypot(is.x - was.x, is.y - was.y) / (std::max)(was.len, 1e-3), gap = f.timestamp_s - t.last_seen_s;
+        const auto now = look(b, f);
+        if (!now.valid) return false;
+        const double own = t.sig.similarity(now), late = (std::max)(0.0, gap - 0.034);   // since the next frame
+        const bool away = jump > kOtherJump + kMovesOn * late, resized = !same_size(is.len, was.len, kOtherSize + kBendsOn * late);
+        const bool leap = away || resized, lost = !t.roi.prev_tracked;
+        const bool step = jump > kOtherStep + kMovesOn * late || !same_size(is.len, was.len, kOtherStepSize + kBendsOn * late);
+        const bool like_before = own >= kOtherLook, changed = !like_before && f.timestamp_s - t.own_look_s < kChangeS;
+        if (!lost && !leap && !step && !changed) {
+            if (like_before) t.own_look_s = f.timestamp_s;
+            return false;
+        }
+        const ShoulderCentre p = shoulder_centre(b);
+        for (int o = 0; o < kMaxBodies; ++o) {   // on another dancer: associate() knows whose pose it is
+            const Track& q = tracks_[static_cast<size_t>(o)];
+            if (o == s || !q.occupied || !q.has_live) continue;
+            const ShoulderCentre c = shoulder_centre(where(q));
+            if (p.ok && c.ok && std::hypot(p.x - c.x, p.y - c.y) < (std::max)(kDupMinReach, kDupReach * (std::max)(p.w, c.w))) return false;
+        }
+        if ((leap || (lost && t.other)) && own < (away && resized ? kOtherLookBoth : kOtherLook)) { t.other = true; return true; }
+        if (lost && own < kSamePerson) return true;
+        for (int m = 0; m < kMaxBodies; ++m) {
+            const ReentryMemory& q = memory_[static_cast<size_t>(m)];
+            if (tracks_[static_cast<size_t>(m)].occupied || !q.valid || !q.sig.valid || f.timestamp_s - q.last_seen_s > kReentryTtlS) continue;
+            if (q.sig.similarity(now) >= (std::max)(kSamePerson, own + kMoreLike)) return true;
+        }
+        if (like_before) t.own_look_s = f.timestamp_s;
+        return false;
+    }
+
     // ---- one frame's detections: inference, gate, association ----
 
+    /// The frame for a run that looks for body `self` (-1 = nobody we follow): the bodies in view except `self` are to be
+    /// taken out of the network's picture. `hidden` = their slots.
+    FrameView without_others(const FrameView& f, int self, uint32_t& hidden) const {
+        FrameView g = f;
+        for (int s = 0; s < kMaxBodies; ++s) {
+            const Track& t = tracks_[static_cast<size_t>(s)];
+            if (!t.occupied || !t.has_live) continue;
+            if (s == self) g.self = &where(t);
+            else if (t.roi.prev_tracked) { g.known[static_cast<size_t>(g.n_known++)] = &where(t); hidden |= 1u << s; }
+        }
+        return g;
+    }
+
     /// Runs the landmark model on one crop into `c` (own crop state, mask and probabilities; the track is untouched).
+    /// `self` = the slot it is for: the others are taken out of its picture.
     void infer_candidate(BodyInferenceBackend& be, const FrameView& f, const TrackRoiState& roi, const float* seed,
-                         Candidate& c, TrackerOutput& out) {
+                         Candidate& c, TrackerOutput& out, int self = -1) {
         c.roi = roi;
         std::memset(&c.slot, 0, sizeof(c.slot));
         c.has_prob = false;
         float ms = 0.0f;
-        const bool ok = be.infer_roi(f, c.roi, seed, c.slot, c.mask.data(), ms);
+        uint32_t hidden = 0u;
+        const bool ok = be.infer_roi(without_others(f, self, hidden), c.roi, seed, c.slot, c.mask.data(), ms);
         c.failed = !ok;
         c.valid = ok && c.slot.tracked;
         if (c.valid) {
@@ -871,7 +1079,39 @@ private:
         out.inference_ms += ms;
         ++stats_.roi_runs;
         stats_.roi_ms += ms;
+        if (ms > 0.0f) run_ms_ = run_ms_ > 0.0 ? 0.95 * run_ms_ + 0.05 * ms : ms;
     }
+
+    // ---- 3 and 4 dancers share the landmark runs ----
+
+    /// Dancers so close to another one that both need a pose on every frame.
+    uint32_t crossing_dancers() const {
+        uint32_t out = 0u;
+        for (int i = 0; i < kMaxBodies; ++i) {
+            for (int j = i + 1; j < kMaxBodies; ++j) {
+                const Track& a = tracks_[static_cast<size_t>(i)];
+                const Track& b = tracks_[static_cast<size_t>(j)];
+                if (!a.occupied || !b.occupied || !a.has_live || !b.has_live) continue;
+                const ShoulderCentre p = shoulder_centre(where(a)), q = shoulder_centre(where(b));
+                if (p.ok && q.ok && std::hypot(p.x - q.x, p.y - q.y) < (std::max)(kCrossMin, kCrossShoulders * (std::max)(p.w, q.w))) {
+                    out |= (1u << i) | (1u << j);
+                }
+            }
+        }
+        return out;
+    }
+
+    /// Which bodies get a landmark run on this frame: one or two dancers always do.
+    uint32_t choose_runs(uint32_t occupied, int n_tracks) {
+        const uint32_t watchers = watchers_ & occupied;
+        if (n_tracks <= 2 && !watchers) return sched_.select(occupied, n_tracks);
+        const int fit = run_ms_ > 0.0 ? static_cast<int>((std::min)(kRunBudgetMs / run_ms_, 4.0)) : n_tracks;
+        const int runs = std::clamp(shared_runs_ > 0 ? shared_runs_ : fit, (std::min)(kMinSharedRuns, n_tracks), n_tracks);
+        return sched_.select(occupied, runs, runs < n_tracks || watchers ? crossing_dancers() : 0u, watchers);
+    }
+
+    /// Where a track is: this (or the last) frame's pose, else the last one that was really seen.
+    static const LPSCamBodySlot& where(const Track& t) { return t.slot.tracked ? t.slot : t.last_live; }
 
     static bool plausible(const Candidate& c, const FrameView& f, bool acquiring) {
         if (!evaluate_plausibility(c.slot, static_cast<int>(f.width), static_cast<int>(f.height), acquiring).ok) return false;
@@ -883,9 +1123,10 @@ private:
      * tracker._extract_valid_candidates + associator.match: drops a second pose on the same person, then gives every
      * detection to the dancer it belongs to and, when the audit finds two dancers exchanged, swaps what follows them.
      * det_of_slot[s] = index into cand_ or -1. A lone body keeps its own detection (it never changes slot).
+     * `looked_at` = slots whose body got a landmark run on this frame; it follows the bodies when two are exchanged.
      */
-    void associate(const FrameView& f, uint32_t occupied, int n_tracks, std::array<int, kMaxBodies>& det_of_slot,
-                   std::array<bool, kMaxBodies>& crowded) {
+    void associate(const FrameView& f, uint32_t occupied, int n_tracks, uint32_t& looked_at,
+                   std::array<int, kMaxBodies>& det_of_slot, std::array<bool, kMaxBodies>& crowded) {
         det_of_slot.fill(-1);
         const double now = f.timestamp_s;
         const double dt = last_frame_s_ > -1e8 ? now - last_frame_s_ : 0.0;   // 0 = unknown
@@ -926,10 +1167,18 @@ private:
             if (!p.enrolled) p.update(feats[static_cast<size_t>(k)], false, dt, now);   // was acquired without shoulders in view
         }
         const int pinned = n_tracks == 1 && kept == 1 ? order[0] : -1;
-        const auto m = assoc_.match(profiles_, feats.data(), kept, dt, now, occupied, pinned);
+        std::array<double, kMaxBodies> since;   // seconds since each body was looked at
+        since.fill(dt);
+        for (int s = 0; s < kMaxBodies; ++s) {
+            const Track& t = tracks_[static_cast<size_t>(s)];
+            if (t.occupied && t.held) since[static_cast<size_t>(s)] = now - t.last_seen_s;
+        }
+        const auto m = assoc_.match(profiles_, feats.data(), kept, dt, now, occupied, pinned, occupied & ~looked_at, &since, &order);
         for (int k = 0; k < m.n_swaps; ++k) {
-            swap_followed_body(tracks_[static_cast<size_t>(m.swaps[static_cast<size_t>(k)].first)],
-                               tracks_[static_cast<size_t>(m.swaps[static_cast<size_t>(k)].second)]);
+            const auto [a, b] = m.swaps[static_cast<size_t>(k)];
+            swap_followed_body(tracks_[static_cast<size_t>(a)], tracks_[static_cast<size_t>(b)]);
+            const uint32_t other = ((looked_at >> a) ^ (looked_at >> b)) & 1u;
+            looked_at ^= (other << a) | (other << b);
         }
         if (m.n_swaps > 0) ++stats_.identity_swaps;
         uint32_t used = 0u;
@@ -987,7 +1236,11 @@ private:
         std::swap(a.last_live, b.last_live);
         std::swap(a.has_live, b.has_live);
         std::swap(a.last_seen_s, b.last_seen_s);
+        std::swap(a.held, b.held);
         std::swap(a.sig, b.sig);
+        std::swap(a.other, b.other);
+        std::swap(a.own_look_s, b.own_look_s);
+        std::swap(a.last_len, b.last_len);
         a.last_live.body_id = a.body_id;
         b.last_live.body_id = b.body_id;
     }
@@ -1083,7 +1336,7 @@ private:
         }
         Track& t = tracks_[0];
         Candidate& c = cand_[0];
-        infer_candidate(be, f, t.roi, nullptr, c, out);
+        infer_candidate(be, f, t.roi, nullptr, c, out, 0);
         if (c.failed) {
             t.roi = c.roi;
             return false;
@@ -1127,28 +1380,40 @@ private:
 
         int n_tracks = occupied_count();
         bool any_lost = false;
-        for (const auto& t : tracks_) any_lost = any_lost || (t.occupied && !t.roi.prev_tracked);
+        for (int s = 0; s < kMaxBodies; ++s) {
+            const Track& t = tracks_[static_cast<size_t>(s)];
+            any_lost = any_lost || (t.occupied && !t.roi.prev_tracked && !((watchers_ >> s) & 1u));
+        }
 
         // 1. Person detector (gated)
         std::array<PersonDetection, kMaxDetections> dets{};
         int n_dets = 0;
         // While nobody is tracked the full-frame search (step 3b) finds the first body; the detector only adds
         // the others, so it keeps its 0.30 s cadence. A lost track among 2+ needs it to re-anchor (step 2).
-        const bool can_take = n_tracks < phase_limit_;
+        const bool full = n_tracks >= phase_limit_;
+        const bool can_take = !full || idle_ != 0u;
         const bool slow = quality_ >= 1;
         const double since_det = now - last_det_s_;
         const bool calm = pending_.empty() && now - last_loss_s_ > kWarmReacquireS;
-        const bool det_due = (can_take && (since_det >= (slow && calm ? kDetectorSlowS : kDetectorIntervalS) || loss_flag_)) ||
+        const double search_s = (full ? kDetectorFullS : calm && n_tracks >= 2 ? kDetectorCalmS : kDetectorIntervalS) *
+                                (slow && calm ? kDetectorSlowFactor : 1.0);
+        const bool det_due = (can_take && (since_det >= search_s || (loss_flag_ && !full))) ||
                              (any_lost && n_tracks >= 2 && (!slow || since_det >= kLostSearchSlowS));
         if (any_lost) last_loss_s_ = now;
         float dms = 0.0f;
         int got = BodyInferenceBackend::kDetectionPending;
         bool searched = false;
+        // Dancers in view are wiped out of the detector's picture: it is there to find the others
+        uint32_t wiped = 0u;
+        const FrameView search = det_due ? without_others(f, -1, wiped) : f;
         if (be.detects_in_background()) {
             got = be.poll_detection(f, dets.data(), kMaxDetections, dms);
-            searched = det_due && be.start_detection(f);
+            wiped_now_ = wiped_;
+            searched = det_due && be.start_detection(search);
+            if (searched) wiped_ = wiped;
         } else if (det_due) {
-            got = be.detect(f, dets.data(), kMaxDetections, dms);
+            got = be.detect(search, dets.data(), kMaxDetections, dms);
+            wiped_now_ = wiped;
             out.inference_ms += dms;   // this frame waited for it
             searched = true;
         }
@@ -1191,10 +1456,15 @@ private:
             }
         }
 
-        // 3. Landmarks for every occupied track (fair-share scheduled; K = number of tracks for now)
+        // 3. Landmarks: every track, or as many as fit into a frame when there are 3 or 4
         uint32_t occupied = 0u;
-        for (int s = 0; s < kMaxBodies; ++s) occupied |= (tracks_[static_cast<size_t>(s)].occupied ? 1u : 0u) << s;
-        const uint32_t run = sched_.select(occupied, n_tracks);
+        for (int s = 0; s < kMaxBodies; ++s) {
+            occupied |= (tracks_[static_cast<size_t>(s)].occupied ? 1u : 0u) << s;
+            if (reseed[static_cast<size_t>(s)] >= 0) sched_.next(s);   // just found again: do not keep them waiting
+        }
+        // After a stall of the video nobody can be projected to now: everybody gets a look
+        const bool stalled = last_frame_s_ > -1e8 && now - last_frame_s_ > kStallS;
+        const uint32_t run = stalled ? occupied : choose_runs(occupied, n_tracks);
         for (int s = 0; s < kMaxBodies; ++s) {
             Track& t = tracks_[static_cast<size_t>(s)];
             Candidate& c = cand_[static_cast<size_t>(s)];
@@ -1216,19 +1486,21 @@ private:
                 seed[0] = r.cx; seed[1] = r.cy; seed[2] = r.side; seed[3] = r.rot;
                 seed_ptr = seed;
             }
-            infer_candidate(be, f, t.roi, seed_ptr, c, out);
+            infer_candidate(be, f, t.roi, seed_ptr, c, out, s);
             // Python's per-frame gate on every pose, tracked dancers included: a collapsed pose is "nobody"
             // and the dancer is coasted over it.
             if (c.valid && !plausible(c, f, /*acquiring=*/false)) {
                 c.valid = false;
                 ++stats_.implausible;
             }
+            if (c.valid && somebody_else(s, c.slot, f)) c.valid = false;
         }
 
         // 3a. Which detection belongs to which dancer; the pipelines then run on their own dancer
         std::array<int, kMaxBodies> det_of_slot;
         std::array<bool, kMaxBodies> crowded{};
-        associate(f, occupied, n_tracks, det_of_slot, crowded);
+        uint32_t looked_at = run;
+        associate(f, occupied, n_tracks, looked_at, det_of_slot, crowded);
         std::array<double, kMaxBodies> shoulders_x;
         for (int s = 0; s < kMaxBodies; ++s) {
             const Track& t = tracks_[static_cast<size_t>(s)];
@@ -1240,15 +1512,21 @@ private:
             Track& t = tracks_[static_cast<size_t>(s)];
             if (!t.occupied) continue;
             const int d = det_of_slot[static_cast<size_t>(s)];
+            const bool looked = ((looked_at >> s) & 1u) != 0u;
             if (d >= 0) {
                 take_candidate(t, cand_[static_cast<size_t>(d)], s, shoulders_x, crowded[static_cast<size_t>(s)]);
             } else {
-                // Missed, rejected or not scheduled: an untracked slot makes the pipeline coast the body
+                // Missed or rejected: an untracked slot makes the pipeline coast the body
                 std::memset(&t.slot, 0, sizeof(t.slot));
                 std::fill(t.mask.begin(), t.mask.end(), 0u);
-                if ((run >> s) & 1u) t.roi.prev_tracked = false;
+                if (looked) t.roi.prev_tracked = false;
             }
             set_coast_crowded(t, crowded[static_cast<size_t>(s)]);
+            t.held = d < 0 && !looked && hold_track(t, f);   // others were due on this frame
+            if (t.held) {
+                t.live = false;
+                continue;
+            }
             run_pipeline(t, s, f);
             if (!t.slot.tracked) {
                 lose_track(s);
@@ -1278,22 +1556,22 @@ private:
             const Track& t = tracks_[static_cast<size_t>(s)];
             if (!t.occupied || !t.slot.tracked) continue;
             de[static_cast<size_t>(s)].present = true;
-            de[static_cast<size_t>(s)].coasting = !t.live;
+            de[static_cast<size_t>(s)].coasting = !t.live && !t.held;
             de[static_cast<size_t>(s)].stereo = t.slot.depth_source == LPSCAM_DEPTH_STEREO;
             de[static_cast<size_t>(s)].acquired_s = t.acquired_s;
             de[static_cast<size_t>(s)].slot = &t.slot;
         }
         const uint32_t rel = dup_.update(de, now);
         for (int s = 0; s < kMaxBodies; ++s) {
-            if ((rel >> s) & 1u) {
-                release_track(s, /*remember=*/false);
-            }
+            // A second track on somebody is new. One that had its own dancer for a while lost them behind the other one:
+            // they are still in the room.
+            if ((rel >> s) & 1u) release_track(s, /*remember=*/own_dancer(tracks_[static_cast<size_t>(s)], now));
         }
         last_released_ = rel;
 
         // 6. Mask ownership (2+ bodies only). A crossover (bbox IoU > 0.45) does not force a detector run: its
-        //    output only re-anchors lost tracks and feeds pending acquisitions, neither of which helps two live
-        //    tracks at the limit. Re-seeding live tracks from it is future work (crop_scheduler crossover).
+        //    output only re-anchors lost tracks and feeds pending acquisitions, neither of which helps live tracks.
+        //    Re-seeding live tracks from it is future work (crop_scheduler crossover).
         n_tracks = occupied_count();
         if (n_tracks >= 2) {
             const auto t0 = Clock::now();
@@ -1327,7 +1605,8 @@ private:
         gate_first_body(c, f);
         const LPSCamBodySlot raw = c.slot;
         // A dancer who was in another slot goes back there (player 2 must not come back as player 1)
-        const int s = c.valid ? (std::max)(0, choose_slot(raw, f)) : 0;
+        bool known = false, other = false;
+        const int s = c.valid ? (std::max)(0, whose_slot(raw, f, known, other)) : 0;
         Track& t = tracks_[static_cast<size_t>(s)];
         if (s != 0) search.roi.reset();
         take_or_miss(t, c, s);
@@ -1343,6 +1622,9 @@ private:
         t.pipeline->set_body_id(t.body_id);
         t.slot.body_id = t.body_id;
         t.acquired_s = f.timestamp_s;
+        if (known) returned_ |= 1u << s;
+        if (other) other_ |= 1u << s;
+        t.returned = known;
         memory_[static_cast<size_t>(s)] = ReentryMemory{};
         dup_.forget_slot(s);
         sched_.on_acquire(s);
@@ -1358,18 +1640,55 @@ private:
         out[1] = (d.roi_cy - r) / h; out[3] = (d.roi_cy + r) / h;
     }
 
-    /// A detection on an already tracked body: IoU > 0.3 with its bbox, or its hip centre inside that bbox.
+    static double hip_distance(const PersonDetection& d, const LPSCamBodySlot& s) {
+        const auto& a = s.landmarks[lm::LEFT_HIP];
+        const auto& b = s.landmarks[lm::RIGHT_HIP];
+        return std::hypot(d.kp[0][0] - 0.5 * (static_cast<double>(a.x) + b.x), d.kp[0][1] - 0.5 * (static_cast<double>(a.y) + b.y));
+    }
+
+    /*
+     * A detection on an already tracked body. When that body was wiped out of the detector's picture this is somebody
+     * else, unless the hips are in the same place. Otherwise: IoU > 0.3 with its bbox, or the hip centre inside that
+     * bbox, arms included.
+     */
     bool suppressed_by_tracks(const PersonDetection& d, const FrameView& f, bool live_only) const {
         float db[4];
         detection_body_box(d, f, db);
-        for (const auto& t : tracks_) {
+        for (int s = 0; s < kMaxBodies; ++s) {
+            const Track& t = tracks_[static_cast<size_t>(s)];
             if (!t.occupied) continue;
             if (live_only && !t.roi.prev_tracked) continue;
-            const float* b = t.slot.tracked ? t.slot.bbox : t.last_live.bbox;
+            if ((wiped_now_ >> s) & 1u) {
+                const ShoulderCentre c = shoulder_centre(where(t));
+                if (hip_distance(d, where(t)) < (std::max)(kApartHipMin, c.ok ? kApartHip * c.w : 0.0)) return true;
+                continue;
+            }
+            const float* b = where(t).bbox;
             if (bbox_iou(db, b) > kSuppressIou) return true;
             if (d.kp[0][0] >= b[0] && d.kp[0][0] <= b[2] && d.kp[0][1] >= b[1] && d.kp[0][1] <= b[3]) return true;
         }
         return false;
+    }
+
+    /// Refused here again and again: not worth another landmark run yet.
+    bool refused_lately(const PersonDetection& d, double now) const {
+        for (const auto& r : refusals_) {
+            if (now < r.wait_until_s && std::hypot(d.kp[0][0] - r.x, d.kp[0][1] - r.y) < kPendingMatchDist) return true;
+        }
+        return false;
+    }
+
+    void note_refusal(const PersonDetection& d, double now) {
+        std::erase_if(refusals_, [now](const Refusal& r) { return now - r.last_s > kRefusedForgetS || now < r.last_s; });
+        for (auto& r : refusals_) {
+            if (std::hypot(d.kp[0][0] - r.x, d.kp[0][1] - r.y) >= kPendingMatchDist) continue;
+            ++r.times;
+            r.x = d.kp[0][0]; r.y = d.kp[0][1];
+            r.last_s = now;
+            if (r.times > kRefusedFree) r.wait_until_s = now + (std::min)(kRefusedMaxWaitS, kRefusedWaitS * (r.times - kRefusedFree));
+            return;
+        }
+        refusals_.push_back(Refusal{ d.kp[0][0], d.kp[0][1], 1, now, now });
     }
 
     void update_pending(const std::array<PersonDetection, kMaxDetections>& dets, int n_dets,
@@ -1378,7 +1697,7 @@ private:
         for (int d = 0; d < n_dets; ++d) {
             if (used[static_cast<size_t>(d)]) continue;
             const PersonDetection& det = dets[static_cast<size_t>(d)];
-            if (suppressed_by_tracks(det, f, false)) continue;
+            if (suppressed_by_tracks(det, f, false) || refused_lately(det, f.timestamp_s)) continue;
             float db[4];
             detection_body_box(det, f, db);
             int hits = 1;
@@ -1404,27 +1723,40 @@ private:
         std::vector<Pending> keep;
         for (auto& p : pending_) {
             if (p.hits < kConfirmHits) { keep.push_back(p); continue; }
-            if (occupied_count() >= phase_limit_) { keep.push_back(p); continue; }
+            if (occupied_count() >= phase_limit_ && idle_ == 0u) { keep.push_back(p); continue; }
             if (suppressed_by_tracks(p.det, f, false)) continue;   // an earlier acquisition this frame took it
 
             const float seed[4] = { p.det.roi_cx, p.det.roi_cy, p.det.roi_side, p.det.roi_rot };
             Candidate& c = cand_[0];   // this frame's track results were already handed out
             infer_candidate(be, f, TrackRoiState{}, seed, c, out);
-            if (!c.valid || !candidate_acceptable(c, f)) continue;
+            if (!c.valid || !candidate_acceptable(c, f)) { note_refusal(p.det, f.timestamp_s); continue; }
 
             const LPSCamBodySlot slot = c.slot;
-            bool known = false;
-            const int s = choose_slot(slot, f, &known);
-            // The place of a dancer who was here a moment ago is not for whoever passes by
-            if (s < 0 || (!known && occupied_count() + reserved_count(f.timestamp_s) >= phase_limit_)) { keep.push_back(p); continue; }
+            if (occupied_count() >= phase_limit_) {   // somebody who never moves makes room
+                const int out_of_way = std::countr_zero(idle_);
+                release_track(out_of_way, /*remember=*/false);
+                idle_ &= ~(1u << out_of_way);
+            }
+            bool known = false, other = false;
+            const int s = whose_slot(slot, f, known, other);
+            // The place of a dancer who was here a moment ago is not for whoever passes by, and neither is a new one:
+            // this may be that dancer, not recognised. With the places elsewhere, only the slots they need are kept
+            const bool kept = places_elsewhere_ ? occupied_count() + reserved_count(f.timestamp_s) >= phase_limit_ : someone_missing(f.timestamp_s);
+            if (s < 0 || (!known && kept)) { keep.push_back(p); continue; }
+            if (known) returned_ |= 1u << s;
+            if (other) other_ |= 1u << s;
+            watchers_ &= ~(1u << s);
+            idle_ &= ~(1u << s);
             Track& t = tracks_[static_cast<size_t>(s)];
             free_track(t);
             t.occupied = true;
+            t.returned = known;
             t.body_id = ++id_counter_;
             t.acquired_s = f.timestamp_s;
             if (known) t.pipeline->welcome_back(); else t.pipeline->reset();
             t.pipeline->set_body_id(t.body_id);
             memory_[static_cast<size_t>(s)] = ReentryMemory{};
+            wiped_now_ &= ~(1u << s);
             dup_.forget_slot(s);
             sched_.on_acquire(s);
             enroll(s, slot, f);
@@ -1450,19 +1782,35 @@ private:
         pending_ = std::move(keep);
     }
 
-    /// Strict plausibility gate (tracking gate for a lone dancer back near where they were lost) + not a second pose on a tracked body.
+    /// Strict plausibility gate (tracking gate for a dancer who is back) + not a second pose on a tracked body.
     bool candidate_acceptable(const Candidate& cand, const FrameView& f) const {
         const LPSCamBodySlot& slot = cand.slot;
-        const bool others = occupied_count() > 0;
-        if (!plausible(cand, f, others || !near_warm_anchor(slot, f.timestamp_s))) return false;
+        const bool stranger = (occupied_count() > 0 || !near_warm_anchor(slot, f.timestamp_s)) && !missing_dancer(slot, f);
+        if (!plausible(cand, f, stranger)) return false;
         const ShoulderCentre c = shoulder_centre(slot);
-        for (const auto& t : tracks_) {
+        for (int s = 0; s < kMaxBodies; ++s) {
+            const Track& t = tracks_[static_cast<size_t>(s)];
             if (!t.occupied || !t.slot.tracked) continue;
             const ShoulderCentre k = shoulder_centre(t.slot);
-            if (c.ok && k.ok && std::fabs(c.x - k.x) < kSuppressShoulderDx) return false;
+            if (c.ok && k.ok) {
+                const bool two_people = ((wiped_now_ >> s) & 1u) != 0u;   // found in a picture without that body
+                if (two_people ? std::hypot(c.x - k.x, c.y - k.y) < (std::max)(kApartShouldersMin, kApartShoulders * (std::max)(c.w, k.w))
+                               : std::fabs(c.x - k.x) < kSuppressShoulderDx) return false;
+            }
             if (partial_pose_inside(slot, t.slot)) return false;
         }
         return true;
+    }
+
+    /// Looks like a dancer who is out of view. They may come back sideways, which the gate for strangers refuses.
+    bool missing_dancer(const LPSCamBodySlot& slot, const FrameView& f) const {
+        const auto now_look = look(slot, f);
+        for (int s = 0; s < kMaxBodies && now_look.valid; ++s) {
+            const ReentryMemory& m = memory_[static_cast<size_t>(s)];
+            if (!tracks_[static_cast<size_t>(s)].occupied && m.valid && m.sig.valid && m.sig.similarity(now_look) >= kOtherLook &&
+                same_size(torso(slot, f).len, m.len)) return true;
+        }
+        return false;
     }
 
     /// Free slots whose dancer left less than kReserveS ago.
@@ -1474,6 +1822,60 @@ private:
     bool reserved(int s, double now) const {
         const ReentryMemory& m = memory_[static_cast<size_t>(s)];
         return !tracks_[static_cast<size_t>(s)].occupied && m.valid && now - m.last_seen_s < kReserveS;
+    }
+
+    /// A dancer is out of view while others dance, or left a moment ago: whoever shows up unrecognised may be them.
+    bool someone_missing(double now) const {
+        const int here = occupied_count(), left = reserved_count(now);
+        if (left > 0 && here + left >= 2) return true;
+        for (const auto& t : tracks_) {
+            if (t.occupied && !t.roi.prev_tracked) return true;
+        }
+        return false;
+    }
+
+    /// The slot for a new body. `known`: it was theirs. `other`: they are not the dancer who was lost right there.
+    int whose_slot(const LPSCamBodySlot& slot, const FrameView& f, bool& known, bool& other) const {
+        const int s = choose_slot(slot, f, &known);
+        if (known) return s;
+        const int back = place_left_here(slot, f, other);
+        known = back >= 0;
+        return known ? back : other ? longest_empty() : s;
+    }
+
+    /// The free slot whose last dancer left longest ago: the memory of the others is still worth something.
+    int longest_empty() const {
+        int pick = -1;
+        double left_s = std::numeric_limits<double>::infinity();
+        for (int s = 0; s < phase_limit_; ++s) {
+            const ReentryMemory& m = memory_[static_cast<size_t>(s)];
+            const double at = m.valid ? m.last_seen_s : -std::numeric_limits<double>::infinity();
+            if (!tracks_[static_cast<size_t>(s)].occupied && at < left_s) { left_s = at; pick = s; }
+        }
+        return pick;
+    }
+
+    /*
+     * The place of a dancer lost a moment ago right where this body stands (game_slots: admission handover), or -1.
+     * `other`: somebody else: much nearer or farther, or whoever the dancer's crop showed after the loss.
+     */
+    int place_left_here(const LPSCamBodySlot& slot, const FrameView& f, bool& other) const {
+        const double now = f.timestamp_s, len = torso(slot, f).len;
+        const auto now_look = look(slot, f);
+        double cx, cy, w;
+        torso_features(slot, cx, cy, w);
+        int best = -1;
+        double nearest = std::numeric_limits<double>::infinity();
+        for (int s = 0; s < kMaxBodies; ++s) {
+            const ReentryMemory& m = memory_[static_cast<size_t>(s)];
+            if (!reserved(s, now)) continue;
+            const double d = std::hypot(cx - m.cx, cy - m.cy);
+            const bool here = d <= (std::max)(kHandoverMin, kHandover * (std::max)(w, m.sh_w));
+            if (places_elsewhere_ && ((m.other && other_clothes(m.sig, now_look)) || (here && !same_size(len, m.len)))) other = true;
+            else if (here && d < nearest) { nearest = d; best = s; }
+        }
+        other = other && best < 0;
+        return best;
     }
 
     /*
@@ -1502,19 +1904,22 @@ private:
             const ReentryMemory& m = memory_[static_cast<size_t>(s)];
             if (!m.valid) continue;
             const bool comparable = m.sig.valid && sig.valid;
-            const double cost = reentry_cost(cx, cy, shw, m.cx, m.cy, m.sh_w, comparable ? m.sig.similarity(sig) : 0.0);
+            const double alike = comparable ? m.sig.similarity(sig) : 0.0;
+            const double cost = reentry_cost(cx, cy, shw, m.cx, m.cy, m.sh_w, alike);
             if (reserved(s, f.timestamp_s) && cost < just_left_cost) { just_left_cost = cost; just_left = s; }
-            if (comparable && cost < best_cost) { best_cost = cost; best = s; }
+            if (alike >= (m.other ? kOtherLook : kSamePerson) && cost < best_cost) { best_cost = cost; best = s; }
         }
         if (known) *known = best >= 0;
         if (best >= 0) return best;
         if (occupied_count() == 0) return just_left >= 0 ? just_left : lowest;
+        if (places_elsewhere_) return longest_empty();
         return phase_limit_ > 1 && open >= 0 && open < phase_limit_ ? open : lowest;
     }
 
     void lose_track(int s) {
-        release_track(s, /*remember=*/true);
-        loss_flag_ = true;
+        const bool watcher = ((watchers_ >> s) & 1u) != 0u;
+        release_track(s, /*remember=*/!watcher);
+        loss_flag_ = loss_flag_ || !watcher;
     }
 
     void release_track(int s, bool remember) {
@@ -1524,12 +1929,16 @@ private:
             m.valid = true;
             m.last_seen_s = t.last_seen_s;
             torso_features(t.last_live, m.cx, m.cy, m.sh_w);
+            m.len = t.last_len;
+            m.other = t.other;
             m.sig = t.sig;
         } else if (!remember) {
             memory_[static_cast<size_t>(s)] = ReentryMemory{};
         }
         if (remember) profiles_[static_cast<size_t>(s)].mark_missing(); else profiles_[static_cast<size_t>(s)].reset();
         free_track(t);
+        watchers_ &= ~(1u << s);
+        idle_ &= ~(1u << s);
         // A lost body keeps its pipeline state (the identity lock, as the single-body service did when nobody was
         // tracked): slot 0 continues it in the full-frame search, a detector acquisition resets it. A duplicate
         // release drops it.
@@ -1541,6 +1950,8 @@ private:
     std::array<Track, kMaxBodies>         tracks_;
     std::array<ReentryMemory, kMaxBodies> memory_{};
     std::vector<Pending>                  pending_;
+    std::vector<Refusal>                  refusals_;
+    uint32_t                              wiped_ = 0u, wiped_now_ = 0u;   // slots wiped out of the detector's picture: of the run in progress, of the last result
     DuplicateReleaser                     dup_;
     FairShareScheduler                    sched_;
     MaskOwnership                         owner_;
@@ -1554,6 +1965,11 @@ private:
     int      phase_limit_ = kPhaseLimit;
     double   last_loss_s_ = -1e9;   // last frame with a track out of view
     int      quality_ = 0;          // set_quality_level, kept across reset()
+    int      shared_runs_ = 0;      // set_shared_runs, kept across reset()
+    bool     places_elsewhere_ = false;      // set_places_elsewhere, kept across reset()
+    uint32_t watchers_ = 0u, idle_ = 0u;     // set_watchers
+    uint32_t returned_ = 0u, other_ = 0u;    // see TrackerOutput::returned_mask, other_mask
+    double   run_ms_ = 0.0;         // average landmark run
     uint32_t id_counter_ = 0u;
     double   last_det_s_ = -1e9;
     double   last_frame_s_ = -1e9;

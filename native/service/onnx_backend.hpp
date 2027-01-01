@@ -29,6 +29,7 @@
 #include "../include/lpscam.h"
 #include "../include/lpscam_ipc.h"
 #include "../common/ipc_win32.hpp"
+#include "hide_bodies.hpp"
 #include "ort_threading.hpp"
 #include "track_roi_state.hpp"
 #include "../skalitz_cpp/silhouette_mask.hpp"
@@ -203,7 +204,8 @@ public:
         const float* seed_roi,
         LPSCamBodySlot& out_slot,
         uint8_t* out_mask_320x240,
-        float& out_inference_ms
+        float& out_inference_ms,
+        const HiddenBodies& hide = {}   // the other dancers: taken out of the crop
     ) {
         mask_grid_valid_ = false;
         if (!ready_ || !yuy2 || src_w < 16u || src_h < 16u) return false;
@@ -240,6 +242,21 @@ public:
         const float rot_c = std::cos(roi_rot), rot_s = std::sin(roi_rot);
         if (turned) preprocess_turned_crop(yuy2, src_w, src_h, roi_cx, roi_cy, roi_side, rot_c, rot_s, input_tensor_buf_);
         else preprocess_yuy2_crop(yuy2, src_w, src_h, roi_x0, roi_y0, roi_side, input_tensor_buf_);
+        if (hide.count > 0 && input_w_ == input_h_) {
+            const size_t n = input_w_;
+            const float scale = static_cast<float>(n) / roi_side, half = 0.5f * static_cast<float>(n);
+            const float fw = static_cast<float>(src_w), fh = static_cast<float>(src_h);
+            hide_bodies(hide, static_cast<int>(n),
+                        [&](float x, float y, float& X, float& Y) {
+                            const float dx = (x * fw - roi_cx) * scale, dy = (y * fh - roi_cy) * scale;
+                            X = rot_c * dx + rot_s * dy + half;
+                            Y = rot_c * dy - rot_s * dx + half;
+                        },
+                        [&](int x, int y, int c) -> float& {
+                            const size_t p = static_cast<size_t>(y) * n + static_cast<size_t>(x), k = static_cast<size_t>(c);
+                            return input_tensor_buf_[input_nchw_ ? k * n * n + p : p * 3u + k];
+                        });
+        }
 
         int64_t dims[4];
         if (input_nchw_) {
