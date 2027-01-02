@@ -1,6 +1,6 @@
 /*
- * PSCamera10.dll version resource (LPSCam SDK). Template: native/build_native.py fills @FILEVERSION@ /
- * @VERSION@ from version.py and compiles a temporary copy with the DLL.
+ * PSCam.dll version resource (LPSCam SDK). Template: native/build_native.py fills @FILEVERSION@ and @VERSION@ from
+ * version.py and @COMMIT@ from git, and compiles a temporary copy with the DLL.
  * SPDX-License-Identifier: MIT
  */
 #include <winver.h>
@@ -18,12 +18,13 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
+      VALUE "Comments", "LPSCam SDK edition, source @COMMIT@"
       VALUE "CompanyName", "LPSCam SDK"
-      VALUE "FileDescription", "PSCamera10 - PlayStation 4 Camera runtime (LPSCam SDK)"
+      VALUE "FileDescription", "PSCam - PlayStation 4 Camera runtime (LPSCam SDK)"
       VALUE "FileVersion", "@VERSION@"
-      VALUE "InternalName", "PSCamera10"
+      VALUE "InternalName", "PSCam"
       VALUE "LegalCopyright", "Copyright (c) 2026 Reydner Barros. MIT License."
-      VALUE "OriginalFilename", "PSCamera10.dll"
+      VALUE "OriginalFilename", "PSCam.dll"
       VALUE "ProductName", "LPSCam SDK"
       VALUE "ProductVersion", "@VERSION@"
     END

@@ -5,9 +5,9 @@ Unified Native Runtime Compiler & PE Verifier for LPSCam SDK (via `ziglang`).
 Compiles 64-bit Windows C++20 zero-dependency binaries:
   - LPSCamMonitor.exe  (Windows Service SCM supervisor + PnP auto-firmware)
   - LPSCamService.exe  (Multi-client OV580 8-URB WinUSB frame broker)
-  - PSCamera10.dll     (Public LPSCam C API client library, installed to Runtime/ & System32/;
+  - PSCam.dll          (Public LPSCam C API client library, installed to Runtime/ & System32/;
                         a sensor DLL that sits alongside Kinect10.dll / Kinect20.dll, it does not replace them)
-  - PSCamera10.lib     (Import library for C/C++ developers)
+  - PSCam.lib          (Import library for C/C++ developers)
 
 Usage:
   py native/build_native.py                 # Build into build/native/
@@ -29,8 +29,8 @@ ROOT_DIR = NATIVE_DIR.parent
 
 SERVICE_ICON_RC = NATIVE_DIR / "common" / "service_icon.rc"  # assets/pscam_service_icon.ico
 
-DLL_NAME = "PSCamera10.dll"
-LIB_NAME = "PSCamera10.lib"
+DLL_NAME = "PSCam.dll"
+LIB_NAME = "PSCam.lib"
 
 REQUIRED_DLL_EXPORTS = (
     "LPSCam_GetApiVersion",
@@ -57,12 +57,22 @@ def product_version() -> str:
     return ".".join(m.groups())
 
 
-def write_dll_version_rc(dest: Path) -> Path:
-    """Fills native/pscam_dll/pscamera10.rc.in with the product version into `dest` (a .rc file)."""
+def source_commit(repo: Path) -> str:
+    """The short commit `repo` is on, with "+" when its files were changed since ("unknown" without git)."""
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    try:
+        return git("rev-parse", "--short=7", "HEAD") + ("+" if git("status", "--porcelain", "--untracked-files=no") else "")
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+def write_dll_version_rc(dest: Path, template: Path = NATIVE_DIR / "pscam_dll" / "pscam.rc.in", commit: str = "") -> Path:
+    """Fills a version resource template with the product version and the source's commit into `dest` (a .rc file)."""
     ver = product_version()
-    template = (NATIVE_DIR / "pscam_dll" / "pscamera10.rc.in").read_text(encoding="utf-8")
-    rc = template.replace("@FILEVERSION@", ",".join([*ver.split("."), "0"])).replace("@VERSION@", ver)
-    dest.write_text(rc, encoding="utf-8")
+    rc = template.read_text(encoding="utf-8").replace("@FILEVERSION@", ",".join([*ver.split("."), "0"]))
+    dest.write_text(rc.replace("@VERSION@", ver).replace("@COMMIT@", commit or source_commit(ROOT_DIR)), encoding="utf-8")
     return dest
 
 
@@ -167,11 +177,11 @@ def build_all(out_dir: Path) -> dict[str, Path]:
         "-ladvapi32",
     ])
 
-    # 3. PSCamera10.dll + PSCamera10.lib (import library) + version resource
+    # 3. PSCam.dll + PSCam.lib (import library) + version resource
     dll_path = out_dir / DLL_NAME
     lib_path = out_dir / LIB_NAME
-    with tempfile.TemporaryDirectory(prefix="pscamera10_rc_") as rc_tmp:
-        rc_path = write_dll_version_rc(Path(rc_tmp) / "pscamera10.rc")
+    with tempfile.TemporaryDirectory(prefix="pscam_rc_") as rc_tmp:
+        rc_path = write_dll_version_rc(Path(rc_tmp) / "pscam.rc")
         _run_zig([
             "c++",
             "-target", "x86_64-windows-gnu",
@@ -185,7 +195,7 @@ def build_all(out_dir: Path) -> dict[str, Path]:
             f"-I{NATIVE_DIR / 'include'}",
             f"-I{NATIVE_DIR / 'common'}",
             str(NATIVE_DIR / "pscam_dll" / "lpscam_dll.cpp"),
-            str(NATIVE_DIR / "pscam_dll" / "pscamera10.def"),
+            str(NATIVE_DIR / "pscam_dll" / "pscam.def"),
             str(rc_path),
             "-o", str(dll_path),
             f"-Wl,--out-implib,{lib_path}",

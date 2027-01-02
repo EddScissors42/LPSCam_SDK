@@ -1,5 +1,5 @@
 r"""
-End-to-end native C++20 runtime tests for LPSCamMonitor.exe, LPSCamService.exe, and PSCamera10.dll (API v3):
+End-to-end native C++20 runtime tests for LPSCamMonitor.exe, LPSCamService.exe, and PSCam.dll (API v3):
 - PE32+ verification and all 12 exported C ABI symbols (the 11 of API v2 + LPSCam_ReadKinectBodies)
 - Multi-client simultaneous video streaming + on-demand Global\LPSCamBody ('LPB1') body & silhouette masks
 - Automatic refcount cleanup for both video & body tracking on abrupt client crash
@@ -43,7 +43,7 @@ def _ensure_native_built() -> Path:
     # LPSCAM_NATIVE_TEST_DIR points the tests at a private build (native/build_native.py --out-dir)
     override = os.environ.get("LPSCAM_NATIVE_TEST_DIR", "").strip()
     native_dir = Path(override) if override else ROOT_DIR / "build" / "native"
-    needed = ("LPSCamMonitor.exe", "LPSCamService.exe", "PSCamera10.dll", "PSCamera10.lib")
+    needed = ("LPSCamMonitor.exe", "LPSCamService.exe", "PSCam.dll", "PSCam.lib")
     if all((native_dir / n).is_file() for n in needed) and not _native_build_stale(native_dir, needed):
         return native_dir
 
@@ -67,7 +67,7 @@ class TestNativeServiceAndDll(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
-        magic, exports = mod.inspect_pe_exports(self.native_dir / "PSCamera10.dll")
+        magic, exports = mod.inspect_pe_exports(self.native_dir / "PSCam.dll")
         self.assertEqual(magic, 0x020B)
         for req in mod.REQUIRED_DLL_EXPORTS:
             self.assertIn(req, exports)
@@ -86,7 +86,7 @@ class TestNativeServiceAndDll(unittest.TestCase):
         ns = f"ut_{secrets.token_hex(4)}"
         env = dict(os.environ)
         env["LPSCAM_IPC_NAMESPACE"] = ns
-        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "PSCamera10.dll")
+        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "PSCam.dll")
 
         svc_proc = subprocess.Popen(
             [str(self.native_dir / "LPSCamService.exe"), "--console", "--test-synthetic"],
@@ -103,7 +103,7 @@ class TestNativeServiceAndDll(unittest.TestCase):
                     if st0 is not None:
                         break
                     time.sleep(0.05)
-                self.assertIsNotNone(st0, "LPSCamService did not become reachable via PSCamera10.dll")
+                self.assertIsNotNone(st0, "LPSCamService did not become reachable via PSCam.dll")
                 self.assertEqual(st0["api_version"], 3)
                 self.assertTrue(st0["service_running"])
                 self.assertEqual(st0["active_clients"], 0)
@@ -279,7 +279,7 @@ class TestNativeServiceAndDll(unittest.TestCase):
         ns = f"lc_{secrets.token_hex(4)}"
         env = dict(os.environ)
         env["LPSCAM_IPC_NAMESPACE"] = ns
-        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "PSCamera10.dll")
+        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "PSCam.dll")
         svc_exe = str(self.native_dir / "LPSCamService.exe")
 
         svc_proc = subprocess.Popen(
@@ -363,7 +363,7 @@ class TestNativeServiceAndDll(unittest.TestCase):
         ns = f"ort_{secrets.token_hex(4)}"
         env = dict(os.environ)
         env["LPSCAM_IPC_NAMESPACE"] = ns
-        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "PSCamera10.dll")
+        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "PSCam.dll")
         env["LPSCAM_ORT_DLL"] = str(ort_dll)
         env["LPSCAM_POSE_MODEL"] = str(model)
 
@@ -441,7 +441,7 @@ class TestNativeServiceAndDll(unittest.TestCase):
                                            ("off", "off", "off"), ("fast", "run", "off")):
             with self.subTest(LPSCAM_ORT_SPIN=value):
                 ns = f"spin_{secrets.token_hex(4)}"
-                env = dict(os.environ, LPSCAM_IPC_NAMESPACE=ns, LPSCAM_DLL_PATH=str(self.native_dir / "PSCamera10.dll"),
+                env = dict(os.environ, LPSCAM_IPC_NAMESPACE=ns, LPSCAM_DLL_PATH=str(self.native_dir / "PSCam.dll"),
                            LPSCAM_ORT_DLL=str(ort / "onnxruntime.dll"), LPSCAM_POSE_MODEL=str(models[0]),
                            LPSCAM_DETECTOR_MODEL=str(models[1]), LPSCAM_ORT_PROVIDER="cpu", LPSCAM_ORT_SPIN=value)
                 with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as err:
@@ -488,7 +488,7 @@ class TestNativeServiceAndDll(unittest.TestCase):
         ns = f"cpu_{secrets.token_hex(4)}"
         env = dict(os.environ)
         env["LPSCAM_IPC_NAMESPACE"] = ns
-        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "PSCamera10.dll")
+        env["LPSCAM_DLL_PATH"] = str(self.native_dir / "PSCam.dll")
         env["LPSCAM_ORT_DLL"] = str(ort_dll)
         env["LPSCAM_POSE_MODEL"] = str(model)
         env["LPSCAM_ORT_PROVIDER"] = "cpu"

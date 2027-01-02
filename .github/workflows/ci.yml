@@ -30,7 +30,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt ruff ziglang==0.17.1 pefile
 
-      - name: Build Native Runtime (LPSCamMonitor, LPSCamService, PSCamera10.dll)
+      - name: Build Native Runtime (LPSCamMonitor, LPSCamService, PSCam.dll)
         run: |
           python native/build_native.py
 

@@ -1,12 +1,12 @@
-# LPSCam SDK — Referência da API C Nativa (`lpscam.h` / `PSCamera10.dll`)
+# LPSCam SDK — Referência da API C Nativa (`lpscam.h` / `PSCam.dll`)
 
-A biblioteca **`PSCamera10.dll`** (64-bit x64) expõe uma ABI C estável, sem dependências externas além das DLLs padrão do Windows, instalada em:
-- `C:\Windows\System32\PSCamera10.dll` (carregamento direto via `LoadLibraryExW(L"PSCamera10.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32)`)
-- `C:\Program Files\LPSCam SDK\Runtime\PSCamera10.dll`
+A biblioteca **`PSCam.dll`** (64-bit x64) expõe uma ABI C estável, sem dependências externas além das DLLs padrão do Windows, instalada em:
+- `C:\Windows\System32\PSCam.dll` (carregamento direto via `LoadLibraryExW(L"PSCam.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32)`)
+- `C:\Program Files\LPSCam SDK\Runtime\PSCam.dll`
 - Header oficial: `C:\Program Files\LPSCam SDK\SDK\include\lpscam.h`
-- Biblioteca de importação: `C:\Program Files\LPSCam SDK\SDK\lib\PSCamera10.lib`
+- Biblioteca de importação: `C:\Program Files\LPSCam SDK\SDK\lib\PSCam.lib`
 
-A `PSCamera10.dll` é uma DLL de sensor própria, que fica **ao lado** da `Kinect10.dll` / `Kinect20.dll` num jogo: é uma terceira opção de sensor. Ela não substitui, não embrulha e não emula as DLLs do Kinect nem as interfaces COM delas; o nome só segue o mesmo estilo. **LPSCam** continua sendo o nome do SDK: as funções mantêm o prefixo `LPSCam_`, as constantes `LPSCAM_*` e o header `lpscam.h`. Até a API v2 a DLL se chamava `LPSCam.dll`; o instalador apaga a `LPSCam.dll` antiga (`System32` e `Runtime\`) e a `LPSCam.lib` antiga ao atualizar.
+A `PSCam.dll` é uma DLL de sensor própria, que fica **ao lado** da `Kinect10.dll` / `Kinect20.dll` num jogo: é uma terceira opção de sensor. Ela não substitui, não embrulha e não emula as DLLs do Kinect nem as interfaces COM delas. **LPSCam** continua sendo o nome do SDK: as funções mantêm o prefixo `LPSCam_`, as constantes `LPSCAM_*` e o header `lpscam.h`. A DLL já teve outros nomes (`LPSCam.dll` até a API v2, depois `PSCamera10.dll`); ao atualizar, o instalador apaga os arquivos antigos (`System32`, `Runtime\` e `SDK\lib\`).
 
 ---
 
@@ -120,7 +120,7 @@ LPSCamStatus rc = LPSCam_ReadStereoYuy2(
 ## 3. Carregamento Dinâmico (`LoadLibraryExW` — C++ / Jogos)
 
 ```cpp
-HMODULE mod = LoadLibraryExW(L"PSCamera10.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+HMODULE mod = LoadLibraryExW(L"PSCam.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 if (mod) {
     using FnGetVer = uint32_t (__cdecl *)(void);
     auto get_ver = reinterpret_cast<FnGetVer>(GetProcAddress(mod, "LPSCam_GetApiVersion"));
@@ -130,7 +130,7 @@ if (mod) {
 }
 ```
 
-O jogo pode carregar a `PSCamera10.dll` e a `Kinect10.dll` / `Kinect20.dll` no mesmo processo: são DLLs independentes, sem nomes ou exports em comum.
+O jogo pode carregar a `PSCam.dll` e a `Kinect10.dll` / `Kinect20.dll` no mesmo processo: são DLLs independentes, sem nomes ou exports em comum.
 
 ## 4. Rastreamento Corporal Sob Demanda (API v2 + Skalitz C++20 — `Global\LPSCamBody`)
 
@@ -212,7 +212,7 @@ A DLL converte os 33 landmarks BlazePose de cada slot rastreado nas **25 articul
   - `q` e `-q` são a mesma rotação, e o sinal pode trocar de um quadro para o outro: use o caminho mais curto ao interpolar.
 - **Mãos:** `hand_left_state` / `hand_right_state` usam os valores `HandState` do Kinect. O serviço ainda não classifica a mão (o BlazePose Full só tem 3 pontos por mão, que não distinguem mão aberta de punho fechado com segurança): um corpo rastreado informa `LPSCAM_HAND_STATE_UNKNOWN` (0) enquanto a articulação `Hand` está `Tracked` ou `Inferred`, e `LPSCAM_HAND_STATE_NOT_TRACKED` (1) quando ela está `NotTracked`, sempre com `LPSCAM_TRACKING_CONFIDENCE_LOW`. `Open`, `Closed` e `Lasso` ainda não aparecem.
 - **Corpos:** `bodies[6]` (`LPSCAM_KINECT_BODY_COUNT`, o `BODY_COUNT` do Kinect); `bodies[i]` é o slot `i` do LPSCam e só os slots `0..3` (`LPSCAM_MAX_BODIES`) podem estar rastreados. `is_tracked` = `bodies[i].tracked` e o bit `i` de `tracked_mask`. `tracking_id` (64 bits, como o `TrackingId` do Kinect) = `body_id`. Um corpo não rastreado vem todo zerado, menos `slot`. `presence_score`, `depth_source`, `energy_raw` e `energy_norm` são os mesmos do slot.
-- **Proporções do Kinect v2:** os moves são gravados e calibrados num Kinect v2, então a DLL põe quadril (65 % da largura dos `world_landmarks`), `SpineMid` (0,573 do tronco), `Neck` (0,315 do caminho até a cabeça) e `Head` (17 % mais longe dos ombros) onde o Kinect põe. Medido com os dois esqueletos no mesmo corpo e instante (117 momentos de frente, um dançarino); ombros e tronco já batiam. São os mesmos valores do Legacy PSCam Sensor. `LPSCam_ReadBodyFrame` continua com os pontos do BlazePose. **Precisa da `PSCamera10.dll` nova: não vem do serviço. O efeito na nota ainda não foi medido no jogo.**
+- **Proporções do Kinect v2:** os moves são gravados e calibrados num Kinect v2, então a DLL põe quadril (65 % da largura dos `world_landmarks`), `SpineMid` (0,573 do tronco), `Neck` (0,315 do caminho até a cabeça) e `Head` (17 % mais longe dos ombros) onde o Kinect põe. Medido com os dois esqueletos no mesmo corpo e instante (117 momentos de frente, um dançarino); ombros e tronco já batiam. São os mesmos valores do Legacy PSCam Sensor. `LPSCam_ReadBodyFrame` continua com os pontos do BlazePose. **Precisa da `PSCam.dll` nova: não vem do serviço. O efeito na nota ainda não foi medido no jogo.**
 - **Quadro:** `seq` (o mesmo de `LPSCam_ReadBodyFrame` para o mesmo quadro), `timestamp_us` (hora do **quadro de vídeo** que gerou os corpos, na base QPC, em µs, e não a hora da publicação; os corpos saem a no máximo 30 por segundo, como no Kinect v2, e um corpo interpolado para esse ritmo leva a hora do passo: use a diferença entre dois quadros como `dt` de velocidade; o `RelativeTime` do Kinect é em unidades de 100 ns), `source_video_seq`, `provider_id`, `inference_ms`, `body_frame_flags` (os `flags` do `LPB1`).
 - **Chão:** `floor_clip_plane` (`x·X + y·Y + z·Z + w = 0`) traz sempre o chão plano padrão `(0, 1, 0, 1,05)`, isto é, 1,05 m abaixo da câmera (`LPSCAM_KINECT_ASSUMED_FLOOR_DISTANCE_M`, o mesmo padrão da `Legacy20.dll` do Legacy PSCam Sensor), com o flag `LPSCAM_KINECT_FRAME_FLAG_FLOOR_ASSUMED` (`0x2`) ligado. `LPSCAM_KINECT_FRAME_FLAG_FLOOR_VALID` (`0x1`) continua significando "medido" e nunca é ligado hoje. O SDK **não mede** a altura da câmera, e os pés não caem necessariamente nesse plano. A inclinação da câmera é estimada e já descontada das articulações em volta do centro do corpo (não nivele de novo no jogo); a posição do centro do corpo não é nivelada.
 - Mesma sessão, espera e regras de tudo-ou-nada das outras leituras; o body tracking precisa estar ligado (`LPSCam_EnableBodyTracking`).
@@ -237,7 +237,7 @@ if (LPSCam_ReadKinectBodies(cam, &kf, 100) == LPSCAM_OK) {
 
 ## 5. Recuperação / reconnect (para quem integra a DLL num jogo)
 
-A `PSCamera10.dll` **não reconecta sozinha**: `LPSCam_Open` abre o pipe de controle e mapeia a memória uma vez só. A recuperação é dividida entre o serviço (que faz o possível para que um handle já aberto volte a receber frames) e o cliente (que deve fechar e reabrir quando o handle não volta). O que o jogo vê em cada falha:
+A `PSCam.dll` **não reconecta sozinha**: `LPSCam_Open` abre o pipe de controle e mapeia a memória uma vez só. A recuperação é dividida entre o serviço (que faz o possível para que um handle já aberto volte a receber frames) e o cliente (que deve fechar e reabrir quando o handle não volta). O que o jogo vê em cada falha:
 
 | Situação | Leituras (`ReadColorBgr` / `ReadStereoYuy2` / `ReadBodyFrame` / `ReadSilhouetteMask` / `ReadKinectBodies`) | Controle (`SetLed` / `SetVideoMode` / `EnableBodyTracking`) | `LPSCam_GetStatus` |
 |---|---|---|---|

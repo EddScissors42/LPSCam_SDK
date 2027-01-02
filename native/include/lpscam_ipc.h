@@ -1,5 +1,5 @@
 /*
- * LPSCam SDK — Internal Binary IPC Contracts (LPSCamService <-> PSCamera10.dll)
+ * LPSCam SDK — Internal Binary IPC Contracts (LPSCamService <-> PSCam.dll)
  *
  * Defines:
  *   - Global\LPSCamVideo ('LPV1') seqlock shared memory layout
@@ -76,9 +76,9 @@ extern "C" {
  * last stable seq when the reader is an odd number of frames behind it, and that one stays set. With consecutive publishes (S = L + 2) the reader's
  * event is reset when L is published and set when L + 2 is. After a service restart the first stable seq
  * can skip one value (L + 4); the pulse above wakes a reader already waiting, and a reader that enters its
- * wait after the pulse is woken by the next frame. PSCamera10.dll also caps each wait at 50 ms and then
+ * wait after the pulse is woken by the next frame. PSCam.dll also caps each wait at 50 ms and then
  * re-checks seq, so a lost wake-up costs at most one frame (or 50 ms when no further frame comes).
- * Without the tick events (a service older than PSCamera10.dll) the DLL polls with a 1 ms high-resolution
+ * Without the tick events (a service older than API v3) the DLL polls with a 1 ms high-resolution
  * waitable timer and retries opening them once a second.
  */
 #define LPSCAM_TICK_INDEX(seq) ((unsigned)(((seq) >> 1) & 1u))

@@ -1,13 +1,12 @@
 /*
- * LPSCam SDK — Public Native C API (PSCamera10.dll / PSCamera10.lib)
+ * LPSCam SDK — Public Native C API (PSCam.dll / PSCam.lib)
  *
  * Official native runtime interface for the PlayStation 4 Camera on Windows
  * (CUH-ZEY1 / CUH-ZEY2 — OV580 + Dual OV9713).
  *
- * PSCamera10.dll is a sensor DLL of its own that sits ALONGSIDE Kinect10.dll / Kinect20.dll in a game:
- * a third sensor option. It does not replace, wrap or emulate the Kinect DLLs or their COM interfaces
- * (the name only follows their style). LPSCam is the SDK name: functions keep the LPSCam_ prefix and
- * this header stays lpscam.h.
+ * PSCam.dll is a sensor DLL of its own that sits ALONGSIDE Kinect10.dll / Kinect20.dll in a game:
+ * a third sensor option. It does not replace, wrap or emulate the Kinect DLLs or their COM interfaces.
+ * LPSCam is the SDK name: functions keep the LPSCam_ prefix and this header stays lpscam.h.
  *
  * API v1: Stereo YUY2 / BGR24 video capture, LED & mode control
  * API v2: On-demand ONNX Runtime Body Tracking (33 landmarks + 320x240 silhouette)
@@ -189,7 +188,7 @@ typedef struct LPSCamBodySlot {
  *   - LPSCam_ReadBodyFrame and LPSCam_ReadSilhouetteMask keep separate "already read" cursors per handle,
  *     so reading one does not consume the other. Both carry the same seq for the same published frame.
  *
- * Read semantics of every LPSCam_Read* function (PSCamera10.dll):
+ * Read semantics of every LPSCam_Read* function (PSCam.dll):
  *   - timeout_ms = 0 checks once and returns LPSCAM_ERR_NO_FRAME when no new frame is published.
  *     timeout_ms > 0 blocks on the service's frame tick event (no sleep polling) and returns as soon as a
  *     new frame is published, or LPSCAM_ERR_NO_FRAME at the timeout. LPSCam_Close wakes a blocked read.

@@ -1,4 +1,4 @@
-LIBRARY PSCamera10
+LIBRARY PSCam
 EXPORTS
     LPSCam_GetApiVersion
     LPSCam_GetStatus

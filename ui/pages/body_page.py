@@ -38,7 +38,7 @@ from ui.widgets import (
     ToggleSwitch,
 )
 
-# TrackingState limits of PSCamera10.dll (LPSCAM_KINECT_*_MIN_CONF in lpscam.h)
+# TrackingState limits of PSCam.dll (LPSCAM_KINECT_*_MIN_CONF in lpscam.h)
 TRACKED_MIN_CONF = 0.30
 INFERRED_MIN_CONF = 0.10
 

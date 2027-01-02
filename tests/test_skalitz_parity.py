@@ -780,7 +780,7 @@ class TestSkalitzCppParity(unittest.TestCase):
     # ------------------------------------------------------------------------------- published confidence hold
     # Invariant tests of the C++ side; the Python side (skalitz/kinematics/confidence_hold.py, same rules) has its own
     # in LegacyPSCam_Sensor/tests/test_confidence_hold.py. The game maps
-    # confidence to a Kinect TrackingState (Tracked at >= 0.3 natively and in PSCamera10.dll's
+    # confidence to a Kinect TrackingState (Tracked at >= 0.3 natively and in PSCam.dll's
     # LPSCam_ReadKinectBodies) and zeroes a joint's energy when it drops out of Tracked, so a short dip must stay
     # well above that (these tests keep it above 0.5).
 

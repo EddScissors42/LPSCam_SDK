@@ -142,15 +142,15 @@ def _safe(fn: Callable[[], object], default: object) -> object:
 
 
 def system_dll_state() -> str:
-    """The System32 copy of PSCamera10.dll, the one games load: "same" as the installed runtime, "different", "missing"
+    """The System32 copy of PSCam.dll, the one games load: "same" as the installed runtime, "different", "missing"
     or "unknown" (no installed runtime to compare with)."""
     runtime = _registered_runtime_dir()
-    if runtime is None or not (runtime / "PSCamera10.dll").is_file():
+    if runtime is None or not (runtime / "PSCam.dll").is_file():
         return "unknown"
-    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "PSCamera10.dll"
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "PSCam.dll"
     if not system.is_file():
         return "missing"
-    return "same" if system.read_bytes() == (runtime / "PSCamera10.dll").read_bytes() else "different"
+    return "same" if system.read_bytes() == (runtime / "PSCam.dll").read_bytes() else "different"
 
 
 def collect_facts() -> dict:
@@ -253,16 +253,16 @@ def quick_checks(facts: dict) -> list[Check]:
 
     api = facts.get("api_version")
     if api is None:
-        out.append(Check("dll", "PSCamera10.dll", FAIL, "Not found.", RUN_SETUP_HINT))
+        out.append(Check("dll", "PSCam.dll", FAIL, "Not found.", RUN_SETUP_HINT))
     elif facts.get("system_dll") == "missing":
-        out.append(Check("dll", "PSCamera10.dll", FAIL, "Not in System32, so games cannot find the sensor.", RUN_SETUP_HINT))
+        out.append(Check("dll", "PSCam.dll", FAIL, "Not in System32, so games cannot find the sensor.", RUN_SETUP_HINT))
     elif facts.get("system_dll") == "different":
-        out.append(Check("dll", "PSCamera10.dll", WARN, "Games still load the previous version.",
+        out.append(Check("dll", "PSCam.dll", WARN, "Games still load the previous version.",
                          "Restart Windows to finish the update. If this stays, run LPSCam SDK Setup again."))
     elif int(api) >= EXPECTED_API_VERSION:
-        out.append(Check("dll", "PSCamera10.dll", OK, f"API v{int(api)}."))
+        out.append(Check("dll", "PSCam.dll", OK, f"API v{int(api)}."))
     else:
-        out.append(Check("dll", "PSCamera10.dll", WARN, f"API v{int(api)}, older than this app (v{EXPECTED_API_VERSION}).",
+        out.append(Check("dll", "PSCam.dll", WARN, f"API v{int(api)}, older than this app (v{EXPECTED_API_VERSION}).",
                          "Run LPSCam SDK Setup again to update it."))
 
     rc = facts.get("runtime_rc")

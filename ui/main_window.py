@@ -1043,7 +1043,7 @@ class LPSCamSDKWindow(QMainWindow):
     def _render_body_3d(self) -> None:
         kf = self._last_kinect_frame
         if not getattr(self._backend, "supports_kinect_bodies", False):
-            badge = "3D · needs PSCamera10.dll with API v3 (update LPSCam SDK)"
+            badge = "3D · needs PSCam.dll with API v3 (update LPSCam SDK)"
         elif not (kf or {}).get("bodies"):
             badge = "3D · step in front of the camera"
         else:
@@ -1336,7 +1336,7 @@ class LPSCamSDKWindow(QMainWindow):
                 stack.stop_animation()
             except Exception:
                 pass
-        # Cancels any in-flight overlapped pipe I/O in PSCamera10.dll (<1ms) before closing
+        # Cancels any in-flight overlapped pipe I/O in PSCam.dll (<1ms) before closing
         self.stop_preview(closing=True)
         self.diagnostics_page.shutdown()
         self._body_cmd_queue.put(None)

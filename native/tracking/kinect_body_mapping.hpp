@@ -1,5 +1,5 @@
 /*
- * PSCamera10.dll — BlazePose 33 landmarks -> Kinect v2 25 joints (LPSCam_ReadKinectBodies, API v3)
+ * PSCam.dll — BlazePose 33 landmarks -> Kinect v2 25 joints (LPSCam_ReadKinectBodies, API v3)
  *
  * Port of convert_slot_to_kinect25 from the integration kit example (lpscam_backend_example.cpp), which
  * itself follows the Python Legacy PSCam Sensor rules:
@@ -35,7 +35,7 @@
 #include "lpscam.h"
 #include "kinect_orientation.hpp"
 
-namespace pscamera10 {
+namespace kinect25 {
 
 inline uint32_t kinect_tracking_state(float confidence) {
     if (!(confidence >= LPSCAM_KINECT_INFERRED_MIN_CONF)) return LPSCAM_TRACKING_STATE_NOT_TRACKED; // NaN too
@@ -201,4 +201,4 @@ inline void convert_slot_to_kinect(const LPSCamBodySlot& s, uint32_t slot_index,
     compute_kinect_orientations(s, finite_joints, timestamp_us, hands, out);
 }
 
-} // namespace pscamera10
+} // namespace kinect25

@@ -1,5 +1,5 @@
 r"""
-PSCamera10.dll (LPSCam C API v3) through ctypes, never against the real camera or the installed services.
+PSCam.dll (LPSCam C API v3) through ctypes, never against the real camera or the installed services.
 
 - A scripted in-process fake LPSCamService (control pipe + Local\ LPV1 / LPB1 sections + frame tick events on a
   unique LPSCAM_IPC_NAMESPACE) gives exact control over seq, visibilities and timing:
@@ -491,12 +491,12 @@ def expected_state(conf: float) -> int:
 
 
 # ------------------------------------------------------------------------------------------------ tests
-@unittest.skipUnless(os.name == "nt", "PSCamera10.dll is Windows only")
-class TestPSCamera10FakeService(unittest.TestCase):
+@unittest.skipUnless(os.name == "nt", "PSCam.dll is Windows only")
+class TestPSCamFakeService(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.native_dir = _ensure_native_built()
-        cls.dll = _load_dll(cls.native_dir / "PSCamera10.dll")
+        cls.dll = _load_dll(cls.native_dir / "PSCam.dll")
 
     def setUp(self) -> None:
         self.ns = f"ut_ps10_{secrets.token_hex(4)}"
@@ -1035,14 +1035,14 @@ class TestPSCamera10FakeService(unittest.TestCase):
         self.assertEqual(self.dll.LPSCam_ReadKinectBodies(h, ctypes.byref(f), 0), LPSCAM_ERR_INVALID_ARG)
 
 
-@unittest.skipUnless(os.name == "nt", "PSCamera10.dll is Windows only")
-class TestPSCamera10SyntheticService(unittest.TestCase):
-    """The real LPSCamService.exe (synthetic frames, isolated namespace) through PSCamera10.dll."""
+@unittest.skipUnless(os.name == "nt", "PSCam.dll is Windows only")
+class TestPSCamSyntheticService(unittest.TestCase):
+    """The real LPSCamService.exe (synthetic frames, isolated namespace) through PSCam.dll."""
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.native_dir = _ensure_native_built()
-        cls.dll = _load_dll(cls.native_dir / "PSCamera10.dll")
+        cls.dll = _load_dll(cls.native_dir / "PSCam.dll")
 
     def setUp(self) -> None:
         self.ns = f"ut_ps10s_{secrets.token_hex(4)}"

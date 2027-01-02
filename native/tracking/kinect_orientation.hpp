@@ -1,5 +1,5 @@
 /*
- * PSCamera10.dll — Kinect v2 joint orientations (LPSCam_ReadKinectBodies, API v3)
+ * PSCam.dll — Kinect v2 joint orientations (LPSCam_ReadKinectBodies, API v3)
  *
  * C++ port of LegacyPSCam_Sensor/skalitz/kinematics/durango_body25.py (build_durango_body25 orientations,
  * _quat_from_basis, _bone_orientation_quat, _quat_slerp, _clamp_forearm_twist, HandQuaternionSmoother),
@@ -38,7 +38,7 @@
 
 #include "lpscam.h"
 
-namespace pscamera10 {
+namespace kinect25 {
 
 struct Vec3d { double x, y, z; };
 struct Quatd { double x, y, z, w; };
@@ -262,4 +262,4 @@ inline void compute_kinect_orientations(const LPSCamBodySlot& s, uint32_t finite
     }
 }
 
-} // namespace pscamera10
+} // namespace kinect25

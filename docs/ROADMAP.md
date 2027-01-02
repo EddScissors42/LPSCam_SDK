@@ -1,6 +1,6 @@
 # LPSCam SDK — Roadmap da Plataforma Nativa
 
-O **LPSCam SDK** é uma plataforma nativa e independente para a **PlayStation 4 Camera (CUH-ZEY1 / CUH-ZEY2 — OV580 + Dual OV9713)** no Windows, inspirada na arquitetura limpa de serviço + DLL do Kinect for Windows SDK v2.0, **sem qualquer emulação de `Kinect20.dll`**. A DLL cliente, `PSCamera10.dll` (até a API v2, `LPSCam.dll`), fica ao lado da `Kinect10.dll` / `Kinect20.dll` num jogo, como uma terceira opção de sensor.
+O **LPSCam SDK** é uma plataforma nativa e independente para a **PlayStation 4 Camera (CUH-ZEY1 / CUH-ZEY2 — OV580 + Dual OV9713)** no Windows, inspirada na arquitetura limpa de serviço + DLL do Kinect for Windows SDK v2.0, **sem qualquer emulação de `Kinect20.dll`**. A DLL cliente, `PSCam.dll` (antes `LPSCam.dll` e `PSCamera10.dll`), fica ao lado da `Kinect10.dll` / `Kinect20.dll` num jogo, como uma terceira opção de sensor.
 
 ---
 
@@ -8,17 +8,17 @@ O **LPSCam SDK** é uma plataforma nativa e independente para a **PlayStation 4 
 
 | Marco | Escopo Principal | Binários & Contratos | Status |
 |---|---|---|---|
-| **Marco 1** | **Native Core Runtime:** serviço supervisor `LPSCamMonitor` (PnP + auto-firmware), worker multi-cliente `LPSCamService` (WinUSB 8-URB 60 FPS sob demanda), memória compartilhada `Global\LPSCamVideo`, biblioteca cliente `LPSCam.dll` (hoje `PSCamera10.dll`) + `lpscam.h`, integração no `lpscam_sdk`, `LPSCamViewer` e instalador Inno Setup (`System32\PSCamera10.dll`) | `LPSCamMonitor.exe`, `LPSCamService.exe`, `PSCamera10.dll`, `lpscam.h`, `Global\LPSCamVideo` (`LPV1`), `\\.\pipe\LPSCamControl` | **Concluído** |
+| **Marco 1** | **Native Core Runtime:** serviço supervisor `LPSCamMonitor` (PnP + auto-firmware), worker multi-cliente `LPSCamService` (WinUSB 8-URB 60 FPS sob demanda), memória compartilhada `Global\LPSCamVideo`, biblioteca cliente `LPSCam.dll` (hoje `PSCam.dll`) + `lpscam.h`, integração no `lpscam_sdk`, `LPSCamViewer` e instalador Inno Setup (`System32\PSCam.dll`) | `LPSCamMonitor.exe`, `LPSCamService.exe`, `PSCam.dll`, `lpscam.h`, `Global\LPSCamVideo` (`LPV1`), `\\.\pipe\LPSCamControl` | **Concluído** |
 | **Marco 2** | **ONNX Body Runtime (`LPB1`):** contrato binário próprio `Global\LPSCamBody`, carregamento dinâmico de `onnxruntime.dll` (`OrtGetApiBase`) sob demanda (DirectML GPU + fallback CPU), inferência BlazePose Full em C++ (`LPSCamService`), aba dedicada **Body Tracking** no Viewer e runtime ONNX embutido no instalador | `Global\LPSCamBody` (`LPB1`), `onnx_backend.hpp`, `LPSCam_EnableBodyTracking`, `LPSCam_ReadBodyFrame`, `LPSCam_ReadSilhouetteMask` | **Concluído** |
 | **Marco 3** | **Skalitz C++ Engine & LPSCam Studio:** port do núcleo matemático/estéreo da Skalitz Engine para C++20 dentro do `LPSCamService` (profundidade estéreo pelas 2 lentes OV9713, fusão de profundidade dos braços, `HandAnchor`, IMM Kalman adaptativo, `arm_guards`, `LimbEnergyScaler`, trava de identidade + coasting de 1 jogador, silhueta `320×240`) + visualização ao vivo no `LPSCamViewer` (Skeleton / Silhouette / Depth Radar) rodando em paralelo com jogos | `native/skalitz_cpp/`, `tests/test_skalitz_parity.py`, overlays Studio no `LPSCamViewer` | **Concluído** |
 | **Marco 3.1** | **Multi-corpo no serviço (até 4, elástico):** detector de pessoa BlazePose (`pose_detection.onnx`, SHA-256 fixado) + `MultiBodyTracker` no `LPSCamService` (slots estáveis, `body_id` monotônico, memória de reentrada de 15 s, liberação de duplicatas, máscara por corpo com valor `slot + 1`). Limite de 4 corpos desde 01/01/2027 (antes, 2), e só quem dança vira jogador (`player_gate.hpp`); o ABI (`LPB1`, structs, 11 exports, API v2) não muda e a `LPSCam.dll` v2 lê tudo | `pose_detector.hpp`, `pose_detector_math.hpp`, `multi_body_tracker.hpp`, `track_roi_state.hpp`, `tests/test_multi_body.py`, `tests/test_pose_detector.py` | **Implementado; falta validação ao vivo** |
-| **Marco 3.2** | **`PSCamera10.dll` (API v3):** a DLL cliente passa a se chamar `PSCamera10.dll` / `PSCamera10.lib` (sensor próprio, ao lado da `Kinect10.dll` / `Kinect20.dll`; recurso de versão com `FileDescription` e `OriginalFilename`); leituras esperam nos eventos de tick do serviço em vez de `Sleep`; leituras tudo-ou-nada com buffer interno; novo export `LPSCam_ReadKinectBodies` (25 articulações Kinect v2 em metros + `TrackingState` com limiares 0,30 / 0,10, mapeamento 33 → 25 do kit dentro da DLL, orientações de osso portadas do Legacy PSCam Sensor e chão plano padrão marcado como `FLOOR_ASSUMED`). Os 11 exports, structs e layouts `LPV1`/`LPB1` da v2 não mudam; o instalador apaga a `LPSCam.dll` / `LPSCam.lib` antigas | `native/pscam_dll/`, `lpscam.h` (API v3), eventos `*Tick0/1`, `tests/test_pscamera10_dll.py` | **Implementado; testado só com serviço sintético / de teste** |
+| **Marco 3.2** | **`PSCam.dll` (API v3):** a DLL cliente passa a se chamar `PSCamera10.dll` / `PSCamera10.lib`, e desde 02/01/2027 `PSCam.dll` / `PSCam.lib` (sensor próprio, ao lado da `Kinect10.dll` / `Kinect20.dll`; recurso de versão com `FileDescription` e `OriginalFilename`); leituras esperam nos eventos de tick do serviço em vez de `Sleep`; leituras tudo-ou-nada com buffer interno; novo export `LPSCam_ReadKinectBodies` (25 articulações Kinect v2 em metros + `TrackingState` com limiares 0,30 / 0,10, mapeamento 33 → 25 do kit dentro da DLL, orientações de osso portadas do Legacy PSCam Sensor e chão plano padrão marcado como `FLOOR_ASSUMED`). Os 11 exports, structs e layouts `LPV1`/`LPB1` da v2 não mudam; o instalador apaga as DLLs e `.lib` de nome antigo | `native/pscam_dll/`, `lpscam.h` (API v3), eventos `*Tick0/1`, `tests/test_pscam_dll.py` | **Implementado; testado só com serviço sintético / de teste** |
 
 ---
 
 ## Detalhamento por Marco
 
-### Marco 1 — `LPSCamMonitor` + `LPSCamService` + `LPSCam.dll` (hoje `PSCamera10.dll`) (Vídeo Estéreo Multi-Cliente)
+### Marco 1 — `LPSCamMonitor` + `LPSCamService` + `LPSCam.dll` (hoje `PSCam.dll`) (Vídeo Estéreo Multi-Cliente)
 - **`LPSCamMonitor.exe` (Serviço Windows `LPSCamMonitor`):**
   - Inicia com o Windows (`SERVICE_AUTO_START`) consumindo ~2 MB de RAM e **0% CPU em idle**.
   - Escuta notificações PnP nativas (`CM_Register_Notification`) para `VID_05A9&PID_0580`, `PID_058A` e `PID_058B`.
@@ -28,8 +28,8 @@ O **LPSCam SDK** é uma plataforma nativa e independente para a **PlayStation 4 
   - Aceita conexões simultâneas via Named Pipe `\\.\pipe\LPSCamControl`.
   - **WinUSB sob demanda:** só abre a interface isócrona da PS4 Camera quando `active_clients > 0`; quando o último cliente fecha (ou cai), desliga o LED frontal (`0x2706`) e libera o dispositivo USB imediatamente — mantendo compatibilidade total com apps que ainda acessam WinUSB diretamente.
   - Publica os dois sensores (Left + Right YUY2) em `Global\LPSCamVideo` com seqlock zero-copy a 60 FPS para múltiplos aplicativos simultâneos.
-- **`PSCamera10.dll` (antes `LPSCam.dll`) + `lpscam.h`:**
-  - Instalada em `C:\Program Files\LPSCam SDK\Runtime\PSCamera10.dll` e em `C:\Windows\System32\PSCamera10.dll` para carregamento imediato via `LoadLibraryExW(L"PSCamera10.dll", ...)`.
+- **`PSCam.dll` + `lpscam.h`:**
+  - Instalada em `C:\Program Files\LPSCam SDK\Runtime\PSCam.dll` e em `C:\Windows\System32\PSCam.dll` para carregamento imediato via `LoadLibraryExW(L"PSCam.dll", ...)`.
   - API C estável (`LPSCAM_API_VERSION = 1` no Marco 1; `2` desde o Marco 2; `3` desde o Marco 3.2) consumida pelo Python SDK (`lpscam_sdk`), `LPSCamViewer`, exemplos C/C++ e jogos integrados.
 - **`LPSCamViewer` (LPSCam Preview):** os componentes **Camera Preview**, **Body Tracking**, **Room Setup** e **Diagnostics** na barra lateral, e uma página **Settings** em tela cheia (botão "..." ao lado da versão; "<" ou Esc volta) com as abas **General** (status do driver/firmware somente leitura) e **About**. O Viewer não instala, repara nem remove o driver: isso é feito apenas pelo assistente **LPSCam SDK Setup** (rodar o Setup de novo repara; o desinstalador pergunta se também remove o driver).
 
@@ -73,6 +73,6 @@ O **LPSCam SDK** é uma plataforma nativa e independente para a **PlayStation 4 
   - Quem joga: o limite de movimento para entrar veio do Python e foi conferido só com vídeos; falta medir gente de verdade sentada no sofá e uma música que começa parada.
 
 ### Marco 3.2 — O que falta no formato Kinect v2
-- **Orientações:** conferidas com a referência em Python (`tests/test_pscamera10_dll.py`, erro abaixo de 1e-4 a menos do sinal). Falta comparar a convenção com um Kinect v2 real e testar no jogo.
+- **Orientações:** conferidas com a referência em Python (`tests/test_pscam_dll.py`, erro abaixo de 1e-4 a menos do sinal). Falta comparar a convenção com um Kinect v2 real e testar no jogo.
 - **Chão:** a altura não é medida (a inclinação da câmera é, e já sai corrigida no esqueleto). O plano informado é um padrão (câmera a 1,05 m). Quando houver uma medida, ela liga `LPSCAM_KINECT_FRAME_FLAG_FLOOR_VALID` no lugar de `FLOOR_ASSUMED`, sem mudar o ABI.
 - **Estado da mão:** ainda não é classificado (`Unknown` / `NotTracked`).

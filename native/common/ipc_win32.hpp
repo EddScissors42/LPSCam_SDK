@@ -34,7 +34,7 @@ struct IpcNames {
     std::wstring ev_body_local;
     std::wstring ev_stop_global;
     std::wstring ev_stop_local;
-    // Frame tick events (PSCamera10.dll waits on these; see LPSCAM_TICK_* in lpscam_ipc.h)
+    // Frame tick events (PSCam.dll waits on these; see LPSCAM_TICK_* in lpscam_ipc.h)
     std::wstring ev_video_tick_global[2];
     std::wstring ev_video_tick_local[2];
     std::wstring ev_body_tick_global[2];
@@ -120,7 +120,7 @@ private:
 /*
  * Least-privilege SDDL strings for Session 0 (LocalSystem) -> Session N (Authenticated Users):
  *   - Pipe:  SYSTEM + Admins = Full, Authenticated Users = Generic Read/Write. GRGW is kept on
- *            purpose: every client DLL shipped so far (LPSCam.dll, PSCamera10.dll) opens the pipe with GENERIC_READ |
+ *            purpose: every client DLL shipped so far (LPSCam.dll, PSCamera10.dll, PSCam.dll) opens the pipe with GENERIC_READ |
  *            GENERIC_WRITE (which includes FILE_APPEND_DATA / FILE_WRITE_EA), and a narrower ACE
  *            would deny those clients with ERROR_ACCESS_DENIED. Name squatting is blocked instead
  *            by the service itself: it claims the name with FILE_FLAG_FIRST_PIPE_INSTANCE and never
@@ -132,7 +132,7 @@ inline constexpr const wchar_t* SDDL_PIPE_RW        = L"D:(A;;GA;;;SY)(A;;GA;;;B
 inline constexpr const wchar_t* SDDL_SHM_READONLY   = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00020004;;;AU)";
 inline constexpr const wchar_t* SDDL_EVENT_WAITONLY = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00100001;;;AU)";
 
-// Least-privilege access mask PSCamera10.dll uses to open the control pipe: read + write
+// Least-privilege access mask PSCam.dll uses to open the control pipe: read + write
 // data + write attributes (needed by SetNamedPipeHandleState(PIPE_READMODE_MESSAGE)). It does not
 // request FILE_APPEND_DATA (FILE_CREATE_PIPE_INSTANCE). Older DLLs still open with GENERIC_WRITE,
 // which SDDL_PIPE_RW keeps granting for compatibility.

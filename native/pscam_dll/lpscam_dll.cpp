@@ -1,5 +1,5 @@
 /*
- * PSCamera10.dll — Native C Client Library for LPSCamService (LPSCam SDK, API v3)
+ * PSCam.dll — Native C Client Library for LPSCamService (LPSCam SDK, API v3)
  *
  * A sensor DLL of its own that sits alongside Kinect10.dll / Kinect20.dll in a game; it does not replace or
  * emulate them. The public C API keeps the LPSCam_ prefix (lpscam.h).
@@ -118,7 +118,7 @@ struct LPSCamClientOpaque {
     uint64_t                 last_kinect_seq = 0;
     LPSCamBodySlot           staging_slots[LPSCAM_MAX_BODIES]{};
     std::vector<uint8_t>     staging_mask;
-    pscamera10::HandOrientationState hand_orient[LPSCAM_MAX_BODIES]{}; // LPSCam_ReadKinectBodies, per slot
+    kinect25::HandOrientationState hand_orient[LPSCAM_MAX_BODIES]{}; // LPSCam_ReadKinectBodies, per slot
 
     LPSCamClientOpaque() = default;
     LPSCamClientOpaque(const LPSCamClientOpaque&) = delete;
@@ -1044,7 +1044,7 @@ LPSCAM_API LPSCamStatus LPSCAM_CALL LPSCam_ReadKinectBodies(
                     c->hand_orient[i].reset();
                     continue;
                 }
-                pscamera10::convert_slot_to_kinect(s, i, snap.timestamp_us, c->hand_orient[i], kb);
+                kinect25::convert_slot_to_kinect(s, i, snap.timestamp_us, c->hand_orient[i], kb);
                 mask |= 1u << i;
             }
             out_frame->tracked_mask = mask;

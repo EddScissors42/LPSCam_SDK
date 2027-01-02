@@ -1,5 +1,5 @@
 """
-ctypes client for the native `PSCamera10.dll` (LPSCam C API v2/v3, connects to the `LPSCamService` multi-client broker).
+ctypes client for the native `PSCam.dll` (LPSCam C API v2/v3, connects to the `LPSCamService` multi-client broker).
 Supports zero-copy stereo video (`Global\\LPSCamVideo`) and on-demand ONNX Runtime body tracking
 & 320x240 silhouette masks (`Global\\LPSCamBody`), with automatic direct WinUSB fallback for video.
 """
@@ -247,14 +247,14 @@ class _LPSCamKinectFrame(ctypes.Structure):
 
 
 # The LPSCam SDK client DLL (sits alongside Kinect10.dll / Kinect20.dll; the C API keeps the LPSCam_ prefix)
-DLL_NAME = "PSCamera10.dll"
+DLL_NAME = "PSCam.dll"
 
 _DLL_CACHE: Optional[ctypes.CDLL] = None
 _DLL_PATH_CACHE: Optional[str] = None
 
 
 def find_lpscam_dll() -> Optional[Path]:
-    """Locates `PSCamera10.dll` across env override, installed SDK, repo build, or System32."""
+    """Locates `PSCam.dll` across env override, installed SDK, repo build, or System32."""
     candidates: list[Path] = []
 
     env_dll = os.environ.get("LPSCAM_DLL_PATH", "").strip()
@@ -374,7 +374,7 @@ def _load_lpscam_dll() -> Optional[ctypes.CDLL]:
 
 
 def client_api_version() -> Optional[int]:
-    """API version of the `PSCamera10.dll` in use, or None when it cannot be loaded (no service needed)."""
+    """API version of the `PSCam.dll` in use, or None when it cannot be loaded (no service needed)."""
     dll = _load_lpscam_dll()
     return None if dll is None else int(dll.LPSCam_GetApiVersion())
 
@@ -391,7 +391,7 @@ def _frame_meta_dict(meta: _LPSCamFrameMeta) -> dict:
 
 
 def query_service_status() -> Optional[dict]:
-    """Queries the native `LPSCamService` via `PSCamera10.dll` without starting USB capture."""
+    """Queries the native `LPSCamService` via `PSCam.dll` without starting USB capture."""
     dll = _load_lpscam_dll()
     if dll is None:
         return None
@@ -415,7 +415,7 @@ def query_service_status() -> Optional[dict]:
 
 
 class _ServiceUsbDevProxy:
-    """Minimal `.usb_dev` adapter exposing `.led_on` and `.set_led(on)` over `PSCamera10.dll`."""
+    """Minimal `.usb_dev` adapter exposing `.led_on` and `.set_led(on)` over `PSCam.dll`."""
 
     def __init__(self, owner: "LPSCamServiceBackend"):
         self._owner = owner
@@ -431,7 +431,7 @@ class _ServiceUsbDevProxy:
 class LPSCamServiceBackend:
     """
     Multi-client PlayStation 4 Camera backend reading zero-copy video and optional
-    ONNX Runtime body frames from `LPSCamService` via `PSCamera10.dll`.
+    ONNX Runtime body frames from `LPSCamService` via `PSCam.dll`.
     """
 
     via_service = True
@@ -516,7 +516,7 @@ class LPSCamServiceBackend:
     def _open_session(self) -> bool:
         dll = _load_lpscam_dll()
         if dll is None:
-            self.last_error = "PSCamera10.dll was not found or could not be loaded"
+            self.last_error = "PSCam.dll was not found or could not be loaded"
             return False
 
         cfg = _LPSCamOpenConfig()
@@ -546,7 +546,7 @@ class LPSCamServiceBackend:
             if st["fps"]:
                 self.actual_fps = st["fps"]
             self.usb_dev.led_on = bool(st["led_on"])
-        ps4_log("INFO", "[PS4-SVC] Connected to LPSCamService via PSCamera10.dll (multi-client mode).")
+        ps4_log("INFO", "[PS4-SVC] Connected to LPSCamService via PSCam.dll (multi-client mode).")
         return True
 
     def stop(self) -> None:
@@ -566,7 +566,7 @@ class LPSCamServiceBackend:
             self._body_enabled = False
             # Let calls already inside the DLL finish before the handle is closed. Reads are
             # bounded at 50 ms; the wait is capped so a long ENABLE_BODY cannot hang stop():
-            # past the cap, LPSCam_Close cancels it (PSCamera10.dll keeps the handle alive until
+            # past the cap, LPSCam_Close cancels it (PSCam.dll keeps the handle alive until
             # that call returns, so a late close is still safe).
             self._idle_cv.wait_for(lambda: self._in_flight == 0, timeout=_STOP_DRAIN_TIMEOUT_S)
         # Closing the pipe handle via LPSCam_Close immediately cancels any in-flight
@@ -778,7 +778,7 @@ class LPSCamServiceBackend:
 
     @property
     def supports_kinect_bodies(self) -> bool:
-        """True when `PSCamera10.dll` has `LPSCam_ReadKinectBodies` (API v3)."""
+        """True when `PSCam.dll` has `LPSCam_ReadKinectBodies` (API v3)."""
         return self._dll is not None and hasattr(self._dll, "LPSCam_ReadKinectBodies")
 
     def read_kinect_frame(self, only_new: bool = False) -> Optional[dict]:
@@ -859,7 +859,7 @@ class LPSCamServiceBackend:
 
 class AutoPS4CameraBackend:
     """
-    Transparent camera backend that prefers `LPSCamService` via `PSCamera10.dll` (enabling
+    Transparent camera backend that prefers `LPSCamService` via `PSCam.dll` (enabling
     simultaneous multi-app access & on-demand body tracking) and falls back cleanly to
     direct WinUSB `PS4CameraBackend` for video if the service is not running.
     """

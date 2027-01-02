@@ -80,7 +80,7 @@ LPSCamBodyHeader*     g_body_hdr = nullptr;
 HANDLE                g_ev_body_ready = nullptr;
 
 // Frame tick events (two manual-reset events per channel, LPSCAM_TICK_INDEX in lpscam_ipc.h): the wait
-// objects PSCamera10.dll blocks on for a NEW frame. The older *Ready events are kept unchanged.
+// objects PSCam.dll blocks on for a NEW frame. The older *Ready events are kept unchanged.
 HANDLE                g_ev_video_tick[2] = { nullptr, nullptr };
 HANDLE                g_ev_body_tick[2]  = { nullptr, nullptr };
 
@@ -308,7 +308,7 @@ static bool init_shared_memory() {
         return false;
     }
     if (!g_ev_video_tick[0] || !g_ev_video_tick[1] || !g_ev_body_tick[0] || !g_ev_body_tick[1]) {
-        // Not fatal: PSCamera10.dll falls back to a 1 ms high-resolution poll without the tick events.
+        // Not fatal: PSCam.dll falls back to a 1 ms high-resolution poll without the tick events.
         service_log("[WARN] frame tick events unavailable (err=%lu); readers fall back to polling",
                     static_cast<unsigned long>(GetLastError()));
     }
@@ -615,7 +615,7 @@ static void fill_synthetic_body(uint32_t tick, LPSCamBodySlot& slot, uint8_t* ma
 /*
  * Waits until a video frame past `last_video_seq` may be there (or 20 ms, so the stop flags are seen). Sleep(4) took
  * up to a whole 15.6 ms timer tick: at 60 fps the body then came a frame late whenever the tracker was faster than
- * the camera. Same tick protocol as PSCamera10.dll (lpscam_ipc.h).
+ * the camera. Same tick protocol as PSCam.dll (lpscam_ipc.h).
  */
 static void wait_for_new_video(uint64_t last_video_seq) {
     const uint64_t seen = g_hdr ? __atomic_load_n(&g_hdr->seq, __ATOMIC_ACQUIRE) : 0u;
@@ -1772,7 +1772,7 @@ static void release_body_client() {
 // Restart Recovery: readers left by a previous service instance ("orphans")
 // ============================================================================
 /*
- * The client DLL (PSCamera10.dll, and the older LPSCam.dll API v2) opens the pipe and the sections once
+ * The client DLL (PSCam.dll, and the older LPSCam.dll API v2) opens the pipe and the sections once
  * in LPSCam_Open and never reconnects. When the service crashes or is restarted, such a handle keeps its mapped views
  * (its mapping handle keeps the section alive) but its pipe is broken, so it can never send
  * HELLO / ENABLE_BODY again. The new instance reopens the same section names (see
