@@ -1,9 +1,8 @@
 /*
  * LPSCam — BlazePose person detector probe (developer/test tool only, not shipped)
  *
- * Loads onnxruntime.dll the same way the landmark backend does (LoadLibraryExW + OrtGetApiBase()->GetApi(17)),
- * creates its own OrtEnv and drives PoseDetectorOnnx (native/tracking/pose_detector.hpp). It never opens the
- * camera, the service pipe or any shared memory.
+ * Loads onnxruntime.dll the same way the landmark backend does and drives PoseDetectorOnnx
+ * (native/tracking/pose_detector.hpp). It never opens the camera, the service pipe or any shared memory.
  *
  * Usage:
  *   pose_detector_probe --io                                  -> JSON with the model input/output names and shapes
@@ -11,8 +10,7 @@
  *                                                             -> JSON detections for a raw YUY2 frame
  *                                                                (REPEAT runs: run_ms = last, min_run_ms = best)
  *
- * ORT DLL: LPSCAM_ORT_DLL, else exe_dir\onnxruntime.dll, else exe_dir\..\onnx_runtime\onnxruntime.dll.
- * Model:   the PoseDetectorOnnx search (LPSCAM_DETECTOR_MODEL first).
+ * ORT DLL and model: where the service looks for them (ort_settings.hpp; LPSCAM_ORT_DLL and LPSCAM_DETECTOR_MODEL first).
  * CPU EP only, unless LPSCAM_ORT_PROVIDER=directml.
  *
  * SPDX-License-Identifier: MIT
@@ -28,20 +26,6 @@
 
 using namespace lpscam;
 
-static std::wstring env_w(const wchar_t* name) {
-    wchar_t buf[MAX_PATH] = {};
-    const DWORD n = GetEnvironmentVariableW(name, buf, MAX_PATH);
-    return (n > 0 && n < MAX_PATH) ? std::wstring(buf, n) : L"";
-}
-
-static std::wstring exe_dir() {
-    wchar_t buf[MAX_PATH] = {};
-    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    std::wstring s(buf, n);
-    const size_t pos = s.find_last_of(L"\\/");
-    return pos == std::wstring::npos ? L"." : s.substr(0, pos);
-}
-
 static void print_dims(const std::vector<int64_t>& d) {
     std::printf("[");
     for (size_t i = 0; i < d.size(); ++i) std::printf(i ? ",%lld" : "%lld", static_cast<long long>(d[i]));
@@ -55,48 +39,34 @@ int wmain(int argc, wchar_t** argv) {
     }
     const std::wstring mode = argv[1];
 
-    std::vector<std::wstring> cands;
-    if (auto e = env_w(L"LPSCAM_ORT_DLL"); !e.empty()) cands.push_back(e);
-    cands.push_back(exe_dir() + L"\\onnxruntime.dll");
-    cands.push_back(exe_dir() + L"\\..\\onnx_runtime\\onnxruntime.dll");
-    HMODULE h = nullptr;
-    for (const auto& c : cands) {
-        if (GetFileAttributesW(c.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-        h = LoadLibraryExW(c.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        if (h) break;
-    }
-    if (!h) {
-        std::fprintf(stderr, "onnxruntime.dll not found\n");
-        return 3;
-    }
-    using FnGetApiBase = const OrtApiBase*(ORT_API_CALL*)(void);
-    auto get_base = reinterpret_cast<FnGetApiBase>(GetProcAddress(h, "OrtGetApiBase"));
-    const OrtApiBase* base = get_base ? get_base() : nullptr;
-    const OrtApi* ort = (base && base->GetApi) ? base->GetApi(17) : nullptr;
-    OrtEnv* env = nullptr;
-    if (!ort || ort->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "LPSCamDetectorProbe", &env) != nullptr || !env) {
-        std::fprintf(stderr, "ORT init failed\n");
+    const HMODULE dll = LoadLibraryExW(find_ort_file(L"LPSCAM_ORT_DLL", L"onnxruntime.dll").c_str(), nullptr,
+                                       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    OrtLibrary ort;
+    std::string error = "onnxruntime.dll not found";
+    if (!dll || !ort.open(dll, error)) {
+        std::fprintf(stderr, "%s\n", error.c_str());
         return 3;
     }
 
-    std::wstring pref = env_w(L"LPSCAM_ORT_PROVIDER");
-    const bool prefer_dml = (pref == L"directml" || pref == L"dml");
+    const std::wstring wanted = env_word(L"LPSCAM_ORT_PROVIDER");
+    const bool prefer_dml = wanted == L"directml" || wanted == L"dml";
 
     int rc = 0;
     {
         PoseDetectorOnnx det;
-        if (!det.initialize(ort, env, prefer_dml)) {
+        if (!det.initialize(ort, prefer_dml)) {
             std::fprintf(stderr, "detector initialize failed\n");
             rc = 4;
         } else if (mode == L"--io") {
-            std::printf("{\"input\":{\"name\":\"%s\",\"dims\":", det.input_name().c_str());
-            print_dims(det.input_dims());
+            std::printf("{\"input\":{\"name\":\"%s\",\"dims\":", det.network().input().name.c_str());
+            print_dims(det.network().input().dims);
             std::printf("},\"outputs\":[");
-            for (size_t i = 0; i < det.output_names().size(); ++i) {
-                std::printf(i ? ",{\"name\":\"%s\",\"dims\":" : "{\"name\":\"%s\",\"dims\":",
-                            det.output_names()[i].c_str());
-                print_dims(det.output_dims()[i]);
+            const char* comma = "";
+            for (const OrtNetwork::Tensor& out : det.network().outputs()) {
+                std::printf("%s{\"name\":\"%s\",\"dims\":", comma, out.name.c_str());
+                print_dims(out.dims);
                 std::printf("}");
+                comma = ",";
             }
             std::printf("],\"provider\":\"%s\"}\n", det.uses_directml() ? "DirectML" : "CPU");
         } else if (mode == L"--detect" && argc >= 5) {
@@ -134,7 +104,5 @@ int wmain(int argc, wchar_t** argv) {
             rc = 1;
         }
     }
-    ort->ReleaseEnv(env);
-    FreeLibrary(h);
     return rc;
 }

@@ -1120,14 +1120,8 @@ static int max_bodies() {
 }
 
 static bool detector_dml_requested() {
-    wchar_t buf[32] = {};
-    const DWORD n = GetEnvironmentVariableW(L"LPSCAM_DETECTOR_PROVIDER", buf, 32);
-    if (n == 0 || n >= 32) return false;
-    std::wstring v(buf, n);
-    for (auto& ch : v) {
-        if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
-    }
-    return v == L"directml" || v == L"dml";
+    const std::wstring wanted = env_word(L"LPSCAM_DETECTOR_PROVIDER");
+    return wanted == L"directml" || wanted == L"dml";
 }
 
 static void run_body_tracking_loop() {
@@ -1179,9 +1173,8 @@ static void run_body_tracking_loop() {
     // Person detector on the same ORT DLL / env. Missing model -> single-body service exactly as before.
     // CPU EP by default (~12 ms, gated to a few runs per second): a second DirectML session next to the landmark
     // one hung during creation in an interactive session, so DirectML is opt-in (LPSCAM_DETECTOR_PROVIDER=directml).
-    PoseDetectorOnnx detector;   // declared after `backend`: destroyed first (it borrows the OrtEnv)
-    detector.initialize(backend.ort_api(), backend.ort_env(),
-                        backend.provider_id() == LPSCAM_PROVIDER_DIRECTML && detector_dml_requested());
+    PoseDetectorOnnx detector;   // declared after `backend`: destroyed first (it uses its onnxruntime.dll)
+    detector.initialize(backend.library(), backend.provider_id() == LPSCAM_PROVIDER_DIRECTML && detector_dml_requested());
     OnnxBodyBackend be(backend, detector);
     auto tracker = std::make_unique<mbt::MultiBodyTracker>(max_bodies());
     apply_energy_shaping(*tracker, shaping);

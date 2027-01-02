@@ -1149,7 +1149,7 @@ static int background_detector() {
 
 /*
  * Regression guard: with one person in front of the camera the tracker must equal the pre-tracker single-body
- * loop (backend.infer_yuy2 -> SkalitzPipelineCpp::process -> publish slot 0 + mask) byte for byte, except body_id,
+ * loop (backend.infer_roi -> SkalitzPipelineCpp::process -> publish slot 0 + mask) byte for byte, except body_id,
  * which is now a new id per (re)acquisition. Prints per-frame equality.
  *   --feed-fallback        no detector model: the tracker's single-body fallback path;
  *   --feed-solo-detector   detector present, shipping phase limit (kPhaseLimit): the multi-body path.
