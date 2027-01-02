@@ -78,8 +78,10 @@ public:
             provider_id_ = LPSCAM_PROVIDER_DIRECTML;
         } else if (!force_dml) {
             const OrtNetwork::Device processor = ort_processor(OrtSpin::Run);
-            service_log("[LPSCamBody] CPU thread spin: %s", ort_spin_name(processor.spin));
-            if (net_.open(library_, model_path, processor)) provider_id_ = LPSCAM_PROVIDER_CPU;
+            if (net_.open(library_, model_path, processor)) {
+                provider_id_ = LPSCAM_PROVIDER_CPU;
+                service_log("[LPSCamBody] CPU thread spin: %s", ort_spin_name(processor.spin));
+            }
         }
         if (!net_.ready()) {
             service_log("[LPSCamBody] Session creation failed (allow_dml=%d force_dml=%d).",

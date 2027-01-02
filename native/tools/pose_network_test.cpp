@@ -73,7 +73,7 @@ void graphics_cards() {
 
     for (const wchar_t* file : { L"standin_ort_nocard.dll", L"standin_ort_badcard.dll" }) {   // then the processor, with the same library
         Loaded bad(file);
-        CHECK(!bad.open(true) && !bad.net.ready() && !g_log.empty() && !bad.net.network().error().empty() && bad.alive() == 0);
+        CHECK(!bad.open(true) && !bad.net.ready() && !g_log.empty() && !bad.net.network().error().empty() && bad.alive() == 1);   // the library's environment
         CHECK(bad.open(false) && bad.net.ready());
     }
 
@@ -89,10 +89,28 @@ void graphics_cards() {
         if (!ran) lost.net.add_mask(*look);   // nothing to draw, and nothing breaks
     }
     CHECK(good_looks == 49 && !look->mask_valid && lost.net.ready() && g_log.find("887A0006") != std::string::npos);   // open() took one of the 50
-    CHECK(lost.alive() == 2);   // the session and the input
-    CHECK(lost.open(true) && lost.net.look(yuy2.data(), 640, 480, { 320, 240, 480, 0 }, *look) && lost.alive() == 6);   // and four outputs
+    CHECK(lost.alive() == 3);   // the environment, the session and the input
+    CHECK(lost.open(true) && lost.net.look(yuy2.data(), 640, 480, { 320, 240, 480, 0 }, *look) && lost.alive() == 7);   // and four outputs
     lost.net.close();
-    CHECK(lost.alive() == 0 && !lost.net.ready());
+    CHECK(lost.alive() == 1 && !lost.net.ready());
+
+    LoadLibraryW(L"standin_ort_lostcard.dll");   // kept for one more question
+    lost.library.close();
+    CHECK(lost.alive() == 0);
+    FreeLibrary(lost.dll);
+    CHECK(!GetModuleHandleW(L"standin_ort_lostcard.dll"));
+}
+
+// How many threads the processor gets, and that they do not keep spinning between two pictures
+void processor() {
+    Loaded ort(L"standin_ort.dll");
+    const auto opened = [&](OrtNetwork::Device device) {
+        CHECK(ort.net.open(ort.library, L"", device));
+        return std::to_string(ort.ask<int>("standin_threads")) + " " + ort.ask<const char*>("standin_setting");
+    };
+    CHECK(opened({ .threads = 3, .spin = OrtSpin::Run }) == "3 session.force_spinning_stop=1");
+    CHECK(opened({ .threads = 2, .spin = OrtSpin::Off }) == "2 session.intra_op.allow_spinning=0");
+    CHECK(opened({ .threads = 4, .spin = OrtSpin::On }) == "4 ");
 }
 
 void what_it_sees() {
@@ -107,7 +125,8 @@ void what_it_sees() {
     CHECK(colour_at(seen, 128, 128) == 'g' && colour_at(seen, 128, 150) == 'r' && colour_at(seen, 20, 200) == 'r' && colour_at(seen, 128, 10) == '.');
     CHECK(look->detected && near_to(look->score, 0.98) && look->slot.tracked == 1u && !look->mask_valid);
     const auto& l = look->slot.landmarks;
-    CHECK(near_to(l[0].x * 640, 160) && near_to(l[0].y * 480, 120 + (58.0 / 256 - 0.5) * 320) && near_to(l[11].x * 640, 160 + (144.0 / 256 - 0.5) * 320) && l[11].visibility > 0.99f);
+    CHECK(near_to(l[0].x * 640, 160) && near_to(l[0].y * 480, 120 + (58.0 / 256 - 0.5) * 320) && near_to(l[11].x * 640, 160 + (144.0 / 256 - 0.5) * 320) && near_to(l[11].z, 16.0 / 256 * 320 / 640));
+    CHECK(near_to(l[11].visibility, 0.9933) && near_to(l[11].presence, 0.9526) && near_to(look->slot.presence_score, 0.98));   // 5 and 3 before the sigmoid
     CHECK(near_to(look->slot.world_landmarks[11].x, 16 * 0.0104) && near_to(look->slot.world_landmarks[11].y, 48 * 0.0104) && near_to(look->slot.world_landmarks[11].z, 0.1));   // +Y up
     CHECK(near_to(look->axis[0], 160, 0.01) && near_to(look->axis[1], 120, 0.01) && near_to(look->axis[2], 0, 0.01) && near_to(look->axis[3], -0.4 * 320, 0.01));
     const auto& box = look->slot.bbox;
@@ -141,6 +160,10 @@ void what_it_sees() {
     const LPSCamBodySlot* const others[1] = { &other };
     CHECK(ort.net.look(yuy2.data(), 640, 480, { 160, 120, 320, 0 }, *look, { others, 1, nullptr }));
     CHECK(colour_at(ort.ask<const float*>("standin_input"), 128, 128) == 'r');
+    for (const int hidden : { 0, 1 }) {   // and out of a turned crop
+        CHECK(ort.net.look(yuy2.data(), 640, 480, { 240, 200, 320, kQuarter }, *look, { others, hidden, nullptr }));
+        CHECK(colour_at(ort.ask<const float*>("standin_input"), 64, 192) == (hidden ? 'r' : 'g'));
+    }
 
     // Nobody: the score alone
     *ort.ask<float*>("standin_score") = 0.30f;
@@ -153,6 +176,7 @@ void what_it_sees() {
 int main() {
     not_onnx_runtime();
     graphics_cards();
+    processor();
     what_it_sees();
     std::printf(g_failed ? "%d checks failed\n" : "all checks passed\n", g_failed);
     return g_failed ? 1 : 0;

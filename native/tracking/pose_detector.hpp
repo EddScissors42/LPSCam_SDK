@@ -62,11 +62,11 @@ public:
         uses_dml_ = prefer_dml && net_.open(library, model_path, { .card = true });
         if (!uses_dml_) {
             const OrtNetwork::Device processor = ort_processor(OrtSpin::Off);
-            service_log("[LPSCamDetector] CPU thread spin: %s", ort_spin_name(processor.spin));
             if (!net_.open(library, model_path, processor)) {
                 service_log("[LPSCamDetector] Session creation failed; person detector disabled.");
                 return false;
             }
+            service_log("[LPSCamDetector] CPU thread spin: %s", ort_spin_name(processor.spin));
         }
 
         boxes_  = find_output(detector::kNumCoords);

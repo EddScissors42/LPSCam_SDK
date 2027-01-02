@@ -49,6 +49,8 @@ char              kNames[5][8] = { "input", "points", "score", "mask", "metres" 
 
 Card         g_card = Card::Works;
 const float* g_last_input = nullptr;
+int          g_threads = 0;             // of the last network that was opened,
+std::string  g_setting;                 //   and the last of its settings, as key=value
 float        g_points[195], g_score = 0.98f, g_mask[65536], g_metres[117];                              // what it sees
 float        g_out_points[195], g_out_score, g_out_mask[65536], g_out_metres[117];                       // what it hands out
 
@@ -62,7 +64,7 @@ void stand_there() {
     for (int i = 0; i < 35; ++i) {
         const float x = kPerson[i][0], y = kPerson[i][1];
         float* p = g_points + i * 5;
-        p[0] = x, p[1] = y, p[2] = 0.0f, p[3] = p[4] = 5.0f;
+        p[0] = x, p[1] = y, p[2] = 16.0f, p[3] = 5.0f, p[4] = 3.0f;
         g_metres[i * 3] = (x - 128.0f) * 0.0104f, g_metres[i * 3 + 1] = (y - 128.0f) * 0.0104f, g_metres[i * 3 + 2] = 0.1f;
     }
     for (int y = 0; y < 256; ++y) for (int x = 0; x < 256; ++x) g_mask[y * 256 + x] = x >= 104 && x <= 152 && y >= 48 && y <= 214 ? 3.0f : -3.0f;
@@ -83,15 +85,16 @@ const OrtTypeInfo* as_type(const OrtTensorTypeAndShapeInfo* p) { return reinterp
 
 const OrtApi kApi = [] {
     OrtApi a{};
-    a.CreateEnv = [](OrtLoggingLevel, const char*, OrtEnv** e) noexcept -> OrtStatus* { *e = reinterpret_cast<OrtEnv*>(1); return nullptr; };
-    a.CreateSessionOptions = [](OrtSessionOptions** o) noexcept -> OrtStatus* { *o = new OrtSessionOptions; return nullptr; };
+    a.CreateEnv = [](OrtLoggingLevel, const char*, OrtEnv** e) noexcept -> OrtStatus* { ++g_alive; *e = reinterpret_cast<OrtEnv*>(1); return nullptr; };
+    a.CreateSessionOptions = [](OrtSessionOptions** o) noexcept -> OrtStatus* { g_threads = 0; g_setting.clear(); *o = new OrtSessionOptions; return nullptr; };
     a.SetSessionGraphOptimizationLevel = [](OrtSessionOptions*, GraphOptimizationLevel) noexcept -> OrtStatus* { return nullptr; };
     a.SetSessionExecutionMode = [](OrtSessionOptions*, ExecutionMode) noexcept -> OrtStatus* { return nullptr; };
     a.DisableMemPattern = a.EnableMemPattern = a.EnableCpuMemArena = [](OrtSessionOptions*) noexcept -> OrtStatus* { return nullptr; };
-    a.SetIntraOpNumThreads = a.SetInterOpNumThreads = [](OrtSessionOptions*, int) noexcept -> OrtStatus* { return nullptr; };
-    a.AddSessionConfigEntry = [](OrtSessionOptions*, const char*, const char*) noexcept -> OrtStatus* { return nullptr; };
+    a.SetIntraOpNumThreads = [](OrtSessionOptions*, int n) noexcept -> OrtStatus* { g_threads = n; return nullptr; };
+    a.SetInterOpNumThreads = [](OrtSessionOptions*, int) noexcept -> OrtStatus* { return nullptr; };
+    a.AddSessionConfigEntry = [](OrtSessionOptions*, const char* key, const char* value) noexcept -> OrtStatus* { g_setting = std::string(key) + "=" + value; return nullptr; };
     a.CreateSession = [](const OrtEnv*, const ORTCHAR_T*, const OrtSessionOptions* o, OrtSession** s) noexcept -> OrtStatus* { *s = new OrtSession(o->card); return nullptr; };
-    a.CreateCpuMemoryInfo = [](OrtAllocatorType, OrtMemType, OrtMemoryInfo** m) noexcept -> OrtStatus* { *m = reinterpret_cast<OrtMemoryInfo*>(1); return nullptr; };
+    a.CreateCpuMemoryInfo = [](OrtAllocatorType, OrtMemType, OrtMemoryInfo** m) noexcept -> OrtStatus* { ++g_alive; *m = reinterpret_cast<OrtMemoryInfo*>(1); return nullptr; };
     a.GetAllocatorWithDefaultOptions = [](OrtAllocator** m) noexcept -> OrtStatus* { *m = reinterpret_cast<OrtAllocator*>(1); return nullptr; };
     a.AllocatorFree = [](OrtAllocator*, void*) noexcept -> OrtStatus* { return nullptr; };
     a.SessionGetInputCount = [](const OrtSession*, size_t* n) noexcept -> OrtStatus* { *n = 1; return nullptr; };
@@ -118,8 +121,8 @@ const OrtApi kApi = [] {
     a.GetTensorMutableData = [](OrtValue* v, void** p) noexcept -> OrtStatus* { *p = v->data; return nullptr; };
     a.GetErrorMessage = [](const OrtStatus* s) noexcept -> const char* { return s->text; };
     a.ReleaseStatus = [](OrtStatus*) noexcept {};
-    a.ReleaseEnv = [](OrtEnv*) noexcept {};
-    a.ReleaseMemoryInfo = [](OrtMemoryInfo*) noexcept {};
+    a.ReleaseEnv = [](OrtEnv*) noexcept { --g_alive; };
+    a.ReleaseMemoryInfo = [](OrtMemoryInfo*) noexcept { --g_alive; };
     a.ReleaseSession = [](OrtSession* s) noexcept { delete s; };
     a.ReleaseSessionOptions = [](OrtSessionOptions* o) noexcept { delete o; };
     a.ReleaseTypeInfo = [](OrtTypeInfo* t) noexcept { delete t; };
@@ -142,10 +145,13 @@ __declspec(dllexport) OrtStatus* OrtSessionOptionsAppendExecutionProvider_DML(Or
 __declspec(dllexport) float* standin_points() { return g_points; }
 /// How sure it is that somebody is there, 0..1.
 __declspec(dllexport) float* standin_score() { return &g_score; }
-/// How many sessions, tensors and the like are still to be released.
+/// How many environments, sessions, tensors and the like are still to be released.
 __declspec(dllexport) int standin_alive() { return g_alive; }
 /// The picture of the last run: 256 x 256 x RGB in 0..1. nullptr before the first one.
 __declspec(dllexport) const float* standin_input() { return g_last_input; }
+/// Threads of the network opened last, and its last setting ("key=value").
+__declspec(dllexport) int standin_threads() { return g_threads; }
+__declspec(dllexport) const char* standin_setting() { return g_setting.c_str(); }
 }
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
