@@ -1,5 +1,5 @@
 r"""
-Three and four dancers, and who of the people in view plays (native/service/player_gate.hpp, hide_bodies.hpp,
+Three and four dancers, and who of the people in view plays (native/tracking/player_gate.hpp, hide_bodies.hpp,
 multi_body_tracker.hpp), piece by piece with scripted people (native/skalitz_cpp/parity/players_feed.hpp), plus the service
 in synthetic mode with the rule switched on. Nothing here touches the PS4 Camera or the installed service.
 """

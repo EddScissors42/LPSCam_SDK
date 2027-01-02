@@ -1,5 +1,5 @@
 """
-QualityGovernor (native/service/quality_governor.hpp): when the body loop sheds secondary work and when it takes it back.
+QualityGovernor (native/tracking/quality_governor.hpp): when the body loop sheds secondary work and when it takes it back.
 The budget is the 33.3 ms of a body at 30 Hz: over 30 ms for 1 s goes up, under 20 ms for 3 s goes down.
 """
 from __future__ import annotations

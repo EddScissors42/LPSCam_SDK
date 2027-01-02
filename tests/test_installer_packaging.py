@@ -295,7 +295,7 @@ class TestVcRedistPackaging(unittest.TestCase):
     def test_service_minimum_matches_installer(self):
         import re
 
-        src = (ROOT_DIR / "native" / "service" / "onnx_backend.hpp").read_text(encoding="utf-8")
+        src = (ROOT_DIR / "native" / "tracking" / "onnx_backend.hpp").read_text(encoding="utf-8")
         m = re.search(r"kVcRuntimeRecommendedMinor\s*=\s*(\d+)", src)
         self.assertIsNotNone(m)
         self.assertEqual(int(m.group(1)), self.vc.VC_RUNTIME_MIN_MINOR)

@@ -2,7 +2,7 @@
  * LPSCam — BlazePose person detector probe (developer/test tool only, not shipped)
  *
  * Loads onnxruntime.dll the same way the landmark backend does (LoadLibraryExW + OrtGetApiBase()->GetApi(17)),
- * creates its own OrtEnv and drives PoseDetectorOnnx (native/service/pose_detector.hpp). It never opens the
+ * creates its own OrtEnv and drives PoseDetectorOnnx (native/tracking/pose_detector.hpp). It never opens the
  * camera, the service pipe or any shared memory.
  *
  * Usage:
@@ -17,7 +17,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
-#include "../service/pose_detector.hpp"
+#include "../tracking/pose_detector.hpp"
 
 #include <cstdio>
 #include <cstdlib>

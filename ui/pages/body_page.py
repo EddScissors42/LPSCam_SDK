@@ -94,7 +94,7 @@ def _get_studio_backdrop(width: int, height: int) -> np.ndarray:
 def kinect_image_joints(lm: np.ndarray) -> np.ndarray:
     """
     The 25 Kinect v2 joints of one body as (u, v, confidence), from its 33 landmarks (x, y, z, visibility, ...).
-    Image half of convert_slot_to_kinect (native/sdk_dll/kinect_body_mapping.hpp): keep both in step.
+    Image half of convert_slot_to_kinect (native/tracking/kinect_body_mapping.hpp): keep both in step.
     """
     p = np.column_stack((lm[:33, 0], lm[:33, 1], np.clip(np.nan_to_num(lm[:33, 3]), 0.0, 1.0))).astype(np.float64)
 

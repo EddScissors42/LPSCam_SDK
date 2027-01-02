@@ -38,13 +38,13 @@
 #include "../common/sensor_clock.hpp"
 #include "../common/body_pacer.hpp"
 #include "../skalitz_cpp/skalitz_pipeline.hpp"
-#include "onnx_backend.hpp"
-#include "pose_detector.hpp"
-#include "multi_body_tracker.hpp"
-#include "player_gate.hpp"
-#include "background_detector.hpp"
+#include "../tracking/onnx_backend.hpp"
+#include "../tracking/pose_detector.hpp"
+#include "../tracking/multi_body_tracker.hpp"
+#include "../tracking/player_gate.hpp"
+#include "../tracking/background_detector.hpp"
 #include "process_priority.hpp"
-#include "quality_governor.hpp"
+#include "../tracking/quality_governor.hpp"
 
 using namespace lpscam;
 

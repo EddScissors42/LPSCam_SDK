@@ -4,8 +4,8 @@
  * Exercises StereoMatcherCpp, LimbDepthFusionCpp, HandAnchorFilterCpp, UnifiedSkeletonEstimatorCpp,
  * ArticulationEnergyMeterCpp, LimbEnergyScalerCpp, RootSwayFilterCpp, DancerIdentityGateCpp,
  * InertialCoastingFilterCpp, SilhouetteMaskRefinerCpp, ConfidenceHoldCpp, SkalitzPipelineCpp, the BlazePose person detector
- * post-processing (native/service/pose_detector_math.hpp) and the multi-body tracker
- * (native/service/multi_body_tracker.hpp) and emits JSON to stdout
+ * post-processing (native/tracking/pose_detector_math.hpp) and the multi-body tracker
+ * (native/tracking/multi_body_tracker.hpp) and emits JSON to stdout
  * for Python-vs-C++ parity verification (`tests/test_skalitz_parity.py`).
  *
  * `--feed-*` modes read their input sequence (whitespace-separated numbers) from stdin, so the test can feed the
@@ -28,9 +28,9 @@
 #include <vector>
 
 #include "skalitz_pipeline.hpp"
-#include "../service/pose_detector_math.hpp"
-#include "../service/multi_body_tracker.hpp"
-#include "../service/background_detector.hpp"
+#include "../tracking/pose_detector_math.hpp"
+#include "../tracking/multi_body_tracker.hpp"
+#include "../tracking/background_detector.hpp"
 #include "../common/sensor_clock.hpp"
 #include "../common/body_pacer.hpp"
 
@@ -703,7 +703,7 @@ static int identity() {
     return 0;
 }
 
-// --- BlazePose person detector post-processing (native/service/pose_detector_math.hpp) ---
+// --- BlazePose person detector post-processing (native/tracking/pose_detector_math.hpp) ---
 
 static void print_detection(const lpscam::PersonDetection& d, bool with_roi) {
     std::printf("{\"score\":%.9g,\"box\":[%.9g,%.9g,%.9g,%.9g],\"kp\":[", d.score, d.xmin, d.ymin, d.xmax, d.ymax);
@@ -753,7 +753,7 @@ static int detector_decode() {
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// Multi-body tracker (native/service/multi_body_tracker.hpp)
+// Multi-body tracker (native/tracking/multi_body_tracker.hpp)
 // ---------------------------------------------------------------------------------------------------------
 static void read_pose(Reader& r, LPSCamBodySlot& s) {
     for (int i = 0; i < lm::COUNT; ++i) {

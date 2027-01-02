@@ -1,5 +1,5 @@
 """
-BlazePose person detector tests (`native/service/pose_detector_math.hpp` + `pose_detector.hpp`).
+BlazePose person detector tests (`native/tracking/pose_detector_math.hpp` + `pose_detector.hpp`).
 
 1. SSD anchors from `skalitz_parity_cli --test-ssd-anchors` vs an independent Python port of MediaPipe's
    SsdAnchorsCalculator (pose_detection options) and fixed golden values.

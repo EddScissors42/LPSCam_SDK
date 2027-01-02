@@ -1,7 +1,7 @@
 /*
  * Parity feed of the persistence layer (`--feed-persistence`), test harness only: coasting (person_lock.hpp), identity
  * memory and association (person_lock.hpp), silhouette builder (silhouette_mask.hpp), pose NMS / segmentation
- * check and the tracker that ties them together (service/multi_body_tracker.hpp). See tests/test_port_persistence.py.
+ * check and the tracker that ties them together (tracking/multi_body_tracker.hpp). See tests/test_port_persistence.py.
  *
  * Input: a mode number, then that mode's numbers (documented on each function). A number >= 1e307 stands for NaN.
  * Output: one JSON object.
@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-#include "../../service/multi_body_tracker.hpp"
+#include "../../tracking/multi_body_tracker.hpp"
 
 namespace persistence_feed {
 

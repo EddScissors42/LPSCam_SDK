@@ -1,7 +1,7 @@
 """
 Python-vs-C++ parity of the persistence layer: coasting, identity memory and association (person_lock.hpp),
 silhouette builder (silhouette_mask.hpp), pose NMS, segmentation check and presence folding
-(service/multi_body_tracker.hpp).
+(tracking/multi_body_tracker.hpp).
 
 The reference is the live LegacyPSCam_Sensor code, driven as the PS4 Camera session drives it (4 slots). Both sides
 get the same multi-frame sequences and every output is compared on every frame; each test also asserts that the

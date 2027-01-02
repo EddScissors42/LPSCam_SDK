@@ -1,5 +1,5 @@
 /*
- * Feed of QualityGovernor (native/service/quality_governor.hpp) for tests/test_quality_governor.py
+ * Feed of QualityGovernor (native/tracking/quality_governor.hpp) for tests/test_quality_governor.py
  *
  * Input: one "now_s work_ms" pair per frame. Output: the level after each frame, one per line.
  *
@@ -9,7 +9,7 @@
 
 #include <cstdio>
 
-#include "../../service/quality_governor.hpp"
+#include "../../tracking/quality_governor.hpp"
 
 static int feed_quality_governor() {
     lpscam::QualityGovernor g;

@@ -54,7 +54,7 @@
 #include "../include/lpscam.h"
 #include "../include/lpscam_ipc.h"
 #include "../common/ipc_win32.hpp"
-#include "kinect_body_mapping.hpp"
+#include "../tracking/kinect_body_mapping.hpp"
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002

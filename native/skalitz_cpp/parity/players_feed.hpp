@@ -1,8 +1,8 @@
 /*
  * Checks for 3 and 4 dancers and for the rule that decides who plays, for tests/test_players.py:
- *   --test-player-gate    gate::PlayerGate (service/player_gate.hpp) on scripted people
+ *   --test-player-gate    gate::PlayerGate (tracking/player_gate.hpp) on scripted people
  *   --test-shared-runs    MultiBodyTracker with four people and fewer landmark runs than people
- *   --test-hide-bodies    hide_bodies (service/hide_bodies.hpp) on a painted picture
+ *   --test-hide-bodies    hide_bodies (tracking/hide_bodies.hpp) on a painted picture
  *   --test-waiting-match  MultiPlayerAssociatorCpp::match with a dancer nobody looked at on this frame
  *
  * SPDX-License-Identifier: MIT
@@ -18,8 +18,8 @@
 #include <string>
 #include <vector>
 
-#include "../../service/hide_bodies.hpp"
-#include "../../service/player_gate.hpp"
+#include "../../tracking/hide_bodies.hpp"
+#include "../../tracking/player_gate.hpp"
 
 namespace players_feed {
 

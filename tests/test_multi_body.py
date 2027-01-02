@@ -1,5 +1,5 @@
 r"""
-Multi-body tracking in LPSCamService (native/service/multi_body_tracker.hpp), end to end and piece by piece.
+Multi-body tracking in LPSCamService (native/tracking/multi_body_tracker.hpp), end to end and piece by piece.
 
 - The built LPSCamService.exe in synthetic mode (`--test-synthetic --test-synthetic-bodies=N`), on an ISOLATED IPC
   namespace (LPSCAM_IPC_NAMESPACE), read through PSCamera10.dll (API v2 calls, unchanged ABI) with the Python

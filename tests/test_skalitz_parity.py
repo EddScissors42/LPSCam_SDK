@@ -221,7 +221,7 @@ def _build_parity_cli() -> Path:
     exe = out_dir / "skalitz_parity_cli.exe"
     src = SKALITZ_CPP_DIR / "parity_cli.cpp"
     native = ROOT_DIR / "native"
-    headers = [p for d in ("skalitz_cpp", "skalitz_cpp/parity", "service", "common", "include")
+    headers = [p for d in ("skalitz_cpp", "skalitz_cpp/parity", "tracking", "common", "include")
                for p in (native / d).glob("*.h*")]
     newest = max(p.stat().st_mtime for p in [src, *headers])
     if exe.is_file() and exe.stat().st_mtime >= newest:

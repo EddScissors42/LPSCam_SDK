@@ -58,9 +58,9 @@ def product_version() -> str:
 
 
 def write_dll_version_rc(dest: Path) -> Path:
-    """Fills native/sdk_dll/pscamera10.rc.in with the product version into `dest` (a .rc file)."""
+    """Fills native/pscam_dll/pscamera10.rc.in with the product version into `dest` (a .rc file)."""
     ver = product_version()
-    template = (NATIVE_DIR / "sdk_dll" / "pscamera10.rc.in").read_text(encoding="utf-8")
+    template = (NATIVE_DIR / "pscam_dll" / "pscamera10.rc.in").read_text(encoding="utf-8")
     rc = template.replace("@FILEVERSION@", ",".join([*ver.split("."), "0"])).replace("@VERSION@", ver)
     dest.write_text(rc, encoding="utf-8")
     return dest
@@ -184,8 +184,8 @@ def build_all(out_dir: Path) -> dict[str, Path]:
             "-static-libstdc++",
             f"-I{NATIVE_DIR / 'include'}",
             f"-I{NATIVE_DIR / 'common'}",
-            str(NATIVE_DIR / "sdk_dll" / "lpscam_dll.cpp"),
-            str(NATIVE_DIR / "sdk_dll" / "pscamera10.def"),
+            str(NATIVE_DIR / "pscam_dll" / "lpscam_dll.cpp"),
+            str(NATIVE_DIR / "pscam_dll" / "pscamera10.def"),
             str(rc_path),
             "-o", str(dll_path),
             f"-Wl,--out-implib,{lib_path}",

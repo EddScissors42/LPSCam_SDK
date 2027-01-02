@@ -3,7 +3,7 @@
  *
  * The BlazePose landmark model follows a person by cropping around last frame's landmarks. That state used to
  * live inside OnnxPoseBackend (one body). It is now owned by each body track, so one ORT session serves up to
- * LPSCAM_MAX_BODIES bodies (native/service/multi_body_tracker.hpp).
+ * LPSCAM_MAX_BODIES bodies (native/tracking/multi_body_tracker.hpp).
  *
  * SPDX-License-Identifier: MIT
  */

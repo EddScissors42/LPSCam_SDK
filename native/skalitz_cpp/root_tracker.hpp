@@ -15,7 +15,7 @@
  * (shoulders when the hips are hidden) and never from which stereo patches matched. Every stereo depth is moved to
  * the hip centre with that joint's own offset in the hip-centred world landmarks before it is averaged, so a joint
  * that drops out does not move the root. anchor_from_hip() then converts the hip centre into the slot anchor (mean
- * of 2 shoulders + 2 hips) that sdk_dll/kinect_body_mapping.hpp subtracts.
+ * of 2 shoulders + 2 hips) that tracking/kinect_body_mapping.hpp subtracts.
  *
  * Frame: x image-right, +Y up, +Z away (metres). Python's X is mirrored: dx_python = -x here.
  * No heap allocation, no exceptions; non-finite inputs count as "not seen".
