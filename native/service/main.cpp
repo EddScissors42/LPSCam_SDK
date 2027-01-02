@@ -932,48 +932,29 @@ static void apply_energy_shaping(skalitz::SkalitzPipelineCpp& pipeline, const En
     pipeline.set_energy_shaping(p.scale, p.z_scale, p.deadzone_deg * kDegToRad, p.fast_keep);
 }
 
-// Switches of the stages ported from the Python engine (skalitz_pipeline.hpp). LPSCAM_SKALITZ_OFF / LPSCAM_SKALITZ_ON
-// take a comma-separated list of the names below, to compare one stage on and off without a rebuild.
+// Switches of the engine's stages. LPSCAM_SKALITZ_OFF / LPSCAM_SKALITZ_ON take a comma-separated list of the names in
+// kPipelineStages (skalitz_pipeline.hpp), to compare one stage on and off without a rebuild.
 static skalitz::PipelineFeaturesCpp load_skalitz_features() {
     skalitz::PipelineFeaturesCpp on;
-    const std::pair<const wchar_t*, bool*> names[] = {
-        { L"arm_guards", &on.arm_guards },     { L"cross_trajectory", &on.cross_trajectory },
-        { L"body_model", &on.body_model },     { L"height_scale", &on.height_scale },
-        { L"depth_gain", &on.depth_gain },     { L"pitch_leveling", &on.pitch_leveling },
-        { L"latency_lead", &on.latency_lead }, { L"wrist_flow", &on.wrist_flow },
-        { L"stereo_rescue", &on.stereo_rescue }, { L"leg_depth", &on.leg_depth },
-        { L"arm_hold_limit", &on.arm_hold_limit },
-    };
-    auto apply = [&](const wchar_t* var, bool value) {
-        wchar_t buf[256] = {};
-        const DWORD n = GetEnvironmentVariableW(var, buf, 256);
+    auto apply = [&](const char* var, bool value) {
+        char buf[256] = {};
+        const DWORD n = GetEnvironmentVariableA(var, buf, sizeof(buf));
         if (n == 0) return;
-        if (n >= 256) {
-            service_log("[LPSCamBody] skalitz stages: ignoring %ls (value too long)", var);
+        if (n >= sizeof(buf)) {
+            service_log("[LPSCamBody] skalitz stages: ignoring %s (value too long)", var);
             return;
         }
-        std::wstring list(buf, n);
-        for (size_t at = 0; at <= list.size();) {
-            const size_t end = (std::min)(list.find(L',', at), list.size());
-            std::wstring item = list.substr(at, end - at);
-            at = end + 1;
-            item.erase(0, (std::min)(item.find_first_not_of(L" \t"), item.size()));
-            item.erase(item.find_last_not_of(L" \t") + 1);
-            if (item.empty()) continue;
-            bool known = false;
-            for (const auto& [name, flag] : names) {
-                if (item == name) { *flag = value; known = true; }
-            }
-            if (!known) service_log("[LPSCamBody] skalitz stages: unknown name '%ls' in %ls", item.c_str(), var);
+        for (const std::string& name : skalitz::set_pipeline_stages(on, std::string_view(buf, n), value)) {
+            service_log("[LPSCamBody] skalitz stages: unknown name '%s' in %s", name.c_str(), var);
         }
     };
-    apply(L"LPSCAM_SKALITZ_OFF", false);
-    apply(L"LPSCAM_SKALITZ_ON", true);
+    apply("LPSCAM_SKALITZ_OFF", false);
+    apply("LPSCAM_SKALITZ_ON", true);
     std::string text;
-    for (const auto& [name, flag] : names) {
+    for (const skalitz::PipelineStageCpp& stage : skalitz::kPipelineStages) {
         text += text.empty() ? "" : " ";
-        for (const wchar_t* c = name; *c; ++c) text += static_cast<char>(*c);
-        text += *flag ? "=1" : "=0";
+        text += stage.name;
+        text += on.*(stage.flag) ? "=1" : "=0";
     }
     service_log("[LPSCamBody] skalitz stages: %s", text.c_str());
     return on;

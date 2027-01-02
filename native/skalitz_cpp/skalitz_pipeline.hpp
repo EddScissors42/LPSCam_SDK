@@ -31,6 +31,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include "../include/lpscam.h"
 #include "vec3.hpp"
@@ -68,6 +71,44 @@ struct PipelineFeaturesCpp {
     bool wrist_flow       = true;
     bool stereo_rescue    = true;
 };
+
+/// The switches by name: LPSCAM_SKALITZ_OFF / LPSCAM_SKALITZ_ON of the service, and tools that compare a stage on and off.
+struct PipelineStageCpp {
+    const char* name;
+    bool PipelineFeaturesCpp::* flag;
+};
+inline constexpr PipelineStageCpp kPipelineStages[] = {
+    { "arm_guards", &PipelineFeaturesCpp::arm_guards },
+    { "cross_trajectory", &PipelineFeaturesCpp::cross_trajectory },
+    { "body_model", &PipelineFeaturesCpp::body_model },
+    { "height_scale", &PipelineFeaturesCpp::height_scale },
+    { "depth_gain", &PipelineFeaturesCpp::depth_gain },
+    { "pitch_leveling", &PipelineFeaturesCpp::pitch_leveling },
+    { "latency_lead", &PipelineFeaturesCpp::latency_lead },
+    { "wrist_flow", &PipelineFeaturesCpp::wrist_flow },
+    { "stereo_rescue", &PipelineFeaturesCpp::stereo_rescue },
+    { "leg_depth", &PipelineFeaturesCpp::leg_depth },
+    { "arm_hold_limit", &PipelineFeaturesCpp::arm_hold_limit },
+};
+
+/// Switches the stages of a comma-separated list on or off. Returns the names that do not exist.
+inline std::vector<std::string> set_pipeline_stages(PipelineFeaturesCpp& features, std::string_view list, bool on) {
+    std::vector<std::string> unknown;
+    while (!list.empty()) {
+        const size_t end = (std::min)(list.find(','), list.size());
+        std::string_view name = list.substr(0, end);
+        list.remove_prefix((std::min)(end + 1, list.size()));
+        const size_t first = name.find_first_not_of(" \t");
+        if (first == std::string_view::npos) continue;
+        name = name.substr(first, name.find_last_not_of(" \t") - first + 1);
+        bool known = false;
+        for (const PipelineStageCpp& stage : kPipelineStages) {
+            if (name == stage.name) { features.*(stage.flag) = on; known = true; }
+        }
+        if (!known) unknown.emplace_back(name);
+    }
+    return unknown;
+}
 
 class SkalitzPipelineCpp {
 public:
